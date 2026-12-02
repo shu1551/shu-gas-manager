@@ -698,8 +698,9 @@ def ensure_combo_engine_project(client=None, force_update=False, state_path=None
     if force_update or st.get("combo_engine_hash") != fhash or st.get("combo_engine_sid") != sid or not ver:
         client._put_content(sid, files)
         _clear_runner_cache(client, sid)
-        v_num = client.create_version(sid, description=f"GASコンボ超軽量エンジン ({fhash})")
-        ver = str(v_num or "1")
+        # 同じ中身の版がもうあるなら作り直さない（版は 200 までで API では消せない。--force は中身を送り直すだけ）
+        if not (ver and st.get("combo_engine_hash") == fhash and st.get("combo_engine_sid") == sid):
+            ver = str(client.create_version(sid, description=f"GASコンボ超軽量エンジン ({fhash})") or "1")
         st.update({
             "combo_engine_sid": sid,
             "combo_engine_ver": ver,

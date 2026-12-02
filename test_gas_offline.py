@@ -7025,3 +7025,25 @@ def test_172_new_gas_shelves_r13_s07_s08_d05_d06(mock_client):
     assert r_s08["result"]["applied"] is True
     assert "ensureTimeTrigger_" in files[0]["source"]
     assert "/* @gas-scaffold:S08 */" in files[0]["source"]
+
+
+def test_deploy_skips_new_version_when_content_unchanged(mock_client):
+    """中身の変わらない送り直しで版を作らない（版は 200 までで API では消せない）"""
+    files = [{"name": "appsscript", "type": "JSON", "source": '{"b": 1, "a": 2}'}, {"name": "main", "type": "SERVER_JS", "source": "function f(){}"}]
+    mock_client.resolve_script_id = MagicMock(return_value="dummy_id")
+    mock_client.get_content = MagicMock(return_value={"files": files})
+    mock_client.get_deployments = MagicMock(return_value=[{"deploymentId": "dep1", "deploymentConfig": {"versionNumber": 7},
+                                                           "entryPoints": [{"webApp": {"url": "https://x/exec"}}]}])
+    same = [{"name": "main", "type": "SERVER_JS", "source": "function f(){}"}, {"name": "appsscript", "type": "JSON", "source": '{\n  "a": 2,\n  "b": 1\n}'}]
+    mock_client.get_version_content = MagicMock(return_value={"files": same})
+    mock_client.create_version = MagicMock(return_value=8)
+    mock_client._request_with_retry = MagicMock()
+    res = mock_client.deploy("dummy_id", deployment_id="dep1", fast=True)
+    assert res["unchanged"] and res["versionNumber"] == 7 and res["webAppUrl"] == "https://x/exec"
+    mock_client.create_version.assert_not_called()
+    mock_client._request_with_retry.assert_not_called()
+    # 中身が変われば版を作る
+    mock_client.get_content = MagicMock(return_value={"files": [files[0], {"name": "main", "type": "SERVER_JS", "source": "function g(){}"}]})
+    mock_client._request_with_retry = MagicMock(return_value=MagicMock(status_code=200, content=b"{}", json=lambda: {}))
+    res2 = mock_client.deploy("dummy_id", deployment_id="dep1", fast=True)
+    assert res2["versionNumber"] == 8 and not res2.get("unchanged")

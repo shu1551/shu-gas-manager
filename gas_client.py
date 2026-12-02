@@ -5418,6 +5418,23 @@ class GasClient(GasClientDiagMixin, GasClientRecipesMixin, GasClientUiMixin):
                     self._cache_data.setdefault("deployments", {}).setdefault(sid, {}).update({"id": dep_id, "url": web_url})
                     self._save_cache()
 
+        # 0. 入口がもう同じ中身の版を指しているなら、版を作らずに済ませる
+        # （版は 1 つのスクリプトに 200 までで、API では消せない。中身の変わらない送り直しで版を増やさない）
+        fp = self._files_fingerprint(head_content.get("files", []))
+        same = self._deployed_same_content(sid, dep_id, fp) if (dep_id and fp) else None
+        if same:
+            v_same, url_same = same
+            web_url = url_same or web_url
+            self._record_deploy_fp(sid, dep_id, v_same, web_url, fp)
+            return {
+                "status": "success",
+                "deploymentId": dep_id,
+                "versionNumber": v_same,
+                "webAppUrl": web_url,
+                "description": description,
+                "unchanged": True,
+            }
+
         # 1. バージョン作成
         version_num = self.create_version(sid, description=description)
 
@@ -5440,7 +5457,7 @@ class GasClient(GasClientDiagMixin, GasClientRecipesMixin, GasClientUiMixin):
                     new_web_url = ep["webApp"]["url"]
                     break
             self._cache_data.setdefault("deployments", {}).setdefault(sid, {}).update({"id": new_dep_id, "url": new_web_url})
-            self._save_cache()
+            self._record_deploy_fp(sid, new_dep_id, version_num, new_web_url, fp)
             return {
                 "status": "success",
                 "deploymentId": new_dep_id,
@@ -5489,7 +5506,7 @@ class GasClient(GasClientDiagMixin, GasClientRecipesMixin, GasClientUiMixin):
                 break
 
         self._cache_data.setdefault("deployments", {}).setdefault(sid, {}).update({"id": dep_id, "url": web_url})
-        self._save_cache()
+        self._record_deploy_fp(sid, dep_id, version_num, web_url, fp)
 
         return {
             "status": "success",
@@ -5498,6 +5515,49 @@ class GasClient(GasClientDiagMixin, GasClientRecipesMixin, GasClientUiMixin):
             "webAppUrl": web_url,
             "description": description
         }
+
+    @staticmethod
+    def _files_fingerprint(files):
+        """中身の指紋（名前・種類・本文）。JSON は並びと空白を揃えてから比べる。ファイルが無ければ空"""
+        items = []
+        for f in files or []:
+            name, ftype, src = f.get("name"), f.get("type"), f.get("source", "") or ""
+            if ftype == "JSON":
+                try:
+                    src = json.dumps(json.loads(src), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                except Exception:
+                    pass
+            items.append([str(name), str(ftype), src])
+        if not items:
+            return ""
+        items.sort()
+        return hashlib.sha256(json.dumps(items, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+    def _record_deploy_fp(self, sid, dep_id, version_num, web_url, fp):
+        if fp and dep_id and version_num:
+            self._cache_data.setdefault("deploy_fp", {})[sid] = {"dep": dep_id, "ver": version_num, "url": web_url or "", "fp": fp}
+        self._save_cache()
+
+    def _deployed_same_content(self, sid, dep_id, fp):
+        """入口 dep_id が中身 fp と同じ版を指していれば (版の番号, 番地) を返す。分からなければ None（＝版を作る）"""
+        rec = self._cache_data.get("deploy_fp", {}).get(sid) or {}
+        if rec.get("dep") == dep_id and rec.get("fp") == fp and rec.get("ver"):
+            return rec["ver"], rec.get("url", "")
+        try:
+            for d in self.get_deployments(sid) or []:
+                if d.get("deploymentId") != dep_id:
+                    continue
+                v = int(d.get("deploymentConfig", {}).get("versionNumber") or 0)
+                if v <= 0:
+                    return None
+                ver_files = (self.get_version_content(sid, v) or {}).get("files", [])
+                if self._files_fingerprint(ver_files) != fp:
+                    return None
+                url = next((ep["webApp"]["url"] for ep in d.get("entryPoints", []) if ep.get("webApp", {}).get("url")), "")
+                return v, url
+        except Exception:
+            return None
+        return None
 
     # ==========================================
     # Webアプリ呼び出し
