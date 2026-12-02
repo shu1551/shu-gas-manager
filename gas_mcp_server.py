@@ -2866,7 +2866,8 @@ def _gas_dispatch(command: str) -> str:
         return res.get("markdown_report", "")
 
     if sub == "combo":
-        return _handle_combo_command(parts[1:], get_client())
+        wants_help = len(parts) < 2 or parts[1].lower() in ("help", "-h", "--help")
+        return _handle_combo_command(parts[1:], None if wants_help else get_client())
 
     if sub in ("ws-check", "ws_check"):
         import gas_ws_catalog

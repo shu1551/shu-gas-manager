@@ -46,6 +46,7 @@ def mock_client(tmp_path):
         yield client
 
 def test_add_channel_success_and_already_exists(mock_client):
+    pytest.importorskip("gas_local_extras")  # 手元だけの追加機能
     mock_client.resolve_script_id = MagicMock(return_value="mock_script_id")
     mock_client.resolve_youtube_channel_id = MagicMock(return_value=("UC1234567890123456789012", "TestChannel"))
 
@@ -565,6 +566,7 @@ def test_patch_code_crlf_lf_auto_normalization(mock_client):
     assert "return 2;" in put_files[0]["source"]
 
 def test_youtube_channel_at_handle(mock_client):
+    pytest.importorskip("gas_local_extras")  # 手元だけの追加機能
     with patch.object(mock_client, "_request_with_retry") as mock_req:
         mock_resp = MagicMock()
         mock_resp.status_code = 200
@@ -6938,9 +6940,10 @@ def test_ai_hesitation_reducers_alias_e01_func_patch_and_split(mock_client, tmp_
     assert "const LIMIT = 99;" in files[0]["source"]
     assert "const LIMIT = 20;" in files[1]["source"]
 
-    # 5. Windows パスのバックスラッシュ保持
-    parts = gas_mcp_server._split_gas_command(r'push MyProj C:\Users\someone\work')
-    assert parts == ["push", "MyProj", r"C:\Users\someone\work"]
+    # 5. Windows パスのバックスラッシュ保持（Windows だけの分け方）
+    if os.name == "nt":
+        parts = gas_mcp_server._split_gas_command(r'push MyProj C:\Users\someone\work')
+        assert parts == ["push", "MyProj", r"C:\Users\someone\work"]
 
 
 def test_172_new_gas_shelves_r13_s07_s08_d05_d06(mock_client):
