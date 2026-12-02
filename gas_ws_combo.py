@@ -453,7 +453,10 @@ def _planner_eval_many(asks, table=None):
     import subprocess
     planner = next(f["source"] for f in build_combo_files() if f["name"] == "ComboPlanner")
     tbl = table or {"title_a1": "A1", "header_row": 3, "header": ["日付", "部門", "担当者", "商品名", "数量", "単価", "売上金額"],
-                    "first_row": 4, "last_row": 9, "total_row": 9, "range": "A3:G9"}
+                    "first_row": 4, "last_row": 9, "total_row": 9, "range": "A3:G9",
+                    # 棚当ては列の名前を columns から解く（header だけだと「単価の列」が列にならない）
+                    "columns": [{"name": n, "letter": "ABCDEFG"[i], "number": n in ("数量", "単価", "売上金額")}
+                                for i, n in enumerate(["日付", "部門", "担当者", "商品名", "数量", "単価", "売上金額"])]}
     js = ("const vm=require('vm'),fs=require('fs');const d=JSON.parse(fs.readFileSync(0,'utf8'));"
           "const ctx=vm.createContext({});vm.runInContext(d.pj,ctx);const P=ctx.ComboPlanner;"
           "process.stdout.write(JSON.stringify(d.asks.map(a=>{try{"
@@ -488,7 +491,10 @@ def _planner_eval(ask, table=None):
     import subprocess
     planner = next(f["source"] for f in build_combo_files() if f["name"] == "ComboPlanner")
     tbl = table or {"title_a1": "A1", "header_row": 3, "header": ["日付", "部門", "担当者", "商品名", "数量", "単価", "売上金額"],
-                    "first_row": 4, "last_row": 9, "total_row": 9, "range": "A3:G9"}
+                    "first_row": 4, "last_row": 9, "total_row": 9, "range": "A3:G9",
+                    # 棚当ては列の名前を columns から解く（header だけだと「単価の列」が列にならない）
+                    "columns": [{"name": n, "letter": "ABCDEFG"[i], "number": n in ("数量", "単価", "売上金額")}
+                                for i, n in enumerate(["日付", "部門", "担当者", "商品名", "数量", "単価", "売上金額"])]}
     js = ("const vm=require('vm'),fs=require('fs');const d=JSON.parse(fs.readFileSync(0,'utf8'));"
           "const ctx=vm.createContext({});vm.runInContext(d.pj,ctx);const P=ctx.ComboPlanner;"
           "const p=P.plan(d.ask,'sheet',d.t,['表'],'表',null);"

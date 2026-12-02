@@ -74,3 +74,5 @@ gas_combo_ext/
 .ws_agent_last.jsonl
 .ws_distill_cache.json
 .ws_train_history.jsonl
+gas_ws_train.py
+test_gas_ws_train.py
