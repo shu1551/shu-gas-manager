@@ -2235,36 +2235,55 @@ function wideRowCount_(t, n) { return !!t && n > (t.lastData - t.firstData + 1) 
 // 書く先が、ほかのセルの式（FILTER・ARRAYFORMULA など）が映している範囲なら、ok=True でも止める（12/3・直の道と同じ）。
 // 書くと映しが崩れて、映していた表全体が #REF! になる。映しのセルは「自分の中身が無いのに値が見える」ので API で 1 回だけ見分ける
 var SPILL_FN_RE_ = /^=\s*(?:IFERROR\s*\(\s*)?(?:\{|ARRAYFORMULA|FILTER|QUERY|SORT|SORTN|UNIQUE|IMPORTRANGE|SEQUENCE|FLATTEN|SPLIT|TRANSPOSE|MMULT|VSTACK|HSTACK|CHOOSECOLS|CHOOSEROWS|TOCOL|TOROW|MAP|BYROW|BYCOL|MAKEARRAY)/i;
+// 空の文字を映すセル（合計の行の空き欄など）は API でも本当の空と同じに返るので、映している式の広がりの中かで見る
+function spillRect_(cell, ar, ac, maxR, maxC) {
+  var u = function (r, c) { var x = cell(r, c); return !!(x && x.userEnteredValue); };
+  var s = function (r, c) { var x = cell(r, c); return !!(x && !x.userEnteredValue && x.effectiveValue); };
+  var ec = ac, er = ar, c, r, k;
+  for (c = ac + 1; c <= maxC; c++) { if (u(ar, c)) break; if (s(ar, c)) ec = c; }
+  for (r = ar + 1; r <= maxR; r++) {
+    var anyU = false, anyS = false;
+    for (k = ac; k <= ec; k++) { if (u(r, k)) anyU = true; if (s(r, k)) anyS = true; }
+    if (anyU || !anyS) break;
+    er = r;
+  }
+  return [er, ec];
+}
 function guardSpill_(rg) {
-  if (!rg || rg.getNumRows() * rg.getNumColumns() > 5000) return;
-  var vals = rg.getValues(), forms = rg.getFormulas(), any = false;
-  for (var r = 0; r < vals.length && !any; r++) {
-    for (var c = 0; c < vals[r].length; c++) {
-      if (vals[r][c] !== '' && vals[r][c] !== null && !forms[r][c]) { any = true; break; }
+  if (!rg || rg.getNumRows() * rg.getNumColumns() > 5000 || typeof Sheets === 'undefined' || !Sheets.Spreadsheets) return;
+  var sh = rg.getSheet(), r0 = rg.getRow(), c0 = rg.getColumn(), br = rg.getLastRow(), bc = rg.getLastColumn();
+  // 映しのセルは必ず式の右下にあるので、先に左上の式だけを見る（映す式が無ければ API は撃たない）
+  var fs = sh.getRange(1, 1, br, bc).getFormulas(), anchors = [];
+  for (var fr = 0; fr < fs.length; fr++) {
+    for (var fc = 0; fc < fs[fr].length; fc++) {
+      if (fs[fr][fc] && SPILL_FN_RE_.test(fs[fr][fc])) anchors.push([fr + 1, fc + 1, fs[fr][fc]]);
     }
   }
-  if (!any || typeof Sheets === 'undefined' || !Sheets.Spreadsheets) return;   // 値の見えるセルが無ければ API は撃たない
-  var sh = rg.getSheet(), r0 = rg.getRow(), c0 = rg.getColumn(), hits = [];
-  var a1q = "'" + sh.getName().replace(/'/g, "''") + "'!" + rg.getA1Notation();
+  if (!anchors.length) return;
+  var minR = Math.min.apply(null, anchors.map(function (a) { return a[0]; })), minC = Math.min.apply(null, anchors.map(function (a) { return a[1]; }));
+  var maxR = Math.min(Math.max(br, sh.getLastRow()), minR + 2000), maxC = Math.min(Math.max(bc, sh.getLastColumn()), minC + 60);
+  var a1q = "'" + sh.getName().replace(/'/g, "''") + "'!" + a1_(minR, minC) + ':' + a1_(maxR, maxC);
   var resp;
   try {
     resp = Sheets.Spreadsheets.get(sh.getParent().getId(), { includeGridData: true, ranges: [a1q], fields: 'sheets(data(rowData(values(userEnteredValue,effectiveValue))))' });
   } catch (e) { return; }
   var rows = (((resp.sheets || [])[0] || {}).data || [{}])[0].rowData || [];
-  for (var i = 0; i < rows.length; i++) {
-    var vs = rows[i].values || [];
-    for (var j = 0; j < vs.length; j++) {
-      if (vs[j] && !vs[j].userEnteredValue && vs[j].effectiveValue) hits.push([r0 + i, c0 + j]);
+  var cell = function (r, c) { var row = rows[r - minR]; return row && row.values ? row.values[c - minC] : null; };
+  var rects = anchors.map(function (a) { return spillRect_(cell, a[0], a[1], maxR, maxC); });
+  var hits = [];
+  for (var r = r0; r <= br; r++) {
+    for (var c = c0; c <= bc; c++) {
+      var x = cell(r, c);
+      if (x && x.userEnteredValue) continue;
+      if (x && x.effectiveValue) { hits.push([r, c]); continue; }
+      for (var ai = 0; ai < anchors.length; ai++) {
+        if (r >= anchors[ai][0] && r <= rects[ai][0] && c >= anchors[ai][1] && c <= rects[ai][1]) { hits.push([r, c]); break; }
+      }
     }
   }
   if (!hits.length) return;
   var hr = hits[0][0], hc = hits[0][1], anchor = null;
-  var fs = sh.getRange(1, 1, hr, hc).getFormulas();
-  for (var ar = fs.length - 1; ar >= 0 && !anchor; ar--) {
-    for (var ac = fs[ar].length - 1; ac >= 0; ac--) {
-      if (fs[ar][ac] && SPILL_FN_RE_.test(fs[ar][ac])) { anchor = [ar + 1, ac + 1, fs[ar][ac]]; break; }
-    }
-  }
+  anchors.forEach(function (a) { if (a[0] <= hr && a[1] <= hc && (!anchor || a[0] > anchor[0] || (a[0] === anchor[0] && a[1] > anchor[1]))) anchor = a; });
   var where = hits.slice(0, 5).map(function (h) { return a1_(h[0], h[1]); }).join('・') + (hits.length > 5 ? ' ほか ' + (hits.length - 5) + ' セル' : '');
   var src = 'ほかのセルの式が映している値です。値を変えるなら、映している式か、式が読んでいる元を直してください。';
   if (anchor) {

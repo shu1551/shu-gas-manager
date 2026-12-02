@@ -1591,6 +1591,31 @@ class DirectRunner:
     # ------------------------------------------------------------ 式の映し（FILTER・ARRAYFORMULA など）
     _SPILL_FN_RE = re.compile(r"^=\s*(?:IFERROR\s*\(\s*)?(?:\{|ARRAYFORMULA|FILTER|QUERY|SORT|SORTN|UNIQUE|IMPORTRANGE|SEQUENCE|FLATTEN|SPLIT|TRANSPOSE|MMULT|VSTACK|HSTACK|CHOOSECOLS|CHOOSEROWS|TOCOL|TOROW|MAP|BYROW|BYCOL|MAKEARRAY)", re.I)
 
+    @staticmethod
+    def _spill_rect(cells, ar, ac, max_r=None, max_c=None):
+        """(ar, ac) の式が映している広がり (er, ec)。右へは自分の中身のあるセルの手前までで最後に値が見える列、
+        下へは自分の中身のあるセルか、値の何も無い行の手前までで最後に値が見える行"""
+        u = lambda r, c: bool(((cells.get((r, c)) or {}).get("userEnteredValue")))
+        s = lambda r, c: (not u(r, c)) and bool((cells.get((r, c)) or {}).get("effectiveValue"))
+        max_c = max_c or max([k[1] for k in cells] + [ac])
+        max_r = max_r or max([k[0] for k in cells] + [ar])
+        ec = ac
+        for c in range(ac + 1, max_c + 1):
+            if u(ar, c):
+                break
+            if s(ar, c):
+                ec = c
+        er = ar
+        for r in range(ar + 1, max_r + 1):
+            cs = range(ac, ec + 1)
+            if any(u(r, c) for c in cs):
+                break
+            if any(s(r, c) for c in cs):
+                er = r
+            else:
+                break
+        return er, ec
+
     def _spill_hits(self, ops, sheet, before, more=None):
         """値を書くセルが、ほかのセルの式が映している範囲（自分の中身が無いのに値が見えるセル）なら、止める文を返す（12/3）。
         書くと映しが崩れて、映していた表全体が #REF! になる"""
@@ -1599,7 +1624,7 @@ class DirectRunner:
         except Exception:
             return ""
         cells = ent.get("cells") or {}
-        hits = []
+        hits, empties = [], []
         for o in ops:
             if o.get("shelf") != "write" or o.get("_new") or (o.get("sheet") and o.get("sheet") != sheet):
                 continue
@@ -1620,18 +1645,33 @@ class DirectRunner:
                         shown = cv.get("formattedValue")
                         if (shown not in (None, "")) or (cv.get("effectiveValue") or {}):
                             hits.append((r, c))
-        if not hits:
+                        else:
+                            empties.append((r, c))     # 空に見えるセル＝本当の空か、空の文字の映し（API では見分けられない）
+        if not hits and not empties:
             return ""
-        r0, c0 = hits[0]
-        if more and not any(self._SPILL_FN_RE.search(str(((cv or {}).get("userEnteredValue") or {}).get("formulaValue") or "")) for cv in cells.values()):
-            try:      # 撃つ前の読みが書くセルだけのとき、映している式の番地を探すために上を読み足す（見つけたときだけの 1 回）
-                cells = dict(more().sheet(sheet).get("cells") or {}, **{})
+        has_anchor = lambda cs: any(self._SPILL_FN_RE.search(str(((cv or {}).get("userEnteredValue") or {}).get("formulaValue") or "")) for cv in cs.values())
+        if more and not has_anchor(cells):
+            try:      # 撃つ前の読みが書くセルだけのとき、映している式を探すために上を読み足す（同じ呼び出しで読んだ表があれば使い回す）
+                cells = dict(more().sheet(sheet).get("cells") or {})
             except Exception:
                 pass
+        anchors = sorted(((r, c), str(((cv or {}).get("userEnteredValue") or {}).get("formulaValue") or ""))
+                         for (r, c), cv in cells.items()
+                         if self._SPILL_FN_RE.search(str(((cv or {}).get("userEnteredValue") or {}).get("formulaValue") or "")))
+        if empties and anchors:
+            # 空の文字の映し（合計の行の空き欄など）は、映している式の広がりの中かで見る
+            for (ar, ac), fv in anchors:
+                er, ec = self._spill_rect(cells, ar, ac)
+                for (r, c) in empties:
+                    if ar <= r <= er and ac <= c <= ec and (r, c) != (ar, ac):
+                        hits.append((r, c))
+        if not hits:
+            return ""
+        hits = sorted(set(hits))
+        r0, c0 = hits[0]
         anchor = None
-        for (r, c), cv in cells.items():
-            fv = str(((cv or {}).get("userEnteredValue") or {}).get("formulaValue") or "")
-            if r <= r0 and c <= c0 and self._SPILL_FN_RE.search(fv):
+        for (r, c), fv in anchors:
+            if r <= r0 and c <= c0:
                 if anchor is None or (r, c) > anchor[0]:
                     anchor = ((r, c), fv)
         where = "・".join(a1(r, c, r, c) for r, c in hits[:5]) + (f" ほか {len(hits) - 5} セル" if len(hits) > 5 else "")
@@ -1689,7 +1729,12 @@ class DirectRunner:
                 if now != want:
                     st["direct_last_skip"] = "見出しが覚えた形と違う"
                     return None
-            spill = self._spill_hits(ops, sheet, before, more=lambda: self._get(st, tgt["id"], [f"{q(sheet)}!A1:Z60"]))
+            def _more_spill():
+                lf_s = getattr(self.mgr, "_light_seen", None) or getattr(self.mgr, "_light_full", None)
+                if lf_s and lf_s[0] == tgt.get("id") and lf_s[1] == sheet:
+                    return lf_s[2]["snap"]
+                return self._get(st, tgt["id"], [f"{q(sheet)}!A1:Z60"])
+            spill = self._spill_hits(ops, sheet, before, more=_more_spill)
             if spill:
                 out_t = {k: tgt[k] for k in ("id", "name", "kind", "url") if tgt.get(k)}
                 out_t["sheet"] = sheet
