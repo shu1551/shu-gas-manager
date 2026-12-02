@@ -219,8 +219,12 @@ async function resolveViaDirectLocal(payload, _retried) {
     }
     if (!_retried) {
       const woken = await ensureLocalWatcherRunning();
-      if (woken && woken.ok) {
+      // 送り直すのは受け手が止まっていて今起こした（＝頼みは届いていない）ときだけ。動いていたのに切れたなら、頼みが届いて撃ち終わっているかもしれない＝2 回撃たない（12/3）
+      if (woken && woken.ok && woken.started === true) {
         return await resolveViaDirectLocal(payload, true);
+      }
+      if (woken && woken.ok) {
+        return { reachable: true, ok: false, error: STREAM_CUT_MSG };
       }
     }
     return { reachable: false, error: String((e && e.message) || e) };
@@ -341,9 +345,16 @@ async function streamResolveViaDirectLocal(port, payload) {
       post({ type: "done", reachable: true, ok: false, error: STREAM_CUT_MSG });
       return;
     }
-    // 非対応または旧受け手の場合は通常の /resolve へ自動フォールバック
-    const fb = await resolveViaDirectLocal(payload || {});
-    post(Object.assign({ type: "done" }, fb));
+    // 流しの窓口が無い古い受け手（404・405）のときだけ、通常の /resolve へ送り直す。
+    // ほかの返事（流しでない答え・500 など）は頼みが届いて撃ったかもしれないので、送り直さずにそのまま渡す＝2 回撃たない（12/3）
+    if (res.status === 404 || res.status === 405) {
+      const fb = await resolveViaDirectLocal(payload || {});
+      post(Object.assign({ type: "done" }, fb));
+      return;
+    }
+    const data1 = await res.json().catch(() => null);
+    if (data1 && data1.direct === true) post({ type: "done", reachable: true, data: data1 });
+    else post({ type: "done", reachable: true, ok: false, error: res.ok ? STREAM_CUT_MSG : "PC の受け手が頼みを受け付けませんでした（HTTP " + res.status + "）" });
   } catch (e) {
     if (disconnected) return;
     if (e && e.name === "AbortError") {
@@ -354,8 +365,16 @@ async function streamResolveViaDirectLocal(port, payload) {
       post({ type: "done", reachable: true, ok: false, error: STREAM_CUT_MSG });
       return;
     }
-    const fb = await resolveViaDirectLocal(payload || {});
-    post(Object.assign({ type: "done" }, fb));
+    // つながらなかった: 受け手が止まっていて今起こしたときだけ送り直す（動いていたのに切れたなら、頼みは届いているかもしれない）
+    const woken = await ensureLocalWatcherRunning();
+    if (woken && woken.ok && woken.started === true) {
+      const fb = await resolveViaDirectLocal(payload || {}, true);
+      post(Object.assign({ type: "done" }, fb));
+      return;
+    }
+    post(woken && woken.ok
+      ? { type: "done", reachable: true, ok: false, error: STREAM_CUT_MSG }
+      : { type: "done", reachable: false, error: String((woken && woken.error) || (e && e.message) || e) });
   } finally {
     clearTimeout(timer);
     clearInterval(keepAlive);

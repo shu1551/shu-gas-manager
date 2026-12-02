@@ -4503,6 +4503,11 @@ class GasClient(GasClientDiagMixin, GasClientRecipesMixin, GasClientUiMixin):
                 with lock:
                     nxt = self._put_queue.pop(sid, None)
                     if nxt is not None:      # 送っている間に来た直し → 続けて送る（手元の写しは新しい方のまま）
+                        if payload is not None:
+                            # 今送った中身はもう Google に届いた＝次の送りが失敗したら、ここまで戻す（送りの前まで戻すと届いた直しが写しから消え、次の直しで上書きされる・12/3）
+                            t_ok = time.time()
+                            sent = copy.deepcopy(res_json if isinstance(res_json, dict) and "files" in res_json else {"files": cleaned_files})
+                            self._put_base[sid] = ((t_ok, sent), None, None, t_ok, True, {"ts": t_ok, "content": copy.deepcopy(sent)})
                         payload, cleaned_files = nxt
                         continue
                     if payload is not None:
