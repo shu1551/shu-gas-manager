@@ -1790,7 +1790,10 @@ class ComboLocalWatcher:
                 mgr = self._get_ws_manager()
                 use_grade = os.environ.get("GAS_COMBO_AGENT_GRADE", "0").strip().lower() in ("1", "true", "yes")
                 agent_model = req_model or os.environ.get("GAS_COMBO_AGENT_MODEL", "").strip() or "sonnet"
-                ag = gas_ws_agent.Agent(mgr, model=agent_model, max_turns=3, grade=use_grade, budget_sec=55)
+                # 流しの道なら拡張が 150 秒まで待つ（途中の知らせで巻き直る）＝長い頼みは 140 秒・5 往復まで回す。古い 1 回返しの道は 65 秒で切れるので 55 秒
+                streamed = bool(item.get("_stream"))
+                ag = gas_ws_agent.Agent(mgr, model=agent_model, max_turns=5 if streamed else 3, grade=use_grade,
+                                        budget_sec=140 if streamed else 55, on_event=item.get("_emit") if streamed else None)
                 report = ag.run(item.get("ask") or "", target=item.get("ssId"), sheet=item.get("sheet") or "",
                                 selection=item.get("selection") or "")
                 return {"reqId": req_id, "action": "reply", "ops": [], "note": "", "message": report, "agent": True}
@@ -2073,6 +2076,9 @@ class ComboLocalWatcher:
 
         t0 = time.perf_counter()
         _emit({"type": "status", "message": "AI に問い合わせ中…"})
+        if callable(on_event) and isinstance(item, dict):
+            # 流しの道（/resolve-stream）は途中の知らせで拡張・サイドバーの待ちが巻き直る＝長い頼みも 150 秒まで待てる
+            item = dict(item, _stream=True, _emit=_emit)
         with self._ai_lock:
             payload = self.resolve_item(item)
         if item.get("kind") != "mymacro" and payload.get("action") == "ops":

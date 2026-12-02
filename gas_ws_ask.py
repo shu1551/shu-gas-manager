@@ -798,6 +798,12 @@ def _two_col_cmp_of(text, table):
     if not table or not table.get("columns"):
         return None
     t_n = nfkc(text)
+    # 「現在庫が安全在庫の2倍以上」＝右の列に倍を掛けて比べる（12/2 まで倍を落として =$G2>=2 になっていた）
+    mult = ""
+    m_mul = re.search(r"の\s*([0-9]+(?:\.[0-9]+)?)\s*倍(?=\s*(?:以上|以下|未満|超|を|より|に))", t_n)
+    if m_mul:
+        mult = m_mul.group(1)
+        t_n = t_n[:m_mul.start()] + t_n[m_mul.end():]
     for m in _TWO_COL_CMP_RE.finditer(t_n):
         r1, r2 = m.group(1).strip(), m.group(2).strip()
         c1 = _resolve_col_ref(r1, table) or (("の" in r1) and _resolve_col_ref(r1.rsplit("の", 1)[-1], table))
@@ -817,7 +823,19 @@ def _two_col_cmp_of(text, table):
             sym = "="
         else:
             sym = "<>"
-        return (c1, sym, c2)
+        return (c1, sym, c2, mult)
+    return None
+
+
+_CF_TARGET_COL_RE = re.compile(r"の([^\s、。をにのはが]{1,16}?)(?:列)?(?:の(?:セル|文字))?を(?:太字|赤|黄|青|緑|橙|紫|灰|色|塗|目立|強調|ハイライト|斜体|下線)")
+
+
+def _cf_target_col(text, table, skip=()):
+    """「〜の商品名を太字に」＝書式を付ける列。条件の列と違う 1 列が名指しされていれば、その列の名前を返す"""
+    for m in _CF_TARGET_COL_RE.finditer(nfkc(text)):
+        c = _resolve_col_ref(m.group(1).strip(), table)
+        if c and c not in skip:
+            return c
     return None
 
 
@@ -2122,7 +2140,7 @@ def build_op(shelf, text, table=None, sheets=None, cur_sheet=""):
             if two_col_cf:
                 la_cf, lb_cf = _letter_of(table, two_col_cf[0]), _letter_of(table, two_col_cf[2])
                 if la_cf and lb_cf:
-                    expr = f"=${la_cf}{cf_r1}{two_col_cf[1]}${lb_cf}{cf_r1}"
+                    expr = f"=${la_cf}{cf_r1}{two_col_cf[1]}${lb_cf}{cf_r1}" + (f"*{two_col_cf[3]}" if two_col_cf[3] else "")
             if not expr and col_cont_cf:
                 cl_cc = _letter_of(table, col_cont_cf[0])
                 if cl_cc:
@@ -2207,12 +2225,19 @@ def build_op(shelf, text, table=None, sheets=None, cur_sheet=""):
                 op["when"] = "formula"
                 op["value"] = expr
                 named = True
+                if two_col_cf:
+                    tc_cf = _cf_target_col(text, table, skip=(two_col_cf[0], two_col_cf[2]))
+                    tl_cf = _letter_of(table, tc_cf) if tc_cf else None
+                    if tl_cf:
+                        op["range"] = f"{tl_cf}{cf_r1}:{tl_cf}{cf_r2}"
         elif two_col_cf:
             la_cf, lb_cf = _letter_of(table, two_col_cf[0]), _letter_of(table, two_col_cf[2])
             if la_cf and lb_cf:
-                op["range"] = f"{la_cf}{cf_r1}:{la_cf}{cf_r2}"
+                tc_cf = _cf_target_col(text, table, skip=(two_col_cf[0], two_col_cf[2]))
+                tl_cf = (_letter_of(table, tc_cf) if tc_cf else None) or la_cf
+                op["range"] = f"{tl_cf}{cf_r1}:{tl_cf}{cf_r2}"
                 op["when"] = "formula"
-                op["value"] = f"=${la_cf}{cf_r1}{two_col_cf[1]}${lb_cf}{cf_r1}"
+                op["value"] = f"=${la_cf}{cf_r1}{two_col_cf[1]}${lb_cf}{cf_r1}" + (f"*{two_col_cf[3]}" if two_col_cf[3] else "")
                 named = True
         elif col_cont_cf and op.get("when") in (None, "contains") and op.get("value") in (None, ""):
             cl_cc = _letter_of(table, col_cont_cf[0])

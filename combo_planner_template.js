@@ -668,6 +668,10 @@ var ComboPlanner = (function () {
   function _twoColCmpOfJs(text, table) {
     if (!table || !Array.isArray(table.columns) || !table.columns.length) return null;
     var tN = nfkc(text);
+    // 「現在庫が安全在庫の2倍以上」＝右の列に倍を掛けて比べる（Python と同じ・12/2）
+    var mult = "";
+    var mMul = /の\s*([0-9]+(?:\.[0-9]+)?)\s*倍(?=\s*(?:以上|以下|未満|超|を|より|に))/.exec(tN);
+    if (mMul) { mult = mMul[1]; tN = tN.slice(0, mMul.index) + tN.slice(mMul.index + mMul[0].length); }
     var re = /([^\s、。をにで]{1,16}?)(?:列)?(?:が|は)([^\s、。をに]{1,16}?)(?:列)?(?:を(下回[るっ]|上回[るっ]|超え?る?|超え)|に(届か(?:ない)?|届いてい?ない)|(下回[るっ]|上回[るっ]|超え?る?|超え|届か(?:ない)?|届いてい?ない|より大き(?:い|く)?|より小さ(?:い|く)?|以上|以下|未満|と等しい|と同じ|と一致|と違う|と異なる|以外|ではない|でない|じゃない))/g;
     var m;
     while ((m = re.exec(tN)) !== null) {
@@ -683,7 +687,18 @@ var ComboPlanner = (function () {
       else if (kw.indexOf("以下") >= 0) sym = "<=";
       else if (/等しい|同じ|一致/.test(kw)) sym = "=";
       else sym = "<>";
-      return [c1, sym, c2];
+      return [c1, sym, c2, mult];
+    }
+    return null;
+  }
+
+  // 「〜の商品名を太字に」＝書式を付ける列（条件の列と違う 1 列が名指しされていればその列名・Python _cf_target_col と同じ）
+  function _cfTargetColJs(text, table, skip) {
+    var re = /の([^\s、。をにのはが]{1,16}?)(?:列)?(?:の(?:セル|文字))?を(?:太字|赤|黄|青|緑|橙|紫|灰|色|塗|目立|強調|ハイライト|斜体|下線)/g;
+    var tN = nfkc(text), m;
+    while ((m = re.exec(tN)) !== null) {
+      var c = _resolveColRefJs(m[1].trim(), table);
+      if (c && (skip || []).indexOf(c) < 0) return c;
     }
     return null;
   }
@@ -2444,7 +2459,7 @@ var ComboPlanner = (function () {
         var numVal = normVCf !== null ? normVCf : ((rawVCf !== undefined && rawVCf !== null) ? String(rawVCf).replace(/,/g, "") : "");
         if (twoColCf) {
           var laCf = _letterOf(table, twoColCf[0]), lbCf = _letterOf(table, twoColCf[2]);
-          if (laCf && lbCf) expr = "=$" + laCf + cfR1 + twoColCf[1] + "$" + lbCf + cfR1;
+          if (laCf && lbCf) expr = "=$" + laCf + cfR1 + twoColCf[1] + "$" + lbCf + cfR1 + (twoColCf[3] ? "*" + twoColCf[3] : "");
         }
         if (!expr && colContCf) {
           var clCc = _letterOf(table, colContCf[0]);
@@ -2503,13 +2518,20 @@ var ComboPlanner = (function () {
           op.when = "formula";
           op.value = expr;
           named = true;
+          if (twoColCf) {
+            var tcCf = _cfTargetColJs(text, table, [twoColCf[0], twoColCf[2]]);
+            var tlCf = tcCf ? _letterOf(table, tcCf) : null;
+            if (tlCf) op.range = tlCf + cfR1 + ":" + tlCf + cfR2;
+          }
         }
       } else if (twoColCf) {
         var laCf2 = _letterOf(table, twoColCf[0]), lbCf2 = _letterOf(table, twoColCf[2]);
         if (laCf2 && lbCf2) {
-          op.range = laCf2 + cfR1 + ":" + laCf2 + cfR2;
+          var tcCf2 = _cfTargetColJs(text, table, [twoColCf[0], twoColCf[2]]);
+          var tlCf2 = (tcCf2 ? _letterOf(table, tcCf2) : null) || laCf2;
+          op.range = tlCf2 + cfR1 + ":" + tlCf2 + cfR2;
           op.when = "formula";
-          op.value = "=$" + laCf2 + cfR1 + twoColCf[1] + "$" + lbCf2 + cfR1;
+          op.value = "=$" + laCf2 + cfR1 + twoColCf[1] + "$" + lbCf2 + cfR1 + (twoColCf[3] ? "*" + twoColCf[3] : "");
           named = true;
         }
       } else if (colContCf && (!op.when || op.when === "contains") && _isEmptyVal(op.value)) {

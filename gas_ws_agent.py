@@ -28,6 +28,8 @@ HERE = Path(__file__).resolve().parent
 RUNS_PATH = HERE / ".ws_agent_runs.jsonl"
 LAST_LOG = HERE / ".ws_agent_last.jsonl"     # 直前の走行の往復の全文
 DEFAULT_MODEL = "sonnet"
+# 込み入った頼みでよく使う棚（札に必ず載せる）。名前の無い物は道具が落とす
+CORE_SHELVES = ("calc.col", "calc.if", "total", "write", "format", "cf.add", "sort", "filter", "summary", "seiri")
 AI_TIMEOUT = 180
 OUT_CAP = 3500
 
@@ -61,6 +63,8 @@ SYSTEM_PROMPT = (
     "7. 1 回で終わる操作は必ず 1 手目から actions と done: true を同時に返すこと"
     "（エラー・止めました・⚠ が出たときは道具が自動で差し戻すため、結果確認だけのために done: false にしない）。"
     "1 手完了の do は {\"actions\":[...],\"done\":true} だけでもよい（plan・report 省略可。道具が実行結果から自動生成する）。"
+    "plan の state は、この返事の actions で済む項目を「済」にする（撃った結果を見るためだけに「未」で残さない＝往復が 1 回むだに増える）。"
+    "読む（look・trace）が要るときは、同じ返事で読める物を全部まとめて読む。"
     "確認や質問だけで手を撃たないときは plan: []・actions: []・done: true で 1 回で返す（report に簡潔に書く）。\n"
     "8. 読むだけの問い・確認返し・複合まとめの report は要点だけ 1〜3 行（番地・検算の数・気づき）。"
 )
@@ -355,7 +359,7 @@ def _open_items(plan):
 
 class Agent:
     def __init__(self, mgr, model=DEFAULT_MODEL, max_turns=4, grade=True, budget_sec=None,
-                 grade_model="haiku", use_pool=True):
+                 grade_model="haiku", use_pool=True, on_event=None):
         self.mgr = mgr
         self.model = model or DEFAULT_MODEL
         self.max_turns = max(1, int(max_turns or 4))
@@ -363,6 +367,14 @@ class Agent:
         self.budget_sec = budget_sec       # 待てる秒（サイドバーは拡張が 65 秒で切るので 55 秒）。None は上限なし
         self.grade_model = grade_model or "haiku"
         self.use_pool = bool(use_pool)
+        self.on_event = on_event if callable(on_event) else None   # サイドバーに「今どこ」を出す（流しの道だけ）
+
+    def _say(self, msg):
+        if self.on_event:
+            try:
+                self.on_event({"type": "status", "message": msg})
+            except Exception:
+                pass
 
     # ------------------------------------------------------------ 手を撃つ
     def _act(self, a, target, approved, log):
@@ -372,7 +384,8 @@ class Agent:
         if typ == "trace":
             return self.mgr.look(target=target, trace=a.get("cell") or "")
         if typ == "find":
-            return self.mgr.find(ask=a.get("ask") or "")
+            # AI が ask でなく query・q・text に書いてくることがある（12/2 これで棚の分類一覧しか返らず往復を 3 回むだにした）
+            return self.mgr.find(ask=a.get("ask") or a.get("query") or a.get("q") or a.get("text") or "")
         if typ == "undo":
             out = self.mgr.undo()
             log["undo"] += 1
@@ -426,6 +439,7 @@ class Agent:
                     self.mgr._save(st1)
             except Exception:
                 pass
+        self._say("棚当てで撃てるか見ています…")
         try:
             prefire = self.mgr.do(ask=request, target=target, ok=approved, sheet=sheet)
         except Exception as e:
@@ -480,9 +494,14 @@ class Agent:
                         kind="sheet",
                         detail_limit=500,
                         top_args=6 if has_inline_cards else 10,
+                        priority_names=CORE_SHELVES,
                         include_all=False,
                         include_detail=(not has_inline_cards),
                     )
+                    # 棚の名前を全部 1 行で添える（札に無い棚を「無い」と思い込んで find を 3 往復した・12/2）
+                    all_nm = [x["name"] for x in self.mgr.finder.cat.shelves if x.get("searchable", True) and x.get("kind") in ("sheet", "", None)]
+                    if all_nm:
+                        cards += "\n【棚の名前（全部。引数が分からなければ find で札を見る）】\n" + " ".join(all_nm)[:2200]
             except Exception:
                 cards = ""
             tool_sec += time.time() - tt
@@ -493,7 +512,7 @@ class Agent:
                         if selection else "")
             mat_block = (f"【材料（ws_look・シート「{sheet}」）】\n"
                          f"{_cap(_compact_prefire_formulas(material), 4000)}\n\n" if material else "")
-            cards_cap = 900 if ("候補の札:" in prefire or "棚の候補" in prefire) else 1300
+            cards_cap = 3400 if ("候補の札:" in prefire or "棚の候補" in prefire) else 3800
             cards_block = f"{_cap(cards, cards_cap)}\n\n" if cards else ""
             is_readonly_pf = ("次の手: なし＝これで仕上がり" in prefire and not cards)
             tail_inst = (
@@ -512,6 +531,7 @@ class Agent:
                         report = (parsed or {}).get("report") or "（待てる時間の中で終わりませんでした。ここまでにやったことは下の「変わった所」。続きは同じ頼みをもう一度）"
                         break
                     turns += 1
+                    self._say(f"AI が次の手を考えています（{turns} 往復目）…")
                     ta = time.time()
                     try:
                         raw = sess.ask(prompt, timeout=AI_TIMEOUT if left is None else max(10, int(left - 2)))
@@ -526,6 +546,15 @@ class Agent:
                     except Exception as e:
                         prompt = f"返事が JSON として読めませんでした（{e}）。決まりの形の JSON 1 個だけで返してください。"
                         continue
+                    # 人への問いを actions に {"type":"ask"} で入れてくることがある＝撃たずに ask_human へ回して返す
+                    for a_q in list(parsed.get("actions") or []):
+                        if isinstance(a_q, dict) and str(a_q.get("type") or "") in ("ask", "ask_human", "question", "confirm"):
+                            q_txt = str(a_q.get("question") or a_q.get("text") or a_q.get("ask") or "").strip()
+                            if q_txt:
+                                parsed.setdefault("ask_human", []).append(q_txt)
+                            parsed["actions"].remove(a_q)
+                    if parsed.get("ask_human") and not parsed.get("actions"):
+                        parsed["done"] = True
                     ask_human = [x for x in (parsed.get("ask_human") or []) if x]
                     outs, all_ok, act_types = [], True, []
                     tt = time.time()
@@ -533,6 +562,8 @@ class Agent:
                         if not isinstance(a, dict):
                             continue
                         act_types.append(str(a.get("type") or ""))
+                        self._say({"do": "シートに撃っています…", "look": "表を読んでいます…", "trace": "式をたどっています…",
+                                   "find": "棚を探しています…", "undo": "控えから戻しています…"}.get(str(a.get("type") or ""), "手を撃っています…"))
                         try:
                             o = self._act(a, target, approved, log)
                         except Exception as e:
