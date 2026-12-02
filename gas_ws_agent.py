@@ -679,7 +679,7 @@ class Agent:
                 gas_ws_distill.record_success(request, log["last_ops"], table=tbl_d, sheet=sheet)
             except Exception:
                 pass
-        used_model = run_model if not (prefire_fast_done or prefire_stopped_approval) else self.model
+        used_model = run_model if not (prefire_fast_done or prefire_stopped_approval or prefire.startswith("[道具の答え]")) else self.model
         rec = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "target": target, "sheet": sheet, "request": request,
                "turns": turns, "secs": round(secs, 1), "ai_secs": round(ai_sec, 1), "tool_secs": round(tool_sec, 1),
                "done": bool(parsed and parsed.get("done")), "gates": gates, "backups": log["backups"], "do": log["do"],
