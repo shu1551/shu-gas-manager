@@ -1466,24 +1466,56 @@ def test_direct_only_watcher_does_not_fail_on_unknown_script_id():
     assert w.sid == "UNKNOWN_ID"
 
 
-def test_repair_local_bindings_if_stale_fixes_moved_vbs_only(tmp_path, monkeypatch):
+def test_repair_local_bindings_if_stale_migrates_legacy_vbs_to_run_key(tmp_path, monkeypatch):
     if combo_mod.os.name != "nt":
         return
     fake_appdata = tmp_path / "appdata"
     startup = fake_appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
     startup.mkdir(parents=True)
     vbs = startup / "GASコンボ受け手.vbs"
-    # 古いフォルダを指す壊れた VBS を置く
-    vbs.write_text('CreateObject("WScript.Shell").Run """pyw"" ""C:\\OldFolder\\gas.py"" combo watch OLD", 0, False\r\n', encoding="utf-16")
+    # 旧 .vbs が残っていたら削除し、HKCU Run へ移行する
+    vbs.write_text("legacy vbs", encoding="utf-16")
     monkeypatch.setenv("APPDATA", str(fake_appdata))
     monkeypatch.setattr(combo_mod, "_load_combo_state", lambda *a, **kw: ({"addon_sid": "REAL_SID"}, tmp_path / "s.json"))
-    # winreg は未登録扱いにモックして実レジストリを触らない
+
     import winreg
-    monkeypatch.setattr(winreg, "OpenKey", lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError()))
+    reg_store = {}
+
+    class _FakeKey:
+        def __init__(self, path):
+            self.path = path
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    def fake_create_key(root, subkey):
+        reg_store.setdefault(subkey, {})
+        return _FakeKey(subkey)
+
+    def fake_open_key(root, subkey):
+        if subkey not in reg_store:
+            raise FileNotFoundError()
+        return _FakeKey(subkey)
+
+    def fake_query(key, name):
+        if name not in reg_store.get(key.path, {}):
+            raise FileNotFoundError()
+        return (reg_store[key.path][name], winreg.REG_SZ)
+
+    def fake_set(key, name, reserved, typ, val):
+        reg_store.setdefault(key.path, {})[name] = val
+
+    monkeypatch.setattr(winreg, "CreateKey", fake_create_key)
+    monkeypatch.setattr(winreg, "OpenKey", fake_open_key)
+    monkeypatch.setattr(winreg, "QueryValueEx", fake_query)
+    monkeypatch.setattr(winreg, "SetValueEx", fake_set)
+
     res = combo_mod.repair_local_bindings_if_stale()
-    assert res["repaired"] == ["startup_vbs"]
-    fixed = vbs.read_text(encoding="utf-16")
-    assert str(combo_mod.HERE / "gas.py") in fixed and "REAL_SID" in fixed
+    assert not vbs.exists()
+    assert res["repaired"] == ["startup_run"]
+    saved_cmd = reg_store[combo_mod.WATCH_RUN_REG_PATH][combo_mod.WATCH_RUN_VALUE_NAME]
+    assert str(combo_mod.HERE / "gas.py") in saved_cmd and "REAL_SID" in saved_cmd
     # 2 回目はすでに一致しているため修復されない
     assert combo_mod.repair_local_bindings_if_stale()["repaired"] == []
 

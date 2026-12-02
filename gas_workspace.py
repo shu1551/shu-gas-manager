@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -51,6 +52,8 @@ class WorkspaceTimeout(WorkspaceError):
 
 
 _ENGINE_CACHE = {}
+_DIAG_LOCK = threading.Lock()
+_DIAG_RUNNING = set()
 
 
 def _engine_bundle(common_path=ENGINE_COMMON, shelf_dir=SHELF_DIR):
@@ -177,6 +180,7 @@ class WorkspaceManager:
         self.timing = os.environ.get("WS_TIMING", "").lower() in ("1", "true", "yes", "on")   # ws_do の内訳を返事に足す
         self.last_timing = None
         self._tim = None
+        self._state_cache = None
 
     # ------------------------------------------------------------ 状態
     @property
@@ -188,17 +192,30 @@ class WorkspaceManager:
 
     def _load(self):
         try:
-            d = json.loads(self.state_path.read_text(encoding="utf-8"))
+            st_stat = self.state_path.stat()
+            sig = (st_stat.st_mtime_ns, st_stat.st_size)
+            cached = self._state_cache
+            if cached is not None and cached[0] == sig:
+                return json.loads(cached[1])
+            raw = self.state_path.read_text(encoding="utf-8")
+            d = json.loads(raw)
             if isinstance(d, dict):
+                self._state_cache = (sig, raw)
                 return d
         except Exception:
             pass
         return {}
 
     def _save(self, st):
+        raw = json.dumps(st, ensure_ascii=False, separators=(",", ":"))
         tmp = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
-        tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.write_text(raw, encoding="utf-8")
         tmp.replace(self.state_path)
+        try:
+            st_stat = self.state_path.stat()
+            self._state_cache = ((st_stat.st_mtime_ns, st_stat.st_size), raw)
+        except Exception:
+            self._state_cache = None
 
     # ------------------------------------------------------------ エンジン
     def engine_version(self):
@@ -728,6 +745,7 @@ class WorkspaceManager:
             light = gas_ws_direct.fetch_sheet_snapshot_light(self, st, tgt["id"], tgt["sheet"], "A1:Z60")
             if not light:
                 return
+            self._light_seen = (tgt["id"], tgt["sheet"], light)
             _, _, a_map = gas_ws_direct.snapshot_to_grids(light["snap"], tgt["sheet"], light["table"])
             st_now = self._load()
             if st.get("direct_token"):
@@ -857,6 +875,18 @@ class WorkspaceManager:
                 uni = self._unify_style_ops(st, tgt, cur_sh, ask, table)    # 「内線の書き方をそろえて」＝列の値から多い方の書き方へ
                 if uni:
                     p.ops, p.fire, p.reasons, p.missing = uni, True, [], []
+            if not p.fire and kind == "sheet" and not is_new and not getattr(p, "choices", None) and not p.read_only:
+                try:
+                    import gas_ws_distill
+                    d_hit = gas_ws_distill.try_resolve(ask, table=table, sheet=cur_sh, finder=self.finder)
+                    if d_hit:
+                        d_ops, d_key = d_hit
+                        self.validate_ops(d_ops)
+                        p.ops, p.fire, p.reasons, p.missing = d_ops, True, [], []
+                        st["last_distill"] = {"key": d_key, "id": tgt.get("id") or "", "ts": time.time()}
+                        self._save(st)
+                except Exception:
+                    pass
             if not p.fire and p.missing and not p.reasons and not fresh and kind == "sheet" and not is_new:
                 # 覚えていた形で引数が決まらなかった → 形が変わったのかもしれない。1 回だけ見直して組み直す
                 tgt, tc = look_fresh()
@@ -2013,9 +2043,23 @@ class WorkspaceManager:
             try:
                 import gas_ws_insights
                 ins = []
-                # 初回ブック健診（全シート総当たり・1回だけ実行して記憶。stale なら再実行）
+                # 初回ブック健診（全シート総当たり）。通常はバックグラウンド非同期で走らせて ws_look() を即返却し、
+                # 次回以降にキャッシュ済み診断を即座に返す（GAS_WS_SYNC_DIAG=1 または pytest 時は同期実行）
                 diag_map = st.setdefault("book_diagnosis", {})
-                if sid_lk and (sid_lk not in diag_map or (diag_map.get(sid_lk) or {}).get("stale") or (diag_map.get(sid_lk) or {}).get("ver") != gas_ws_insights.DIAG_VERSION) and not st.get("direct_off"):
+                needs_diag = bool(
+                    sid_lk
+                    and (
+                        sid_lk not in diag_map
+                        or (diag_map.get(sid_lk) or {}).get("stale")
+                        or (diag_map.get(sid_lk) or {}).get("ver") != gas_ws_insights.DIAG_VERSION
+                    )
+                    and not st.get("direct_off")
+                )
+                sync_diag = (
+                    os.environ.get("GAS_WS_SYNC_DIAG", "0").strip() == "1"
+                    or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+                )
+                if needs_diag and sync_diag:
                     import gas_ws_direct
                     t0 = time.perf_counter()
                     sh_names = [s.get("name") for s in (res.get("sheets") or []) if s.get("name")]
@@ -2033,6 +2077,43 @@ class WorkspaceManager:
                             for old_sid in list(diag_map.keys())[:-5]:
                                 diag_map.pop(old_sid, None)
                         ins.extend(f["text"] for f in findings[:8])
+                elif needs_diag:
+                    sh_names = [s.get("name") for s in (res.get("sheets") or []) if s.get("name")]
+                    st_snap = json.loads(json.dumps(st, ensure_ascii=False))
+
+                    def _bg_diag(_sid=sid_lk, _sh_names=sh_names, _st=st_snap):
+                        try:
+                            import gas_ws_direct
+                            t0_bg = time.perf_counter()
+                            payload = gas_ws_direct.fetch_workbook_payload_for_diagnosis(self, _st, _sid, sheet_names=_sh_names)
+                            if payload:
+                                findings = gas_ws_insights.diagnose_workbook(payload)
+                                with _DIAG_LOCK:
+                                    cur_st = self._load()
+                                    dm = cur_st.setdefault("book_diagnosis", {})
+                                    dm[_sid] = {
+                                        "findings": findings,
+                                        "ts": time.time(),
+                                        "elapsed": round(time.perf_counter() - t0_bg, 2),
+                                        "stale": False,
+                                        "ver": gas_ws_insights.DIAG_VERSION,
+                                    }
+                                    if len(dm) > 5:
+                                        for old_sid in list(dm.keys())[:-5]:
+                                            dm.pop(old_sid, None)
+                                    self._save(cur_st)
+                        except Exception:
+                            pass
+                        finally:
+                            with _DIAG_LOCK:
+                                _DIAG_RUNNING.discard(_sid)
+
+                    with _DIAG_LOCK:
+                        if sid_lk not in _DIAG_RUNNING:
+                            _DIAG_RUNNING.add(sid_lk)
+                            threading.Thread(target=_bg_diag, daemon=True).start()
+                    if sid_lk in diag_map:
+                        ins.extend(d["text"] for d in (diag_map[sid_lk].get("findings") or [])[:8])
                 elif sid_lk and sid_lk in diag_map:
                     # ws_look は AI の材料＝毎回ブック全体の健診を重要度の順に渡す（一度伝えた物も省かない。省くのは ws_do の返事だけ）
                     ins.extend(d["text"] for d in (diag_map[sid_lk].get("findings") or [])[:8])
@@ -2118,6 +2199,13 @@ class WorkspaceManager:
                 item = None          # エンジンの道の直しの方が新しい → そちらを戻す
         if item:
             res = dr.undo(st, item, ok=bool(ok))
+            if res.get("ok") and isinstance(st.get("last_distill"), dict) and st["last_distill"].get("id") == tid:
+                try:
+                    import gas_ws_distill
+                    gas_ws_distill.mark_undone(st["last_distill"].get("key"))
+                except Exception:
+                    pass
+                st.pop("last_distill", None)
             self._save(st)
             t = {"name": item.get("name") or "", "sheet": item.get("sheet", "")}
             if res.get("ok"):
@@ -2129,6 +2217,14 @@ class WorkspaceManager:
                           "target_id": (st.get("target") or {}).get("id", "")})
         t = res.get("target") or {}
         if res.get("ok"):
+            if isinstance(st.get("last_distill"), dict) and st["last_distill"].get("id") == (t.get("id") or tid):
+                try:
+                    import gas_ws_distill
+                    gas_ws_distill.mark_undone(st["last_distill"].get("key"))
+                except Exception:
+                    pass
+                st.pop("last_distill", None)
+                self._save(st)
             if t.get("id"):
                 prev_cur = st.get("target") or {}
                 kept_sheet = t.get("sheet") or (prev_cur.get("sheet") if prev_cur.get("id") == t.get("id") else "")

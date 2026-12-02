@@ -1,0 +1,385 @@
+{
+  "schema_version": 1,
+  "tier_order": ["core", "extended", "complete"],
+  "domains": ["gas", "ws", "py", "system"],
+  "tools": {
+    "gas_shelf": {
+      "tier": "core",
+      "domain": "gas",
+      "access": "mixed",
+      "read_only_note": "apply=False強制・診断およびプレビューのみ"
+    },
+    "gas": {
+      "tier": "core",
+      "domain": "gas",
+      "access": "mixed",
+      "read_only_note": "読み取り系サブコマンドのみ許可"
+    },
+    "get_function": {
+      "tier": "core",
+      "domain": "gas",
+      "access": "read"
+    },
+    "patch_function": {
+      "tier": "core",
+      "domain": "gas",
+      "access": "write"
+    },
+    "deploy": {
+      "tier": "core",
+      "domain": "gas",
+      "access": "write"
+    },
+    "reload_tools": {
+      "tier": "core",
+      "domain": "system",
+      "access": "read"
+    },
+    "ws_look": {
+      "tier": "core",
+      "domain": "ws",
+      "access": "read"
+    },
+    "ws_find": {
+      "tier": "core",
+      "domain": "ws",
+      "access": "read"
+    },
+    "ws_do": {
+      "tier": "core",
+      "domain": "ws",
+      "access": "write"
+    },
+    "ws_undo": {
+      "tier": "core",
+      "domain": "ws",
+      "access": "write"
+    },
+
+    "list_projects": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "read"
+    },
+    "list_aliases": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "read"
+    },
+    "list_files": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "read"
+    },
+    "get_file": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "read"
+    },
+    "list_functions": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "read"
+    },
+    "search_code": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "read"
+    },
+    "list_deployments": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "read"
+    },
+    "list_versions": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "read"
+    },
+    "diff_version": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "read"
+    },
+    "list_backups": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "read"
+    },
+    "diff_backup": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "read"
+    },
+    "sync_status": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "read"
+    },
+    "diagnose": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "read"
+    },
+    "gas_dock": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "read"
+    },
+    "setup_check": {
+      "tier": "extended",
+      "domain": "system",
+      "access": "read"
+    },
+    "patch_code": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "write"
+    },
+    "batch_patch": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "write"
+    },
+    "add_function": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "write"
+    },
+    "replace_function": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "write"
+    },
+    "pull_project": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "write"
+    },
+    "push_project": {
+      "tier": "extended",
+      "domain": "gas",
+      "access": "write"
+    },
+
+    "xray": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "read"
+    },
+    "verify_frontend": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "read"
+    },
+    "inspect_ui": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "read"
+    },
+    "trace_rpc": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "read"
+    },
+    "diff_behavior": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "read"
+    },
+    "ledger": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "read"
+    },
+    "py_outline": {
+      "tier": "complete",
+      "domain": "py",
+      "access": "read"
+    },
+    "py_get_function": {
+      "tier": "complete",
+      "domain": "py",
+      "access": "read"
+    },
+    "gas_recipe": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "mixed",
+      "read_only_note": "apply=False・プレビューのみ"
+    },
+    "gas_scaffold": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "mixed",
+      "read_only_note": "apply=False・プレビュー/一覧のみ"
+    },
+    "clean_dead": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "mixed",
+      "read_only_note": "dry_run=True・プレビューのみ"
+    },
+    "set_alias": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "write"
+    },
+    "add_file": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "write"
+    },
+    "replace_file": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "write"
+    },
+    "restore_backup": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "write"
+    },
+    "restore_version": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "write"
+    },
+    "run_function": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "write"
+    },
+    "benchmark_function": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "write"
+    },
+    "verify_fix": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "write"
+    },
+    "clean_runner": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "write"
+    },
+    "call_webapp": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "write"
+    },
+    "design_skin": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "write"
+    },
+    "clone_web": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "write"
+    },
+    "py_patch_function": {
+      "tier": "complete",
+      "domain": "py",
+      "access": "write"
+    },
+    "add_channel": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "write",
+      "optional": true
+    },
+    "delete_alias": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "destructive"
+    },
+    "delete_file": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "destructive"
+    },
+    "delete_function": {
+      "tier": "complete",
+      "domain": "gas",
+      "access": "destructive"
+    }
+  },
+  "gas_read_only_subcommands": [
+    "help",
+    "setup",
+    "list",
+    "aliases",
+    "list-aliases",
+    "files",
+    "outline",
+    "funcs",
+    "xray",
+    "x-ray",
+    "blueprint",
+    "diagnose",
+    "diag",
+    "verify-ui",
+    "verify_frontend",
+    "inspect-ui",
+    "inspect_ui",
+    "screenshot",
+    "grep",
+    "get",
+    "func",
+    "backups",
+    "diff",
+    "versions",
+    "diff-prod",
+    "diff-version",
+    "status",
+    "sync-status",
+    "deployments",
+    "deps",
+    "trace-rpc",
+    "diff-behavior",
+    "ledger",
+    "dock",
+    "gas-dock",
+    "gas_dock",
+    "py-outline",
+    "py_outline",
+    "py-func",
+    "py_func",
+    "py-get",
+    "ws-check",
+    "ws_check",
+    "ws-misses",
+    "ws_misses",
+    "ws-active",
+    "ws_active",
+    "ws-now",
+    "ws_now",
+    "ws-recent",
+    "ws_recent",
+    "reload",
+    "reload-tools",
+    "reload_tools",
+    "tools",
+    "mode",
+    "tiers"
+  ],
+  "gas_mixed_subcommands": {
+    "shelf": { "forbidden_flags": ["--apply", "-a", "--deploy", "-d", "--force", "--no-dry-run"] },
+    "seiri": { "forbidden_flags": ["--apply", "-a", "--deploy", "-d", "--force", "--no-dry-run"] },
+    "gas-shelf": { "forbidden_flags": ["--apply", "-a", "--deploy", "-d", "--force", "--no-dry-run"] },
+    "gas_shelf": { "forbidden_flags": ["--apply", "-a", "--deploy", "-d", "--force", "--no-dry-run"] },
+    "recipe": { "forbidden_flags": ["--apply", "-a", "--deploy", "-d", "--force", "--no-dry-run"] },
+    "gas-recipe": { "forbidden_flags": ["--apply", "-a", "--deploy", "-d", "--force", "--no-dry-run"] },
+    "gas_recipe": { "forbidden_flags": ["--apply", "-a", "--deploy", "-d", "--force", "--no-dry-run"] },
+    "scaffold": { "forbidden_flags": ["--apply", "-a", "--deploy", "-d", "--force", "--no-dry-run"] },
+    "gas-scaffold": { "forbidden_flags": ["--apply", "-a", "--deploy", "-d", "--force", "--no-dry-run"] },
+    "gas_scaffold": { "forbidden_flags": ["--apply", "-a", "--deploy", "-d", "--force", "--no-dry-run"] },
+    "clean-dead": { "forbidden_flags": ["--apply", "-a", "--deploy", "-d", "--force", "--no-dry-run"] },
+    "clean_dead": { "forbidden_flags": ["--apply", "-a", "--deploy", "-d", "--force", "--no-dry-run"] },
+    "cleandead": { "forbidden_flags": ["--apply", "-a", "--deploy", "-d", "--force", "--no-dry-run"] }
+  },
+  "gas_combo_read_only_actions": ["help", "-h", "--help"]
+}

@@ -72,3 +72,5 @@ gas_combo_ext/
 # 脳（ws_agent）の走行の記録（使う人ごと・公開しない）
 .ws_agent_runs.jsonl
 .ws_agent_last.jsonl
+.ws_distill_cache.json
+.ws_train_history.jsonl

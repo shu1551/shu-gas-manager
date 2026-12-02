@@ -178,3 +178,146 @@ console.log('OK');
     proc = subprocess.run(["node", "-e", node_code], input=main_js, capture_output=True, text=True, encoding="utf-8", timeout=15)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "OK"
+
+
+def test_direct_promoted_shelves_sheet_checkbox_validation_banding():
+    """sheet.add / sheet.copy / checkbox / validation.number / validation.date / banding.add/remove が Direct で正しいリクエストと undo を組むこと"""
+    from unittest.mock import MagicMock
+    import gas_ws_direct
+
+    ex = gas_ws_direct.DirectRunner(mgr=MagicMock())
+    snap = gas_ws_direct.Snapshot({
+        "sheets": [{
+            "properties": {"sheetId": 10, "title": "売上", "index": 0},
+            "bandedRanges": [{
+                "bandedRangeId": 777,
+                "range": {"sheetId": 10, "startRowIndex": 0, "endRowIndex": 5, "startColumnIndex": 0, "endColumnIndex": 3},
+                "rowProperties": {},
+            }],
+            "data": [{
+                "startRow": 0,
+                "startColumn": 0,
+                "rowData": [
+                    {"values": [{}, {}, {}]},
+                    {"values": [{}, {"userEnteredValue": {"stringValue": "既存"}}, {}]},
+                ],
+            }],
+        }]
+    })
+    tb = {"header_row": 1, "first_col": "A", "last_col": "C", "data": "2-5", "columns": []}
+
+    # 1. sheet.add & sheet.copy
+    req_add, undo_add, chg_add, _ = ex._build([{"shelf": "sheet.add", "name": "新規"}], "売上", tb, snap)
+    assert "addSheet" in req_add[0] and "deleteSheet" in undo_add[0]
+    assert req_add[0]["addSheet"]["properties"]["title"] == "新規"
+
+    req_cp, undo_cp, _, _ = ex._build([{"shelf": "sheet.copy", "name": "売上", "as": "控え複製"}], "売上", tb, snap)
+    assert req_cp[0]["duplicateSheet"]["sourceSheetId"] == 10
+    assert req_cp[0]["duplicateSheet"]["newSheetName"] == "控え複製"
+    assert "deleteSheet" in undo_cp[0]
+
+    # 2. checkbox: 空セルなら直接、既存値あり(B2)で ok=False なら Skip
+    req_cb, undo_cb, _, _ = ex._build([{"shelf": "checkbox", "range": "A2"}], "売上", tb, snap)
+    assert req_cb[0]["setDataValidation"]["rule"]["condition"]["type"] == "BOOLEAN"
+    assert "setDataValidation" in undo_cb[0]
+    assert any("updateCells" in u and u["updateCells"].get("fields") == "userEnteredValue" for u in undo_cb)
+    try:
+        ex._build([{"shelf": "checkbox", "range": "B2"}], "売上", tb, snap)
+        assert False, "既存値ありで ok=False なら Skip すべき"
+    except gas_ws_direct.Skip:
+        pass
+
+    # 3. validation.number & validation.date
+    req_vn, _, _, _ = ex._build([{"shelf": "validation.number", "range": "C2:C5", "min": 0, "max": 100}], "売上", tb, snap)
+    assert req_vn[0]["setDataValidation"]["rule"]["condition"]["type"] == "NUMBER_BETWEEN"
+    req_vd, _, _, _ = ex._build([{"shelf": "validation.date", "range": "A2:A5"}], "売上", tb, snap)
+    assert req_vd[0]["setDataValidation"]["rule"]["condition"]["type"] == "DATE_IS_VALID"
+
+    # 4. banding.add (既存 777 を消してから追加 + undo で両方復元) & banding.remove
+    req_ba, undo_ba, _, _ = ex._build([{"shelf": "banding.add", "theme": "blue"}], "売上", tb, snap)
+    assert any("deleteBanding" in r and r["deleteBanding"]["bandedRangeId"] == 777 for r in req_ba)
+    assert any("addBanding" in r for r in req_ba)
+    assert any("addBanding" in u and u["addBanding"]["bandedRange"]["bandedRangeId"] == 777 for u in undo_ba)
+    assert any("deleteBanding" in u for u in undo_ba)
+
+    req_br, undo_br, _, _ = ex._build([{"shelf": "banding.remove"}], "売上", tb, snap)
+    assert req_br == [{"deleteBanding": {"bandedRangeId": 777}}]
+    assert undo_br[0]["addBanding"]["bandedRange"]["bandedRangeId"] == 777
+
+    # 交互色がないシートで banding.remove すると already スキップ（空 batchUpdate を防ぐ）
+    snap_empty = gas_ws_direct.Snapshot({"sheets": [{"properties": {"sheetId": 10, "title": "売上", "index": 0}, "bandedRanges": [], "data": []}]})
+    req_br0, undo_br0, _, _ = ex._build([{"shelf": "banding.remove"}], "売上", tb, snap_empty)
+    assert req_br0 == [] and undo_br0 == [] and len(ex._last_already) == 1
+
+    # 5. sheet.move & clear.all
+    snap2 = gas_ws_direct.Snapshot({
+        "sheets": [
+            {"properties": {"sheetId": 10, "title": "売上", "index": 0}, "data": [
+                {"rowData": [
+                    {"values": [{}, {}, {}]},
+                    {"values": [{}, {"userEnteredValue": {"stringValue": "消える値"}, "userEnteredFormat": {"backgroundColor": {"red": 1}}}, {}]},
+                ]}
+            ]},
+            {"properties": {"sheetId": 11, "title": "集計", "index": 1}, "data": []},
+        ]
+    })
+    req_mv, undo_mv, _, _ = ex._build([{"shelf": "sheet.move", "name": "集計", "index": 1}], "売上", tb, snap2)
+    assert req_mv == [{"updateSheetProperties": {"properties": {"sheetId": 11, "index": 0}, "fields": "index"}}]
+    assert undo_mv == [{"updateSheetProperties": {"properties": {"sheetId": 11, "index": 1}, "fields": "index"}}]
+
+    req_ca, undo_ca, _, _ = ex._build([{"shelf": "clear.all", "range": "B2", "ok": True}], "売上", tb, snap2)
+    assert req_ca[0]["updateCells"]["fields"] == "userEnteredValue,userEnteredFormat"
+    assert undo_ca[0]["updateCells"]["fields"] == "userEnteredValue,userEnteredFormat"
+    assert undo_ca[0]["updateCells"]["rows"][0]["values"][0]["userEnteredValue"] == {"stringValue": "消える値"}
+    try:
+        ex._plan([{"shelf": "clear.all", "range": "B2"}], "売上", tb, ["売上", "集計"])
+        assert False, "ok なしの clear.all は Skip すべき"
+    except gas_ws_direct.Skip:
+        pass
+
+    # 6. _before(): allow_light=True かつ A1:Z60 内なら _light_seen を使い回し、allow_light=False や範囲外では _get を呼ぶ
+    get_calls = []
+    ex.mgr._light_full = None
+    ex.mgr._light_seen = ("SS1", "売上", {"snap": snap2, "table": tb, "sheet": "売上"})
+    ex._get = lambda st, sid, ranges, extra_fields="": (get_calls.append(ranges) or snap2)
+    got_reuse = ex._before({}, {"id": "SS1"}, "売上", ["売上!A1:C5"], allow_light=True)
+    assert got_reuse is snap2 and get_calls == []
+    got_multi = ex._before({}, {"id": "SS1"}, "売上", ["売上!A1:C5"], allow_light=False)
+    assert len(get_calls) == 1
+    got_wide = ex._before({}, {"id": "SS1"}, "売上", ["売上!A1:C80"], allow_light=True)
+    assert len(get_calls) == 2
+
+    # 7. copy.format & checkbox.toggle
+    req_cf, undo_cf, chg_cf, _ = ex._build([{"shelf": "copy.format", "from": "A1", "to": "B1:C2"}], "売上", tb, snap2)
+    assert req_cf[0]["copyPaste"]["pasteType"] == "PASTE_FORMAT"
+    assert undo_cf[0]["updateCells"]["fields"] == "userEnteredFormat"
+    assert chg_cf and "書式のみ貼り付け" in chg_cf[0]
+
+    snap_cb = gas_ws_direct.Snapshot({
+        "sheets": [{
+            "properties": {"sheetId": 10, "title": "売上", "index": 0},
+            "data": [{
+                "startRow": 0,
+                "startColumn": 0,
+                "rowData": [
+                    {"values": [{"userEnteredValue": {"boolValue": False}}, {"userEnteredValue": {"boolValue": True}}]},
+                ],
+            }],
+        }]
+    })
+    req_on, undo_on, chg_on, _ = ex._build([{"shelf": "checkbox.toggle", "range": "A1:B1", "mode": "on"}], "売上", tb, snap_cb)
+    assert req_on[0]["updateCells"]["rows"][0]["values"] == [
+        {"userEnteredValue": {"boolValue": True}},
+        {"userEnteredValue": {"boolValue": True}},
+    ]
+    assert undo_on[0]["updateCells"]["rows"][0]["values"] == [
+        {"userEnteredValue": {"boolValue": False}},
+        {"userEnteredValue": {"boolValue": True}},
+    ]
+    assert "ON（1 件）" in chg_on[0]
+    req_inv, _, chg_inv, _ = ex._build([{"shelf": "checkbox.toggle", "range": "A1:B1", "mode": "invert"}], "売上", tb, snap_cb)
+    assert req_inv[0]["updateCells"]["rows"][0]["values"] == [
+        {"userEnteredValue": {"boolValue": True}},
+        {"userEnteredValue": {"boolValue": False}},
+    ]
+    assert "INVERT（2 件）" in chg_inv[0]

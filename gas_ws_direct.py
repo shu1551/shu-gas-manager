@@ -24,6 +24,7 @@ import requests
 FP_FILE = Path(__file__).resolve().parent / ".ws_direct_fp.json"   # 後ろで取った指紋（git に入れない）
 _PENDING = {}            # 控えの番号 → 指紋を取っている裏の糸
 _FP_LOCK = threading.Lock()
+_FP_SESSION = requests.Session()
 # 表の末尾の集計の段（合計・小計・消費税 等）の見出し。workspace_engine.gs の findTable_ と同じ
 _FOOTER_LABEL_RE = re.compile(r"^(合計|総計|小計|税込合計|税抜合計|消費税|外税|内税|税額|値引き?|割引|計|平均|最大値?|最小値?|件数|total|subtotal|tax|sum)", re.I)
 
@@ -31,10 +32,14 @@ SHEETS = "https://sheets.googleapis.com/v4/spreadsheets/"
 TOKEN_LIFE = 45 * 60          # GAS の鍵はおよそ 1 時間。余裕を見て 45 分で取り直す
 LEDGER_KEEP = 30
 DIRECT_SHELVES = {"format", "format.negred", "font.unify", "bg.clear", "freeze", "unfreeze", "width", "write",
-                  "clear.values", "clear.format", "sort", "rows.insert", "cols.insert", "cf.clear",
+                  "clear.values", "clear.all", "clear.format", "sort", "rows.insert", "cols.insert", "cf.clear",
                   "sheet.rename", "sheet.hide", "sheet.show", "sheet.color", "sheet.gridlines",
+                  "sheet.add", "sheet.copy", "sheet.move",
                   "filter.on", "filter.off", "rows.hide", "rows.show", "cols.hide", "cols.show",
-                  "note.set", "note.clear", "fmt.copy", "cf.add", "sheet.new", "_raw", "filter.where"}
+                  "note.set", "note.clear", "fmt.copy", "copy.format", "cf.add", "sheet.new", "_raw", "filter.where",
+                  "validation.list", "validation.clear", "validation.number", "validation.date",
+                  "checkbox", "checkbox.toggle",
+                  "banding.add", "banding.remove"}
 _SHARED_DEFS_FILE = Path(__file__).resolve().parent / "ws_shared_defs.json"
 
 
@@ -179,6 +184,7 @@ class Snapshot:
             p = sh.get("properties") or {}
             ent = self.sheets.setdefault(p.get("title"), {"props": p, "filter": sh.get("basicFilter"), "merges": sh.get("merges") or [],
                                                           "cf_rules": sh.get("conditionalFormats") or [],
+                                                          "bandings": sh.get("bandedRanges") or [],
                                                           "cells": {}, "colpx": {}, "rowpx": {}, "colhid": {}, "rowhid": {}})
             for d in sh.get("data") or []:
                 r0, c0 = d.get("startRow", 0), d.get("startColumn", 0)
@@ -269,9 +275,9 @@ class DirectRunner:
         params = [("ranges", r) for r in ranges] + [("fields", _FULL_FIELDS)]
         return Snapshot(self._call(st, "GET", SHEETS + sid, params=params))
 
-    def _before(self, st, tgt, sheet, ranges):
+    def _before(self, st, tgt, sheet, ranges, allow_light=True):
         """撃つ前の読み。同じ呼び出しで先撃ちが今のシートの A1:Z60 を読んでいて、読む範囲がその中に収まれば使い回す"""
-        lf = getattr(self.mgr, "_light_full", None) or getattr(self.mgr, "_light_seen", None)
+        lf = (getattr(self.mgr, "_light_full", None) or getattr(self.mgr, "_light_seen", None)) if allow_light else None
         if lf and lf[0] == tgt.get("id") and lf[1] == sheet:
             ok_all = True
             for rg in ranges:
@@ -389,8 +395,8 @@ class DirectRunner:
                 if r_end * col_num(tb["last_col"]) > 1000:
                     raise Skip("範囲が広いのでエンジンの道へ")
                 ranges.add(f"{q(sh)}!A1:{tb['last_col']}{r_end}")
-            elif s == "clear.values":
-                if not op.get("ok") or op.get("only") == "constants" or not op.get("range"):
+            elif s in ("clear.values", "clear.all"):
+                if not op.get("ok") or (s == "clear.values" and op.get("only") == "constants") or not op.get("range"):
                     raise Skip("確認・指定条件のためエンジンの道へ")
                 r1, c1, r2, c2 = parse_a1(op["range"])
                 if (r2 - r1 + 1) * (c2 - c1 + 1) > 400:
@@ -490,12 +496,17 @@ class DirectRunner:
                 if not op.get("range") or not op.get("when"):
                     raise Skip("range と when が要る")
                 parse_a1(op["range"])
-            elif s == "fmt.copy":      # 直の道の中だけの手（値を書く棚を組み替えたときの書式の写し）
-                fr1, fc1, fr2, fc2 = parse_a1(op["from"])
-                tr1, tc1, tr2, tc2 = parse_a1(op["to"])
-                if (fr2 - fr1, fc2 - fc1) != (tr2 - tr1, tc2 - tc1):
+            elif s in ("fmt.copy", "copy.format"):
+                fr_s, to_s = str(op.get("from") or ""), str(op.get("to") or "")
+                if not fr_s or not to_s or "!" in fr_s or "!" in to_s:
+                    raise Skip("シート跨ぎ・範囲省略はエンジンの道へ")
+                fr1, fc1, fr2, fc2 = parse_a1(fr_s)
+                tr1, tc1, tr2, tc2 = parse_a1(to_s)
+                if s == "fmt.copy" and (fr2 - fr1, fc2 - fc1) != (tr2 - tr1, tc2 - tc1):
                     raise Skip("写しの大きさが違う")
-                ranges.add(f"{q(sh)}!{op['to']}")
+                if (tr2 - tr1 + 1) * (tc2 - tc1 + 1) > 1000:
+                    raise Skip("貼付先が広いためエンジンの道へ")
+                ranges.add(f"{q(sh)}!{a1(tr1, tc1, tr2, tc2)}")
             elif s in ("sheet.rename", "sheet.hide", "sheet.color"):
                 if op.get("name"):
                     ranges.add(f"{q(op['name'])}!A1")
@@ -518,6 +529,61 @@ class DirectRunner:
             elif s == "filter.on":
                 if op.get("range"):
                     ranges.add(f"{q(sh)}!{op['range']}")
+            elif s == "validation.list":
+                if not op.get("range") or (not op.get("items") and not op.get("from")):
+                    raise Skip("validation.list の指定が足りない")
+                rg_str = str(op["range"]).strip()
+                if "!" in rg_str:
+                    raise Skip("別シート指定はエンジンの道へ")
+                r1, c1, r2, c2 = parse_a1(rg_str)
+                ranges.add(f"{q(sh)}!{a1(r1, c1, r2, c2)}")
+            elif s == "checkbox.toggle":
+                rg_str = str(op.get("range") or "").strip()
+                if not rg_str or "!" in rg_str:
+                    raise Skip("checkbox.toggle の範囲不正はエンジンの道へ")
+                r1, c1, r2, c2 = parse_a1(rg_str)
+                if (r2 - r1 + 1) * (c2 - c1 + 1) > 2000:
+                    raise Skip("範囲が広いためエンジンの道へ")
+                ranges.add(f"{q(sh)}!{a1(r1, c1, r2, c2)}")
+            elif s == "validation.clear" or s in ("checkbox", "validation.number", "validation.date"):
+                if not op.get("range"):
+                    raise Skip("range が要る")
+                rg_str = str(op["range"]).strip()
+                if "!" in rg_str:
+                    raise Skip("別シート指定はエンジンの道へ")
+                r1, c1, r2, c2 = parse_a1(rg_str)
+                ranges.add(f"{q(sh)}!{a1(r1, c1, r2, c2)}")
+            elif s == "sheet.add":
+                if op.get("rename") or op.get("move") or op.get("before") or not op.get("name"):
+                    raise Skip("複雑な sheet.add はエンジンの道へ")
+                nm_add = str(op["name"]).strip()
+                if not nm_add or nm_add in (sheets_known or []):
+                    raise Skip("既存シートまたは名前空はエンジンの道へ")
+            elif s == "sheet.copy":
+                if op.get("before") or not op.get("name") or not op.get("as"):
+                    raise Skip("before または名前省略の sheet.copy はエンジンの道へ")
+                src_nm = str(op["name"]).strip()
+                as_nm = str(op["as"]).strip()
+                if not as_nm or as_nm in (sheets_known or []):
+                    raise Skip("コピー先名不正または重複はエンジンの道へ")
+                ranges.add(f"{q(src_nm)}!A1")
+            elif s == "sheet.move":
+                nm_mv = str(op.get("name") or sh).strip()
+                if not nm_mv or op.get("index") is None:
+                    raise Skip("sheet.move の引数不足")
+                if sheets_known and nm_mv not in sheets_known:
+                    raise Skip("対象シート不明のためエンジンの道へ")
+                pass
+            elif s in ("banding.add", "banding.remove"):
+                if op.get("range"):
+                    r1, c1, r2, c2 = parse_a1(op["range"])
+                    ranges.add(f"{q(sh)}!{a1(r1, c1, r2, c2)}")
+                elif tb:
+                    f, l = self._table_rows(tb)
+                    r_end = tb.get("total_row") or l
+                    ranges.add(f"{q(sh)}!{tb['first_col']}{tb['header_row']}:{tb['last_col']}{r_end}")
+                else:
+                    raise Skip("範囲が分からない")
             elif s in ("freeze", "unfreeze", "filter.off", "sheet.gridlines"):
                 if s == "sheet.gridlines" and op.get("all_sheets"):
                     raise Skip("all_sheets はエンジンの道へ")
@@ -620,6 +686,44 @@ class DirectRunner:
             if s == "sheet.new":
                 req.append({"addSheet": {"properties": {"sheetId": op["sheet_id"], "title": op["name"], "index": op["index"]}}})
                 undo.append({"deleteSheet": {"sheetId": op["sheet_id"]}})     # 戻しは最後にシートごと消す
+                continue
+            if s == "sheet.add":
+                used_sids = {int(v["props"]["sheetId"]) for v in snap.sheets.values() if v.get("props") and v["props"].get("sheetId") is not None}
+                new_sid = (int(time.time() * 1000) % 100000000) + 1000000
+                while new_sid in used_sids:
+                    new_sid += 1
+                used_sids.add(new_sid)
+                nm_add = str(op["name"]).strip()
+                req.append({"addSheet": {"properties": {"sheetId": new_sid, "title": nm_add, "index": len(snap.sheets)}}})
+                undo.append({"deleteSheet": {"sheetId": new_sid}})
+                changed.append(f"{nm_add}! シートを追加")
+                continue
+            if s == "sheet.copy":
+                src_ent = snap.sheet(str(op["name"]).strip())
+                src_sid = src_ent["props"]["sheetId"]
+                used_sids = {int(v["props"]["sheetId"]) for v in snap.sheets.values() if v.get("props") and v["props"].get("sheetId") is not None}
+                new_sid = (int(time.time() * 1000) % 100000000) + 2000000
+                while new_sid in used_sids:
+                    new_sid += 1
+                as_nm = str(op["as"]).strip()
+                req.append({"duplicateSheet": {"sourceSheetId": src_sid, "insertSheetIndex": len(snap.sheets), "newSheetId": new_sid, "newSheetName": as_nm}})
+                undo.append({"deleteSheet": {"sheetId": new_sid}})
+                changed.append(f"{as_nm}! シート「{op['name']}」を複製（名前: {as_nm}）")
+                continue
+            if s == "sheet.move":
+                nm_mv = str(op.get("name") or shn).strip()
+                ent_mv = snap.sheet(nm_mv)
+                sid_mv = ent_mv["props"]["sheetId"]
+                old_idx = int(ent_mv["props"].get("index", 0))
+                total_sh = max(1, len(snap.sheets))
+                new_idx = max(0, min(total_sh - 1, int(op["index"]) - 1))
+                if new_idx == old_idx:
+                    already.append(f"{nm_mv}!（すでに {new_idx + 1} 番目）")
+                    continue
+                req.append({"updateSheetProperties": {"properties": {"sheetId": sid_mv, "index": new_idx}, "fields": "index"}})
+                undo.insert(0, {"updateSheetProperties": {"properties": {"sheetId": sid_mv, "index": old_idx}, "fields": "index"}})
+                area(nm_mv, 0, 0, 0, 0)
+                changed.append(f"{nm_mv}! シートの順番を {new_idx + 1} 番目へ移動")
                 continue
             if s == "_raw":
                 req.extend(op["requests"])
@@ -816,18 +920,20 @@ class DirectRunner:
                 undo.insert(0, {"deleteConditionalFormatRule": {"sheetId": sid, "index": idx}})
                 area(shn, 0, 0, 0, 0)
                 changed.append(f"{shn}!{op['range']} 条件付き書式を付与（when: {op['when']}）")
-            elif s == "fmt.copy":
+            elif s in ("fmt.copy", "copy.format"):
                 fr1, fc1, fr2, fc2 = parse_a1(op["from"])
                 tr1, tc1, tr2, tc2 = parse_a1(op["to"])
                 rows_u = []
                 for r in range(tr1, tr2 + 1):
-                    rows_u.append({"values": [{"userEnteredFormat": ((ent["cells"].get((r, c)) or {}).get("userEnteredFormat") or {})}
+                    rows_u.append({"values": [{"userEnteredFormat": clean_format((ent["cells"].get((r, c)) or {}).get("userEnteredFormat"))}
                                               for c in range(tc1, tc2 + 1)]})
                 undo.insert(0, {"updateCells": {"start": {"sheetId": sid, "rowIndex": tr1 - 1, "columnIndex": tc1 - 1},
                                                 "rows": rows_u, "fields": "userEnteredFormat"}})
                 req.append({"copyPaste": {"source": grid(sid, fr1, fc1, fr2, fc2), "destination": grid(sid, tr1, tc1, tr2, tc2),
                                           "pasteType": "PASTE_FORMAT", "pasteOrientation": "NORMAL"}})
                 area(shn, tr1, tc1, tr2, tc2)
+                if s == "copy.format":
+                    changed.append(f"{shn}!{a1(tr1, tc1, tr2, tc2)} 書式のみ貼り付け")
             elif s == "write":
                 for k, v in op["cells"].items():
                     r1, c1, r2, c2 = parse_a1(k)
@@ -1073,16 +1179,33 @@ class DirectRunner:
                 undo.insert(0, {"updateCells": {"range": g, "rows": rows, "fields": ",".join(flds)}})
                 area(shn, r1, c1, r2, c2)
                 changed.append(f"{shn}! フォントを「{font_nm}」" + (f"・{sz}pt " if sz > 0 else "") + "に統一")
-            elif s == "clear.values":
+            elif s in ("clear.values", "clear.all"):
                 r1, c1, r2, c2 = parse_a1(op["range"])
                 g = grid(sid, r1, c1, r2, c2)
-                req.append({"updateCells": {"range": g, "fields": "userEnteredValue"}})
-                rows = [{"values": [{"userEnteredValue": (ent["cells"].get((r, c)) or {}).get("userEnteredValue")}
-                                    if (ent["cells"].get((r, c)) or {}).get("userEnteredValue") else {}
-                                    for c in range(c1, c2 + 1)]} for r in range(r1, r2 + 1)]
-                undo.insert(0, {"updateCells": {"range": g, "rows": rows, "fields": "userEnteredValue"}})
+                if s == "clear.values":
+                    req.append({"updateCells": {"range": g, "fields": "userEnteredValue"}})
+                    rows = [{"values": [{"userEnteredValue": (ent["cells"].get((r, c)) or {}).get("userEnteredValue")}
+                                        if (ent["cells"].get((r, c)) or {}).get("userEnteredValue") else {}
+                                        for c in range(c1, c2 + 1)]} for r in range(r1, r2 + 1)]
+                    undo.insert(0, {"updateCells": {"range": g, "rows": rows, "fields": "userEnteredValue"}})
+                    changed.append(f"{shn}!{a1(r1, c1, r2, c2)} 値を消去")
+                else:
+                    req.append({"updateCells": {"range": g, "fields": "userEnteredValue,userEnteredFormat"}})
+                    rows = []
+                    for r in range(r1, r2 + 1):
+                        vals = []
+                        for c in range(c1, c2 + 1):
+                            cell = ent["cells"].get((r, c)) or {}
+                            c_u = {}
+                            if cell.get("userEnteredValue"):
+                                c_u["userEnteredValue"] = cell["userEnteredValue"]
+                            if cell.get("userEnteredFormat"):
+                                c_u["userEnteredFormat"] = clean_format(cell["userEnteredFormat"])
+                            vals.append(c_u)
+                        rows.append({"values": vals})
+                    undo.insert(0, {"updateCells": {"range": g, "rows": rows, "fields": "userEnteredValue,userEnteredFormat"}})
+                    changed.append(f"{shn}!{a1(r1, c1, r2, c2)} 値と書式をクリア")
                 area(shn, r1, c1, r2, c2)
-                changed.append(f"{shn}!{a1(r1, c1, r2, c2)} 値を消去")
             elif s == "clear.format":
                 r1, c1, r2, c2 = parse_a1(op["range"])
                 g = grid(sid, r1, c1, r2, c2)
@@ -1166,6 +1289,176 @@ class DirectRunner:
                     undo.append({"addConditionalFormatRule": {"rule": rule, "index": idx_cf}})
                 area(shn, 0, 0, 0, 0)
                 changed.append(f"{shn}!{op.get('range') or 'シート全体'} 条件付き書式を解除（{len(targets_cf)} 件）")
+            elif s == "checkbox.toggle":
+                r1, c1, r2, c2 = parse_a1(op["range"])
+                mode = str(op.get("mode") or "off").lower()
+                if mode not in ("on", "off", "invert"):
+                    raise Skip("未知の checkbox.toggle モード")
+                cells_map = ent.get("cells") or {}
+                toggled = 0
+                new_rows, old_rows = [], []
+                for rr in range(r1, r2 + 1):
+                    nv_list, ov_list = [], []
+                    for cc in range(c1, c2 + 1):
+                        uv = (cells_map.get((rr, cc)) or {}).get("userEnteredValue") or {}
+                        ov_list.append({"userEnteredValue": uv} if uv else {})
+                        if "formulaValue" not in uv and "boolValue" in uv:
+                            cur_b = bool(uv["boolValue"])
+                            tgt_b = True if mode == "on" else (not cur_b if mode == "invert" else False)
+                            if tgt_b != cur_b:
+                                toggled += 1
+                            nv_list.append({"userEnteredValue": {"boolValue": tgt_b}})
+                        else:
+                            nv_list.append({"userEnteredValue": uv} if uv else {})
+                    new_rows.append({"values": nv_list})
+                    old_rows.append({"values": ov_list})
+                if toggled == 0:
+                    already.append(f"{shn}!{a1(r1, c1, r2, c2)}（チェック変更なし）")
+                    continue
+                g = grid(sid, r1, c1, r2, c2)
+                req.append({"updateCells": {"range": g, "rows": new_rows, "fields": "userEnteredValue"}})
+                undo.insert(0, {"updateCells": {"range": g, "rows": old_rows, "fields": "userEnteredValue"}})
+                area(shn, r1, c1, r2, c2)
+                changed.append(f"{shn}!{a1(r1, c1, r2, c2)} チェックボックスを {mode.upper()}（{toggled} 件）")
+            elif s in ("validation.list", "validation.clear", "checkbox", "validation.number", "validation.date"):
+                rg_str = str(op.get("range") or "").strip()
+                if not rg_str or "!" in rg_str:
+                    raise Skip("範囲が不正または別シート指定")
+                r1, c1, r2, c2 = parse_a1(rg_str)
+                if (r2 - r1 + 1) * (c2 - c1 + 1) > 2000:
+                    raise Skip("範囲が大きいためエンジンの道へ")
+                g = grid(sid, r1, c1, r2, c2)
+                cells_map = ent.get("cells") or {}
+                if s == "checkbox":
+                    if not op.get("ok"):
+                        for rr in range(r1, r2 + 1):
+                            for cc in range(c1, c2 + 1):
+                                if (cells_map.get((rr, cc)) or {}).get("userEnteredValue"):
+                                    raise Skip("既存値があるため確認へ")
+                    rule = {"condition": {"type": "BOOLEAN"}, "showCustomUi": True}
+                    req.append({"setDataValidation": {"range": g, "rule": rule}})
+                    changed.append(f"{shn}!{a1(r1, c1, r2, c2)} チェックボックスを設定")
+                elif s == "validation.number":
+                    v_min, v_max = op.get("min"), op.get("max")
+                    if v_min is not None and v_max is not None:
+                        cond = {"type": "NUMBER_BETWEEN", "values": [{"userEnteredValue": str(v_min)}, {"userEnteredValue": str(v_max)}]}
+                    elif v_min is not None:
+                        cond = {"type": "NUMBER_GREATER_THAN_EQ", "values": [{"userEnteredValue": str(v_min)}]}
+                    elif v_max is not None:
+                        cond = {"type": "NUMBER_LESS_THAN_EQ", "values": [{"userEnteredValue": str(v_max)}]}
+                    else:
+                        cond = {"type": "CUSTOM_FORMULA", "values": [{"userEnteredValue": f"=ISNUMBER({a1(r1, c1, r1, c1)})"}]}
+                    rule = {"condition": cond, "showCustomUi": True, "strict": True}
+                    req.append({"setDataValidation": {"range": g, "rule": rule}})
+                    changed.append(f"{shn}!{a1(r1, c1, r2, c2)} 数値限定の入力規則を設定")
+                elif s == "validation.date":
+                    rule = {"condition": {"type": "DATE_IS_VALID"}, "showCustomUi": True, "strict": True}
+                    req.append({"setDataValidation": {"range": g, "rule": rule}})
+                    changed.append(f"{shn}!{a1(r1, c1, r2, c2)} 日付限定の入力規則を設定")
+                elif s == "validation.list":
+                    if op.get("items"):
+                        raw_items = op["items"] if isinstance(op["items"], list) else [op["items"]]
+                        items_list = [str(x) for x in raw_items if str(x) != ""]
+                        if not items_list:
+                            raise Skip("items が空")
+                        cond = {"type": "ONE_OF_LIST", "values": [{"userEnteredValue": x} for x in items_list]}
+                    elif op.get("from"):
+                        from_s = str(op["from"]).strip()
+                        if not from_s:
+                            raise Skip("from が空")
+                        if from_s.startswith("="):
+                            formula = from_s
+                        elif "!" in from_s:
+                            formula = f"={from_s}"
+                        else:
+                            formula = f"={q(shn)}!{from_s}"
+                        cond = {"type": "ONE_OF_RANGE", "values": [{"userEnteredValue": formula}]}
+                    else:
+                        raise Skip("items か from が要る")
+                    strict = True if op.get("strict") is None else bool(op["strict"])
+                    rule = {"condition": cond, "showCustomUi": True, "strict": strict}
+                    req.append({"setDataValidation": {"range": g, "rule": rule}})
+                    changed.append(f"{shn}!{a1(r1, c1, r2, c2)} プルダウン入力規則を設定")
+                else:
+                    req.append({"setDataValidation": {"range": g}})
+                    changed.append(f"{shn}!{a1(r1, c1, r2, c2)} 入力規則を解除")
+                undo_reqs = [{"setDataValidation": {"range": g}}]
+                if s == "checkbox":
+                    rows_uv = [
+                        {"values": [{"userEnteredValue": (cells_map.get((rr, cc)) or {}).get("userEnteredValue")}
+                                    if (cells_map.get((rr, cc)) or {}).get("userEnteredValue") else {}
+                                    for cc in range(c1, c2 + 1)]}
+                        for rr in range(r1, r2 + 1)
+                    ]
+                    undo_reqs.append({"updateCells": {"range": g, "rows": rows_uv, "fields": "userEnteredValue"}})
+                for rr in range(r1, r2 + 1):
+                    for cc in range(c1, c2 + 1):
+                        old_dv = (cells_map.get((rr, cc)) or {}).get("dataValidation")
+                        if old_dv:
+                            undo_reqs.append({"setDataValidation": {"range": grid(sid, rr, cc, rr, cc), "rule": old_dv}})
+                undo[:0] = undo_reqs
+                area(shn, r1, c1, r2, c2)
+            elif s in ("banding.add", "banding.remove"):
+                if op.get("range"):
+                    r1, c1, r2, c2 = parse_a1(op["range"])
+                elif tb:
+                    f, l = self._table_rows(tb)
+                    r1, c1 = int(tb["header_row"]), col_num(tb["first_col"])
+                    r2, c2 = int(tb.get("total_row") or l), col_num(tb["last_col"])
+                else:
+                    raise Skip("範囲が分からない")
+                existing_bs = list(ent.get("bandings") or [])
+                hit_bs = [
+                    b for b in existing_bs
+                    if b.get("range") and _intersects(
+                        {
+                            "startRowIndex": int(b["range"].get("startRowIndex") or 0),
+                            "endRowIndex": int(b["range"].get("endRowIndex") or 0),
+                            "startColumnIndex": int(b["range"].get("startColumnIndex") or 0),
+                            "endColumnIndex": int(b["range"].get("endColumnIndex") or 0),
+                        },
+                        r1, c1, r2, c2,
+                    )
+                ]
+                if s == "banding.remove" and not hit_bs:
+                    hit_bs = existing_bs
+                for hb in hit_bs:
+                    bid_old = hb.get("bandedRangeId")
+                    if bid_old is not None:
+                        req.append({"deleteBanding": {"bandedRangeId": bid_old}})
+                        undo.append({"addBanding": {"bandedRange": hb}})
+                if s == "banding.add":
+                    theme_key = str(op.get("theme") or "gray").strip().lower()
+                    theme_palettes = {
+                        "gray": ("#bdbdbd", "#ffffff", "#f3f3f3", "#dedede"),
+                        "grey": ("#bdbdbd", "#ffffff", "#f3f3f3", "#dedede"),
+                        "blue": ("#4a86e8", "#ffffff", "#e8f0fe", "#d2e3fc"),
+                        "green": ("#6aa84f", "#ffffff", "#e6f4ea", "#ceead6"),
+                        "orange": ("#e69138", "#ffffff", "#fef3e2", "#fce5cd"),
+                    }
+                    pal = theme_palettes.get(theme_key)
+                    if not pal:
+                        raise Skip("知らない交互色テーマ")
+                    used_bids = {int(b.get("bandedRangeId")) for b in existing_bs if b.get("bandedRangeId") is not None}
+                    new_bid = (int(time.time() * 1000) % 100000000) + 3000000
+                    while new_bid in used_bids:
+                        new_bid += 1
+                    row_props = {
+                        "headerColor": rgb(pal[0]) if (not tb or r1 == int(tb["header_row"])) else None,
+                        "firstBandColor": rgb(pal[1]),
+                        "secondBandColor": rgb(pal[2]),
+                        "footerColor": rgb(pal[3]) if (tb and tb.get("total_row") and r2 == int(tb["total_row"])) else None,
+                    }
+                    row_props = {k: v for k, v in row_props.items() if v is not None}
+                    req.append({"addBanding": {"bandedRange": {"bandedRangeId": new_bid, "range": grid(sid, r1, c1, r2, c2), "rowProperties": row_props}}})
+                    undo.append({"deleteBanding": {"bandedRangeId": new_bid}})
+                    changed.append(f"{shn}!{a1(r1, c1, r2, c2)} 交互の背景色（{theme_key}）を設定")
+                else:
+                    if not any("deleteBanding" in r for r in req):
+                        already.append(f"{shn}!{a1(r1, c1, r2, c2)}（交互の背景色なし）")
+                        continue
+                    changed.append(f"{shn}!{a1(r1, c1, r2, c2)} 交互の背景色を解除")
+                area(shn, r1, c1, r2, c2)
         self._last_already = already
         return req, undo, changed, touched
 
@@ -1184,7 +1477,8 @@ class DirectRunner:
             else:
                 parts.append([shn, [[(ent.get("cells") or {}).get((r, c), {}).get("userEnteredValue"),
                                      clean_format((ent.get("cells") or {}).get((r, c), {}).get("userEnteredFormat")),
-                                     (ent.get("cells") or {}).get((r, c), {}).get("note") or ""]
+                                     (ent.get("cells") or {}).get((r, c), {}).get("note") or "",
+                                     (ent.get("cells") or {}).get((r, c), {}).get("dataValidation")]
                                     for r in range(r1, r2 + 1) for c in range(c1, c2 + 1)]])
         return hashlib.sha1(json.dumps(parts, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
 
@@ -1224,7 +1518,11 @@ class DirectRunner:
         tb = tc.get("table")
         try:
             ranges = self._plan(ops, sheet, tb, tc.get("sheets"))
-            before = self._before(st, tgt, sheet, ranges)
+            multi_sh = (
+                any(o.get("shelf") in ("sheet.add", "sheet.copy", "sheet.move", "sheet.rename", "sheet.hide", "sheet.show", "sheet.new") for o in ops)
+                or any(o.get("sheet") and o.get("sheet") != sheet for o in ops)
+            )
+            before = self._before(st, tgt, sheet, ranges, allow_light=not multi_sh)
             if tim:
                 tim.lap("直接:読む")
             if tb:      # 覚えている見出しが今の見出しと同じか（違えばエンジンの道でその場の形を見る）
@@ -1299,7 +1597,7 @@ class DirectRunner:
             _end = max(_l, int(tb.get("total_row") or 0))
             _lc = max([col_num(tb["last_col"])] + [c2 for s, r1, c1, r2, c2 in touched if r1 and s == sheet])
             after_ranges = sorted(set(after_ranges) | {f"{q(sheet)}!A1:{col_letter(_lc)}{_end}"})
-        writes = any(o.get("shelf") in ("write", "clear.values", "sort", "rows.insert", "cols.insert") for o in ops)
+        writes = any(o.get("shelf") in ("write", "clear.values", "clear.all", "sort", "rows.insert", "cols.insert", "checkbox.toggle") for o in ops)
         after, fp = None, None
         if writes:     # 値を書いたときは、新しいエラーを返事に入れるので、ここで読み直す
             try:
@@ -1320,19 +1618,32 @@ class DirectRunner:
             notes.append("新しいエラー: " + "・".join(news[:5]) + (f" ほか {len(news) - 5} 件" if len(news) > 5 else ""))
         led.append({"n": n, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "id": tgt["id"], "name": tgt.get("name", ""),
                     "sheet": sheet, "what": " ／ ".join(changed)[:120], "undo": undo, "touched": touched,
-                    "fp": fp, "ranges": after_ranges, "shape": any(o.get("shelf") in ("write", "clear.values", "sort", "rows.insert", "cols.insert", "sheet.rename") for o in ops)})
+                    "fp": fp, "ranges": after_ranges, "shape": any(o.get("shelf") in ("write", "clear.values", "clear.all", "sort", "rows.insert", "cols.insert", "sheet.rename") for o in ops)})
         del led[:-LEDGER_KEEP]
-        if any(o.get("shelf") in ("write", "clear.values", "sort", "rows.insert", "cols.insert", "sheet.rename") for o in ops):
+        if any(o.get("shelf") in ("write", "clear.values", "clear.all", "sort", "rows.insert", "cols.insert", "sheet.rename") for o in ops):
             st.pop("table_cache", None)      # 値やシート名が変わったので、次の頼みで表の形を見直す
+        elif any(o.get("shelf") in ("sheet.add", "sheet.copy") for o in ops):
+            tc_cur = st.get("table_cache")
+            if isinstance(tc_cur, dict) and tc_cur.get("id") == tgt.get("id"):
+                shs_cur = tc_cur.setdefault("sheets", [])
+                for o in ops:
+                    add_nm = (o.get("as") if o.get("shelf") == "sheet.copy" else o.get("name")) if o.get("shelf") in ("sheet.add", "sheet.copy") else None
+                    if add_nm and add_nm not in shs_cur:
+                        shs_cur.append(add_nm)
         out_t = {k: tgt[k] for k in ("id", "name", "kind", "url") if tgt.get(k)}
-        out_t["sheet"] = next((o.get("to") for o in ops if o.get("shelf") == "sheet.rename" and (o.get("name") or sheet) == sheet), None) or sheet
+        out_t["sheet"] = (
+            next((o.get("to") for o in ops if o.get("shelf") == "sheet.rename" and (o.get("name") or sheet) == sheet), None)
+            or next((o.get("as") for o in ops if o.get("shelf") == "sheet.copy" and o.get("as")), None)
+            or next((o.get("name") for o in ops if o.get("shelf") == "sheet.add" and o.get("name")), None)
+            or sheet
+        )
         already = getattr(self, "_last_already", []) or []
         if already:
             notes.append(f"すでに書式が当たっている範囲はスキップしました: {'・'.join(already)}")
         insights = []
         diff_cells = []
         verify = {"ok": True, "checks": [], "mismatch": []}
-        if tb and not any(o.get("shelf") in ("sheet.rename", "sheet.delete") for o in ops):
+        if tb and not any(o.get("shelf") in ("sheet.rename", "sheet.delete", "sheet.add", "sheet.copy") for o in ops):
             try:
                 import gas_ws_insights
                 snap_ins = after or before
@@ -1366,13 +1677,13 @@ class DirectRunner:
     # ------------------------------------------------------------ 裏の指紋
     def _fp_later(self, n, token, sid, ranges, touched):
         fields = ("sheets(properties(sheetId,title,index,hidden,tabColorStyle,gridProperties(frozenRowCount,frozenColumnCount,hideGridlines)),"
-                  "basicFilter,merges,conditionalFormats,data(startRow,startColumn,rowData(values(userEnteredFormat,userEnteredValue,note,effectiveValue(errorValue))),"
+                  "basicFilter,merges,conditionalFormats,data(startRow,startColumn,rowData(values(userEnteredFormat,userEnteredValue,note,dataValidation,effectiveValue(errorValue))),"
                   "columnMetadata(pixelSize,hiddenByUser),rowMetadata(pixelSize,hiddenByUser)))")
 
         def run():
             try:
-                r = requests.get(SHEETS + sid, headers={"Authorization": "Bearer " + token},
-                                 params=[("ranges", x) for x in ranges] + [("fields", fields)], timeout=30)
+                r = _FP_SESSION.get(SHEETS + sid, headers={"Authorization": "Bearer " + token},
+                                    params=[("ranges", x) for x in ranges] + [("fields", fields)], timeout=30)
                 fp = self._fp(Snapshot(r.json()), touched) if r.status_code == 200 else None
             except Exception:
                 fp = None
@@ -2319,9 +2630,9 @@ def lower_pin_problems():
 
 
 _FULL_FIELDS = ("sheets(properties(sheetId,title,index,hidden,tabColorStyle,gridProperties(frozenRowCount,frozenColumnCount,hideGridlines)),"
-                "basicFilter,merges,conditionalFormats,data(startRow,startColumn,rowData(values(userEnteredFormat,"
+                "basicFilter,merges,conditionalFormats,bandedRanges,data(startRow,startColumn,rowData(values(userEnteredFormat,"
                 "effectiveFormat(backgroundColorStyle,backgroundColor,textFormat,horizontalAlignment,verticalAlignment,wrapStrategy,numberFormat),"
-                "userEnteredValue,note,effectiveValue(errorValue,numberValue,stringValue,boolValue),formattedValue)),"
+                "userEnteredValue,note,dataValidation,effectiveValue(errorValue,numberValue,stringValue,boolValue),formattedValue)),"
                 "columnMetadata(pixelSize,hiddenByUser),rowMetadata(pixelSize,hiddenByUser)))")
 
 _LOW_NUM_FMT = "#,##0"

@@ -37,6 +37,9 @@ PUBLIC_FILES = [
     "gas_client_recipes.py",
     "gas_client_ui.py",
     "gas_mcp_server.py",
+    "gas_mcp_tiers.py",
+    "gas_mcp_tool_tiers.json",
+    "test_gas_mcp_tiers.py",
     "gas_workspace.py",
     "gas_workspace_view.py",
     "workspace_engine.gs",
@@ -116,6 +119,7 @@ PUBLIC_FILES = [
     "test_gas_date_guard.py",
     "test_gas_ws_doc_combo.py",
     "test_gas_ws_phase4.py",
+    "test_gas_ws_agent_speed.py",
     "ws_window.py",
     "ws_window_ai.py",
     "native_host.py",
@@ -136,6 +140,7 @@ FORBID_PATTERNS = [
     (r"ws_tria[l]/|Tria[l]\.gs|\.ws_tria[l]\.json|WS試験_", "試験用の物（試験の入口・試験場・ws_trial）"),
     (r'shutil\.which\(\s*["\']agy["\']\s*\)|_AgySession|\bagy\s+-p\b', "Google(agy) CLI ラッパーの混入禁止"),
     (r'Access-Control-Allow-Origin["\']?\s*[,:]\s*["\']\*["\']', "CORS ワイルドカード(*) 禁止（Origin 制限必須）"),
+    (r'CreateObject\(\s*["\']WScript\.Shell["\']\s*\)', "VBS (WScript.Shell) 生成の禁止"),
 ]
 
 

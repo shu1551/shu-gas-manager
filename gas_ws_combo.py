@@ -1449,6 +1449,7 @@ class ComboLocalWatcher:
         self._ai_runner = None
         self._mymacro_session = None
         self._finder = None
+        self._ws_mgr = None
         self._started_at = time.time()
         self._last_ai_ms = None
         self._last_error = ""
@@ -1479,6 +1480,15 @@ class ComboLocalWatcher:
         if self._finder is None:
             self._finder = gas_ws_find.default()
         return self._finder
+
+    def _get_ws_manager(self):
+        """WorkspaceManager インスタンスをキャッシュして再利用する"""
+        if self._ws_mgr is None:
+            import gas_workspace
+            mgr = gas_workspace.WorkspaceManager(client=self.client) if getattr(self, "client", None) else gas_workspace.WorkspaceManager()
+            mgr.timing = False
+            self._ws_mgr = mgr
+        return self._ws_mgr
 
     @staticmethod
     def _strip_code_fence(text):
@@ -1770,11 +1780,11 @@ class ComboLocalWatcher:
         if (not is_read_only and item.get("ssId") and str(item.get("kind") or "sheet") in ("", "sheet", "ops")
                 and str(item.get("aiMode") or "").lower() != "quick" and os.environ.get("GAS_COMBO_AGENT", "1") != "0"):
             try:
-                import gas_workspace
                 import gas_ws_agent
-                mgr = gas_workspace.WorkspaceManager(client=self.client) if getattr(self, "client", None) else gas_workspace.WorkspaceManager()
-                mgr.timing = False
-                ag = gas_ws_agent.Agent(mgr, model=req_model or "sonnet", max_turns=3, grade=True, budget_sec=55)
+                mgr = self._get_ws_manager()
+                use_grade = os.environ.get("GAS_COMBO_AGENT_GRADE", "0").strip().lower() in ("1", "true", "yes")
+                agent_model = req_model or os.environ.get("GAS_COMBO_AGENT_MODEL", "").strip() or "sonnet"
+                ag = gas_ws_agent.Agent(mgr, model=agent_model, max_turns=3, grade=use_grade, budget_sec=55)
                 report = ag.run(item.get("ask") or "", target=item.get("ssId"), sheet=item.get("sheet") or "",
                                 selection=item.get("selection") or "")
                 return {"reqId": req_id, "action": "reply", "ops": [], "note": "", "message": report, "agent": True}
@@ -2304,6 +2314,12 @@ class ComboLocalWatcher:
         print(f"[{self._ts_now()}][direct] 受け手を起動 pid={os.getpid()} port={listen_port}")
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
+            import gas_ws_agent as _gwa
+            _pre_model = os.environ.get("GAS_COMBO_AGENT_MODEL", "").strip() or self.model or "sonnet"
+            _gwa.prewarm_session(_pre_model)
+        except Exception:
+            pass
+        try:
             while not stop_ev.is_set():
                 if kick.wait(0.5):
                     kick.clear()
@@ -2324,6 +2340,11 @@ class ComboLocalWatcher:
                 self._ai_runner.close()
             if self._mymacro_session is not None:
                 self._mymacro_session.close()
+            try:
+                import gas_ws_agent as _gwa
+                _gwa.close_session_pool()
+            except Exception:
+                pass
 
 
 def _open_watch_log(log_path=None, max_bytes=512 * 1024, keep_bytes=128 * 1024):
@@ -2464,30 +2485,63 @@ def install_native_host(extra_ext_ids=None):
     return {"ok": True, "manifest": str(manifest_path), "text": "拡張からの自動復旧ホスト（Native Messaging）を登録しました"}
 
 
+WATCH_RUN_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+WATCH_RUN_VALUE_NAME = "GASComboWatcher"
+_LEGACY_STARTUP_VBS_NAME = "GASコンボ受け手.vbs"
+
+
+def _set_watch_run_entry(cmd: str) -> None:
+    """HKCU Run に pythonw.exe 直接起動コマンドを登録する（VBS 不使用）"""
+    import winreg
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, WATCH_RUN_REG_PATH) as k:
+        winreg.SetValueEx(k, WATCH_RUN_VALUE_NAME, 0, winreg.REG_SZ, cmd)
+
+
 def repair_local_bindings_if_stale():
-    """フォルダ移動等で既存のスタートアップ / Native Messaging 登録のパスが現在位置とズレた場合のみ自動で修復する。
+    """フォルダ移動等で既存の自動起動 / Native Messaging 登録のパスが現在位置とズレた場合のみ自動で修復する。
+    旧スタートアップ .vbs が残っていれば削除して HKCU Run (pythonw.exe 直接起動) へ移行する。
     未導入環境（既存登録が無い環境）には一切書き込まない。"""
     if os.name != "nt":
         return {"repaired": []}
     repaired = []
     gas_py = str(HERE / "gas.py")
-    # 1. 既存スタートアップ .vbs のパスズレ修復
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    exe = str(pyw if pyw.exists() else sys.executable)
+
+    # 1. 旧スタートアップ .vbs が残っていれば即削除し、HKCU Run へ移行する
+    migrated_from_vbs = False
     try:
         startup = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-        vbs = startup / "GASコンボ受け手.vbs"
+        vbs = startup / _LEGACY_STARTUP_VBS_NAME
         if vbs.is_file():
-            txt = vbs.read_text(encoding="utf-16", errors="ignore")
-            if gas_py.lower() not in txt.lower():
-                st, _ = _load_combo_state()
-                sid = str((st or {}).get("addon_sid") or "").strip() or "DIRECT"
-                pyw = Path(sys.executable).with_name("pythonw.exe")
-                exe = str(pyw if pyw.exists() else sys.executable)
-                cmd = f'"{exe}" "{gas_py}" combo watch {sid}'
-                vbs.write_text('CreateObject("WScript.Shell").Run "' + cmd.replace('"', '""') + '", 0, False\r\n', encoding="utf-16")
-                repaired.append("startup_vbs")
+            vbs.unlink()
+            st, _ = _load_combo_state()
+            sid = str((st or {}).get("addon_sid") or "").strip() or "DIRECT"
+            cmd = f'"{exe}" "{gas_py}" combo watch {sid}'
+            _set_watch_run_entry(cmd)
+            repaired.append("startup_run")
+            migrated_from_vbs = True
     except Exception:
         pass
-    # 2. 既存 Native Messaging ホスト登録のパスズレ・欠損修復
+
+    # 2. 既存 HKCU Run 登録のパスズレ修復
+    if not migrated_from_vbs:
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WATCH_RUN_REG_PATH) as k:
+                cur_cmd, _ = winreg.QueryValueEx(k, WATCH_RUN_VALUE_NAME)
+            if gas_py.lower() not in str(cur_cmd or "").lower():
+                st, _ = _load_combo_state()
+                sid = str((st or {}).get("addon_sid") or "").strip() or "DIRECT"
+                cmd = f'"{exe}" "{gas_py}" combo watch {sid}'
+                _set_watch_run_entry(cmd)
+                repaired.append("startup_run")
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+
+    # 3. 既存 Native Messaging ホスト登録のパスズレ・欠損修復
     try:
         import winreg
         reg_path = rf"Software\Google\Chrome\NativeMessagingHosts\{NATIVE_HOST_NAME}"
@@ -2507,21 +2561,25 @@ def repair_local_bindings_if_stale():
 
 
 def install_watch_autostart(script_id, start_now=True, restart=False):
-    """PC の AI 受け手を、Windows にログオンしたら窓を出さずに自分で起きるようにする（スタートアップに 1 本置く）。
-    start_now なら今も起こす。restart=True のときは動作中の旧プロセスへ /stop を送って入れ替える。"""
+    """PC の AI 受け手を Windows ログオン時に自動起動する（HKCU Run へ pythonw.exe 直接起動を登録）。
+    旧スタートアップ .vbs が存在すれば削除する。start_now なら今も起こす。"""
     if os.name != "nt":
         return {"ok": False, "text": "自動で起こすのは Windows だけです。端末で py gas.py combo watch <id> を撃ってください"}
     pyw = Path(sys.executable).with_name("pythonw.exe")
     exe = str(pyw if pyw.exists() else sys.executable)
     gas_py = str(HERE / "gas.py")
-    startup = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
-    vbs = startup / "GASコンボ受け手.vbs"
     cmd = f'"{exe}" "{gas_py}" combo watch {script_id}'
     try:
-        startup.mkdir(parents=True, exist_ok=True)
-        vbs.write_text('CreateObject("WScript.Shell").Run "' + cmd.replace('"', '""') + '", 0, False\r\n', encoding="utf-16")
+        startup = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+        legacy_vbs = startup / _LEGACY_STARTUP_VBS_NAME
+        if legacy_vbs.is_file():
+            legacy_vbs.unlink()
+    except Exception:
+        pass
+    try:
+        _set_watch_run_entry(cmd)
     except Exception as e:
-        return {"ok": False, "text": f"スタートアップに置けませんでした: {e}"}
+        return {"ok": False, "text": f"自動起動 (HKCU Run) の登録に失敗しました: {e}"}
     if start_now:
         if restart:
             import socket
@@ -2565,9 +2623,9 @@ def install_watch_autostart(script_id, start_now=True, restart=False):
     nh = install_native_host()
     return {
         "ok": True,
-        "startup": str(vbs),
+        "startup": f"HKCU\\{WATCH_RUN_REG_PATH}\\{WATCH_RUN_VALUE_NAME}",
         "native_host": nh,
-        "text": "PC の AI 受け手を動かしました（ログオン自動起動＋Chrome拡張からの自動復旧を登録済み）",
+        "text": "PC の AI 受け手を動かしました（HKCU Run 自動起動＋Chrome拡張からの自動復旧を登録済み）",
     }
 
 

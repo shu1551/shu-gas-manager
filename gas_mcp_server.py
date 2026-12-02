@@ -26,6 +26,7 @@ except ImportError:
     gas_local_extras = None
 
 from gas_client import GasClient
+import gas_mcp_tiers
 
 import functools
 
@@ -84,11 +85,41 @@ def _dep_line(dep):
 
 mcp = FastMCP("gas-manager", instructions=GAS_MANAGER_INSTRUCTIONS)
 _client = None
+_RUNTIME_CONFIG = gas_mcp_tiers.TierConfig()
+_INITIAL_TOOL_SNAPSHOT: dict = {}
+
+
+def is_read_only() -> bool:
+    """現在読み取り専用モードで動作中かを返す"""
+    return bool(_RUNTIME_CONFIG.read_only)
+
+
+def get_runtime_config() -> gas_mcp_tiers.TierConfig:
+    """現在のランタイムツール設定を返す"""
+    return _RUNTIME_CONFIG
+
+
+def apply_runtime_config(config: gas_mcp_tiers.TierConfig) -> list[str]:
+    """指定されたティア・ドメイン・読み取り専用設定を MCP サーバーへ適用する"""
+    global _RUNTIME_CONFIG
+    _RUNTIME_CONFIG = config
+    if not _INITIAL_TOOL_SNAPSHOT and hasattr(mcp._tool_manager, "_tools"):
+        _INITIAL_TOOL_SNAPSHOT.update(mcp._tool_manager._tools)
+    return gas_mcp_tiers.apply_server_tool_policy(
+        mcp,
+        config,
+        _INITIAL_TOOL_SNAPSHOT,
+        GAS_MANAGER_INSTRUCTIONS,
+    )
+
 
 def safe_tool(func):
     """例外発生時に安全な [ERROR] メッセージを返却するデコレータ"""
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
+        ro_err = gas_mcp_tiers.check_tool_execution_allowed(func.__name__, is_read_only())
+        if ro_err:
+            return ro_err
         try:
             return func(*args, **kwargs)
         except Exception as e:
@@ -108,9 +139,18 @@ def reload_tools() -> str:
     if "gas_local_extras" in sys.modules:
         import gas_local_extras
         importlib.reload(gas_local_extras)
-    for _mod_name in ("gas_ws_catalog", "gas_ws_find", "gas_ws_ask", "gas_ws_api", "gas_ws_insights", "gas_ws_direct", "gas_ws_browser", "gas_workspace", "gas_ws_combo"):
+    for _mod_name in ("gas_mcp_tiers", "gas_ws_catalog", "gas_ws_find", "gas_ws_ask", "gas_ws_api", "gas_ws_insights", "gas_ws_direct", "gas_ws_browser", "gas_workspace", "gas_ws_combo"):
         if _mod_name in sys.modules:
             importlib.reload(sys.modules[_mod_name])
+    gas_mcp_tiers.load_tier_manifest(force_reload=True)
+    _cur_cfg = _RUNTIME_CONFIG
+    apply_runtime_config(gas_mcp_tiers.TierConfig(
+        tier=_cur_cfg.tier,
+        read_only=_cur_cfg.read_only,
+        domains=_cur_cfg.domains,
+        explicit_tier=_cur_cfg.explicit_tier,
+        list_tools=_cur_cfg.list_tools,
+    ))
 
     # サーバー本体の下請け関数（_ で始まる物。gas('combo …') の振り分け等）も読み直す。
     # 道具の窓口は呼ばれるたびに下請けを名前で引くので、差し替えれば再起動なしで効く
@@ -1389,6 +1429,8 @@ def clean_dead(project: str, dry_run: bool = True, names: str = "", force: bool 
         force: 保留 (suspect) の関数も強制削除するか（デフォルト: False）
         deploy: 削除後に新バージョンをデプロイするか（デフォルト: False）
     """
+    if is_read_only() and (not dry_run or deploy):
+        return "[READ-ONLY] 読み取り専用モードのため clean_dead で削除実行 (dry_run=False / deploy=True) は実行できません。"
     client = get_client()
     names_list = [n.strip() for n in names.split(",") if n.strip()] if isinstance(names, str) and names else (names if isinstance(names, list) else None)
     res = client.clean_dead(project, dry_run=dry_run, names=names_list, force=force, deploy=deploy)
@@ -1612,6 +1654,8 @@ def gas_recipe(
         ask: 「頼みの文」による自然言語判定クエリ (例: "appendRowをまとめたい")
         list_only: 全12レシピの一覧のみ表示するか (デフォルト: False)
     """
+    if is_read_only() and (apply or deploy):
+        return "[READ-ONLY] 読み取り専用モードのため gas_recipe で変更反映 (apply=True / deploy=True) は実行できません。プレビューのみ利用できます。"
     client = get_client()
     res = client.gas_recipe(
         script_id=project,
@@ -1677,6 +1721,8 @@ def gas_scaffold(
         deploy: 反映後に本番Webアプリを自動デプロイするか (デフォルト: False)
         list_only: カタログ一覧のみ表示するか (デフォルト: False)
     """
+    if is_read_only() and (apply or deploy):
+        return "[READ-ONLY] 読み取り専用モードのため gas_scaffold で変更反映 (apply=True / deploy=True) は実行できません。プレビューのみ利用できます。"
     client = get_client()
     res = client.gas_scaffold(
         script_id=project,
@@ -1703,6 +1749,11 @@ def gas_shelf(
     check_only: bool = False
 ) -> str:
     """GAS 先撃ち総合棚ルーター（1手目は project と query に頼み文そのままを渡す。E01/E02 は apply 省略で即反映）。"""
+    if is_read_only():
+        if apply is True or deploy:
+            return "[READ-ONLY] 読み取り専用モードのため gas_shelf で変更反映 (apply=True / deploy=True) は実行できません。診断・プレビューのみ利用できます。"
+        if apply is None:
+            apply = False
     client = get_client()
     res = client.gas_shelf(
         script_id=project,
@@ -1963,11 +2014,23 @@ def _gas_dispatch(command: str) -> str:
         return "コマンドを指定してください。'help' で一覧を表示します。"
 
     parts = _split_gas_command(command)
+    if not parts:
+        return "コマンドを指定してください。'help' で一覧を表示します。"
     sub = parts[0].lower()
+
+    ro_err = gas_mcp_tiers.check_gas_subcommand_allowed(parts, is_read_only())
+    if ro_err:
+        return ro_err
+
+    if sub in ("tools", "mode", "tiers"):
+        active_names = [t.name for t in mcp._tool_manager.list_tools()]
+        all_names = list(_INITIAL_TOOL_SNAPSHOT.keys()) if _INITIAL_TOOL_SNAPSHOT else active_names
+        return gas_mcp_tiers.format_tools_summary(active_names, all_names, get_runtime_config())
 
     if sub == "help":
         return (
             "=== gas 統合コマンド一覧 ===\n"
+            "  tools                             - 現在の階層 (Tier) ・読み取り専用状態・有効ツール一覧を表示\n"
             "  setup [--open]                    - 環境点検・初期設定案内（未導入時も安全実行）\n"
             "  list [limit]                      - プロジェクト一覧取得\n"
             "  files <project>                   - プロジェクト内ファイル一覧\n"
@@ -3050,9 +3113,9 @@ def ws_agent(request: str = "", target: str = "", sheet: str = "", model: str = 
     ag = gas_ws_agent.Agent(get_ws(), model=model or gas_ws_agent.DEFAULT_MODEL, max_turns=max_turns, grade=not no_grade)
     return _ws_run(ag.run, request=request, target=target, sheet=sheet)
 
-# 表を直すだけの人向けの起こし方: 環境変数 GAS_MCP_ONLY=ws で ws の 4 本だけを出す（AI が読む道具の説明が 59 本→4 本に減り、速く安くなる）
+# 表を直すだけの人向けの起こし方: GAS_MCP_ONLY=ws または --tools ws で ws の 4 本だけを出す
 WS_TOOLS = ("ws_do", "ws_look", "ws_find", "ws_undo")
-# 標準露出を厳選 10 本に絞る（他機能は gas(command) 窓口から利用可能。GAS_MCP_ALL_TOOLS=1 で全 59 本を露出）
+# 標準露出を厳選 10 本に絞る（他機能は gas(command) 窓口または --tool-tier extended|complete / GAS_MCP_ALL_TOOLS=1 で利用可能）
 CORE_MCP_TOOLS = (
     "gas_shelf",
     "gas",
@@ -3065,16 +3128,17 @@ CORE_MCP_TOOLS = (
     "ws_do",
     "ws_undo",
 )
-if os.environ.get("GAS_MCP_ONLY", "").strip().lower() == "ws":
-    for _t in list(mcp._tool_manager.list_tools()):
-        if _t.name not in WS_TOOLS:
-            mcp.remove_tool(_t.name)
-elif os.environ.get("GAS_MCP_ALL_TOOLS", "").strip().lower() not in ("1", "true", "yes"):
-    for _t in list(mcp._tool_manager.list_tools()):
-        if _t.name not in CORE_MCP_TOOLS:
-            mcp.remove_tool(_t.name)
+
+_INITIAL_TOOL_SNAPSHOT.clear()
+_INITIAL_TOOL_SNAPSHOT.update(mcp._tool_manager._tools)
+apply_runtime_config(gas_mcp_tiers.resolve_runtime_config(argv=[], environ=os.environ))
 
 if __name__ == "__main__":
+    _cli_cfg = gas_mcp_tiers.resolve_runtime_config(argv=sys.argv[1:], environ=os.environ)
+    _active_tools = apply_runtime_config(_cli_cfg)
+    if _cli_cfg.list_tools:
+        print(gas_mcp_tiers.format_tools_summary(_active_tools, _INITIAL_TOOL_SNAPSHOT.keys(), _cli_cfg))
+        sys.exit(0)
     if os.environ.get("WS_SANDBOX", "").strip() != "1":
         try:
             import gas_ws_browser as _gwb

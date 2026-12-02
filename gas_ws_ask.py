@@ -15,6 +15,7 @@ import os
 import re
 import unicodedata
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 import gas_ws_catalog
@@ -38,6 +39,19 @@ EVIDENCE_GAP = int(_ASK_RULES["evidence_gap"])      # 札の正規表現が当�
 WHAT_MIN = int(_ASK_RULES["what_min"])              # 「何をするか」の引数（真偽・色・数・文字・選択の任意の物）がこれ以上ある棚で、1 つも決まらなければ撃たない
 # 何を指しているか人にしか分からない言い方（撃たずに聞く）
 VAGUE = re.compile(_ASK_RULES["vague_re"])
+_UNNEEDED_ONLY_RE = re.compile(r"^(?:いらない|要らない|不要な?)$")
+
+
+def _is_vague_text(s):
+    """VAGUE 判定。ただし『「メモ」のシートはいらない』『D列は不要』など名指し済みの場合は許容する。"""
+    t = nfkc(s)
+    ms = list(VAGUE.finditer(t))
+    if not ms:
+        return None
+    if all(_UNNEEDED_ONLY_RE.fullmatch(m.group(0)) for m in ms):
+        if QUOTE_RE.search(t) or CELL_RE.search(t) or re.search(r"[A-Z]{1,3}列", t):
+            return None
+    return ms[0].group(0)
 CUR_SHEET = re.compile(_ASK_RULES["cur_sheet_re"])
 _LOCATOR_TYPES = ("範囲", "列", "列[]", "行[]", "シート")
 SPLIT = re.compile(r"[。、，,\n]|(?<=[ぁ-ん]て)から|それから|ついでに|そのあと|その後")
@@ -66,6 +80,15 @@ _EN_COLOR_RE = re.compile(
     r"(?<![A-Za-z])(lightred|lightgreen|lightyellow|lightgray|lightblue|orange|purple|yellow|green|black|white|brown|navy|pink|gray|grey|cyan|blue|red)(?![A-Za-z])",
     re.IGNORECASE,
 )
+_JP_COLOR_VAL = dict(_COLORS)
+_JP_COLORS_RE = re.compile("|".join(re.escape(w) for w, _ in _COLORS))
+_ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
+_COL_LET_ONLY_RE = re.compile(r"[A-Z]{1,3}")
+_COL_LET_C_RE = re.compile(r"([A-Z]{1,3})列")
+_COL_SFX2_RE = re.compile(r"(?:の列|列|の欄|欄)$")
+_COL_TOK_RE = re.compile(r"(?:別表|別|毎)$")
+_COL_SFX_RE = re.compile(r"(?:別表|別|毎|列|欄)$")
+_COLS_TOKEN_RE = re.compile(r"[一-龥ァ-ヶA-Za-z0-9]{2,}")
 
 
 _RX = {}
@@ -94,6 +117,7 @@ class Plan:
                 "reasons": self.reasons, "missing": self.missing, "cards": [s["name"] for s in self.cards], "guide": self.guide}
 
 
+@lru_cache(maxsize=2048)
 def nfkc(s):
     return unicodedata.normalize("NFKC", s or "")
 
@@ -101,8 +125,36 @@ def nfkc(s):
 PLACE_ONLY = re.compile(_ASK_RULES["place_only_re"])   # 「日付のとこ」のような場所だけの節は、次の節につなげる
 
 
+_VOICE_NORM_PAIRS = (
+    ("プルタウン", "プルダウン"),
+    ("ブルタウン", "プルダウン"),
+    ("ブルダウン", "プルダウン"),
+    ("プルダウンメニュー", "プルダウン"),
+    ("中央土台", "中央揃え"),
+    ("中央ぞろえ", "中央揃え"),
+    ("左ぞろえ", "左揃え"),
+    ("右ぞろえ", "右揃え"),
+    ("ふり直", "振り直"),
+    ("ふりなおし", "振り直し"),
+)
+
+
+def _normalize_voice_typos(s):
+    """誤爆しない確定的な音声誤認識・平仮名表記ゆれを正規化する。"""
+    out = nfkc(s)
+    for src_w, dst_w in _VOICE_NORM_PAIRS:
+        if src_w in out:
+            out = out.replace(src_w, dst_w)
+    return out
+
+
+_COMPOUND_TE_SPLIT_RE = re.compile(
+    r"(?:(?<=並べて)|(?<=そろえて)|(?<=揃えて)|(?<=消して)|(?<=削除して))(?=(?:見出し|タイトル|ヘッダ|表|全列|全体|合計|集計|グラフ|連番|番号|[A-Z]{1,3}[0-9]*列))"
+)
+
+
 def clauses(ask):
-    src = nfkc(ask)
+    src = _normalize_voice_typos(ask)
     saved = []
 
     def _prot(pat):
@@ -118,8 +170,13 @@ def clauses(ask):
     # プルダウン候補や複数セルの「、」区切り、複数キー並べ替え、表作成の見出し列挙を節分割から守る
     for _pat in _CLAUSE_PROTECT_PATTERNS:
         _prot(_pat)
-    parts = [re.sub(r"\ue010(\d+)\ue011", lambda m: saved[int(m.group(1))], p).strip() for p in SPLIT.split(src)]
-    parts = [p for p in parts if len(p) >= 2]
+    parts = []
+    for raw_p in SPLIT.split(src):
+        restored = re.sub(r"\ue010(\d+)\ue011", lambda m: saved[int(m.group(1))], raw_p).strip()
+        for sub_p in _COMPOUND_TE_SPLIT_RE.split(restored):
+            sub_p = sub_p.strip()
+            if len(sub_p) >= 2:
+                parts.append(sub_p)
     out = []
     for p in parts:
         if out and PLACE_ONLY.match(out[-1]):
@@ -186,19 +243,19 @@ def _resolve_col_ref(raw, table):
         return None
     if not table or not table.get("columns"):
         return str(raw).strip()
-    if re.fullmatch(r"[A-Z]{1,3}", s):
+    if _COL_LET_ONLY_RE.fullmatch(s):
         return s
-    m_cl = re.fullmatch(r"([A-Z]{1,3})列", s)
+    m_cl = _COL_LET_C_RE.fullmatch(s)
     if m_cl:
         return m_cl.group(1)
-    s_clean = re.sub(r"(?:の列|列|の欄|欄)$", "", s).strip()
+    s_clean = _COL_SFX2_RE.sub("", s).strip()
     cols = [str(c.get("name") or "").strip() for c in table["columns"] if str(c.get("name") or "").strip()]
     # 1. 完全一致
     for cn in cols:
         if nfkc(cn).strip() in (s, s_clean):
             return cn
     # 2. 含む列がちょうど 1 つだけ（2文字以上・ストップワード除外）
-    tok = re.sub(r"(?:別表|別|毎)$", "", s_clean).strip()
+    tok = _COL_TOK_RE.sub("", s_clean).strip()
     if len(tok) >= 2 and tok not in _COL_TOKEN_STOP:
         hits = [cn for cn in cols if tok in nfkc(cn)]
         if len(hits) == 1:
@@ -230,10 +287,10 @@ def _col_names(text, table):
     # 2. 残りの語から「含む列がちょうど 1 つだけ」を解決（2つ以上・0は採らない）
     nfkc_text = nfkc(text)
     if len(nfkc_text) == len(taken):
-        for m in re.finditer(r"[一-龥ァ-ヶA-Za-z0-9]{2,}", nfkc_text):
+        for m in _COLS_TOKEN_RE.finditer(nfkc_text):
             if any(taken[m.start():m.end()]):
                 continue
-            tok = re.sub(r"(?:別表|別|毎|列|欄)$", "", m.group(0))
+            tok = _COL_SFX_RE.sub("", m.group(0))
             if len(tok) < 2 or tok in _COL_TOKEN_STOP:
                 continue
             matched = [nm for nm in names if tok in nfkc(nm)]
@@ -303,33 +360,37 @@ def _letter_of(table, name):
     return None
 
 
-def _color_hits(text):
+@lru_cache(maxsize=512)
+def _color_hits_cached(text):
     out, taken = [], [False] * len(text)
-    for m in _HEX_COLOR_RE.finditer(text):
-        for k in range(m.start(), m.end()):
-            taken[k] = True
-        out.append((m.start(), m.end(), m.group(0).upper()))
-    for word, val in _COLORS:
-        start = 0
-        while True:
-            i = text.find(word, start)
-            if i < 0:
-                break
-            if not any(taken[i:i + len(word)]):
-                # 「空白」「余白」「白紙」「面白い」等の熟語中の「白」は色ではない
-                if word == "白" and ((i > 0 and text[i - 1] in "空余明面告") or (i + 1 < len(text) and text[i + 1] in "紙")):
-                    start = i + 1
-                    continue
-                for k in range(i, i + len(word)):
-                    taken[k] = True
-                out.append((i, i + len(word), val))
-            start = i + 1
-    for m in _EN_COLOR_RE.finditer(text):
-        if not any(taken[m.start():m.end()]):
+    if "#" in text:
+        for m in _HEX_COLOR_RE.finditer(text):
             for k in range(m.start(), m.end()):
                 taken[k] = True
-            out.append((m.start(), m.end(), m.group(1).lower()))
-    return sorted(out)
+            out.append((m.start(), m.end(), m.group(0).upper()))
+    for m in _JP_COLORS_RE.finditer(text):
+        i, j = m.start(), m.end()
+        word = m.group(0)
+        if any(taken[i:j]):
+            continue
+        # 「空白」「余白」「白紙」「面白い」等の熟語中の「白」は色ではない
+        if word == "白" and ((i > 0 and text[i - 1] in "空余明面告") or (j < len(text) and text[j] in "紙")):
+            continue
+        for k in range(i, j):
+            taken[k] = True
+        out.append((i, j, _JP_COLOR_VAL[word]))
+    if _ASCII_LETTER_RE.search(text):
+        for m in _EN_COLOR_RE.finditer(text):
+            if not any(taken[m.start():m.end()]):
+                for k in range(m.start(), m.end()):
+                    taken[k] = True
+                out.append((m.start(), m.end(), m.group(1).lower()))
+    out.sort()
+    return tuple(out)
+
+
+def _color_hits(text):
+    return list(_color_hits_cached(text))
 
 
 def _colors(text):
@@ -415,6 +476,10 @@ def _extract_calc_expr(text, table):
         res = _resolve_col_ref(s, table)
         if res:
             return res
+        if "の" in s:
+            res2 = _resolve_col_ref(s.rsplit("の", 1)[-1].strip(), table)
+            if res2:
+                return res2
         return None if (table and table.get("columns")) else s
 
     patterns = [
@@ -1899,6 +1964,18 @@ def build_op(shelf, text, table=None, sheets=None, cur_sheet=""):
                 v = cur_sheet
             elif wanted and quotes:
                 v = quotes.pop(0)
+            elif wanted and shelf["name"] in ("sheet.move", "sheet.copy", "sheet.hide", "sheet.show", "sheet.delete"):
+                m_sh_nm = re.search(
+                    r"(?:^|[\s、,。を])([^\s、,。をの「」『』\"']{1,16}?)(?:の)?(?:シート|タブ)",
+                    nfkc(text),
+                )
+                if m_sh_nm:
+                    cand_sh = m_sh_nm.group(1).strip()
+                    if cand_sh and not re.fullmatch(
+                        r"新しい?|空の?|今の?|この|現在の?|別の?|他の?|対象|すべて|全て|全|該当|いらない|要らない|不要な?|複数|全シート|別シート",
+                        cand_sh,
+                    ):
+                        v = cand_sh
         elif t == "文字":
             if quotes and (wanted or req_text_filled):
                 v = quotes.pop(0)
@@ -1967,10 +2044,57 @@ def build_op(shelf, text, table=None, sheets=None, cur_sheet=""):
                 op["align"] = "right"
             elif re.search(r"(?:^|[\s、,])左(?:に|へ|にして)?$", t_al):
                 op["align"] = "left"
+    if shelf["name"] == "write" and isinstance(op.get("cells"), dict):
+        # 引用符なしの「空欄・空白・クリア等に変える」は write ではなく値消去（clear.values 等）のため除外
+        for ck in list(op["cells"]):
+            cv = str(op["cells"][ck] or "").strip()
+            if cv not in orig_quotes and re.fullmatch(r"(?:すべて|全て|全部)?(?:空欄|空白|空|空っぽ|ブランク|クリア|なし)", cv):
+                op["cells"].pop(ck, None)
+        if not op["cells"]:
+            op.pop("cells", None)
     if shelf["name"] == "validation.list":
         cleaned_items = _clean_validation_items(text, orig_quotes_list, op.get("items"))
         if cleaned_items:
             op["items"] = cleaned_items
+        if not op.get("items") and not op.get("from") and table and table.get("columns"):
+            t_vl = nfkc(text)
+            src_col = None
+            for nm_vl in sorted([str(c.get("name") or "").strip() for c in table["columns"] if c.get("name")], key=len, reverse=True):
+                if re.search(re.escape(nfkc(nm_vl)) + r"(?:の)?(?:一覧|リスト)", t_vl):
+                    src_col = nm_vl
+                    break
+            if not src_col and len(names) == 1 and re.search(r"一覧|リスト", t_vl):
+                src_col = names[0]
+            if src_col:
+                src_l = _letter_of(table, src_col)
+                src_rg = _col_range(table, [src_l]) if src_l else None
+                if src_rg:
+                    op["from"] = src_rg
+                    if explicit_range:
+                        op["range"] = explicit_range
+                    elif op.get("range") == src_rg:
+                        op.pop("range", None)
+    if shelf["name"] == "validation.clear":
+        if not op.get("range") and re.search(r"全部|すべて|全て|全体|一括", nfkc(text)):
+            if table and table.get("last_col"):
+                max_c = max(16, _col_num(table["last_col"]) + 4)
+                sp_vc = _data_span(table)
+                last_r_vc = sp_vc[1] if sp_vc else int(table.get("total_row") or (table.get("header_row") or 1) + 20)
+                max_r = max(last_r_vc + 10, min(100, 2000 // max_c))
+                op["range"] = f"A1:{_col_letter(max_c)}{max_r}"
+            else:
+                op["range"] = "A1:T100"
+            named = True
+    if shelf["name"] == "text.mask":
+        t_tm = nfkc(text)
+        m_kh = re.search(r"(?:先頭|最初|頭)\s*([0-9]+)\s*(?:文字|字)", t_tm)
+        m_kt = re.search(r"(?:末尾|後ろ|最後)\s*([0-9]+)\s*(?:文字|字)", t_tm)
+        if m_kh:
+            op["keep_head"] = int(m_kh.group(1))
+        if m_kt:
+            op["keep_tail"] = int(m_kt.group(1))
+        if "keep_head" not in op and "keep_tail" not in op and re.search(r"伏せ字|マスキング|一部を隠", t_tm):
+            op["keep_head"] = 1
     if shelf["name"] in _CMP_VALUE_SHELVES and op.get("when") != "formula":
         _resolve_cmp_value(op, text)
     if shelf["name"] == "cf.add" and op.get("when") != "formula" and table and table.get("first_col") and table.get("last_col"):
@@ -2103,7 +2227,7 @@ def build_op(shelf, text, table=None, sheets=None, cur_sheet=""):
                 op["col"] = c_nm
                 named = True
                 break
-    if shelf["name"] == "sheet.rename" and "name" not in op and "to" in op and cur_sheet:
+    if shelf["name"] == "sheet.rename" and "to" in op and cur_sheet and ("name" not in op or (op.get("name") == op.get("to") and CUR_SHEET.search(text))):
         op["name"] = cur_sheet
     if shelf["name"] == "table.new":
         if not re.search(r"合計|総計|小計", text):
@@ -2311,10 +2435,23 @@ def build_op(shelf, text, table=None, sheets=None, cur_sheet=""):
             ext_expr = _extract_calc_expr(text, table)
             if ext_expr:
                 op["expr"] = ext_expr
+        if "expr" not in op:
+            m_eq_expr = re.search(r"([^\s、,。をの]{1,16}[×*÷/＋+\-−][^\s、,。をの]{1,16}(?:[×*÷/＋+\-−][^\s、,。をの]{1,16})*)の?(?:計算)?式", t_nfkc)
+            if m_eq_expr:
+                op["expr"] = m_eq_expr.group(1)
         if op.get("expr"):
             op["expr"] = _normalize_calc_expr_str(op["expr"], table)
         if "name" not in op and "at" in op:
             op["name"] = op["at"]
+        if "name" not in op and op.get("expr"):
+            m_head_dest = re.match(r"^\s*([^\s、,。をの]{1,20}?)(?:の列|列|の欄|欄)?を\s*", t_nfkc)
+            if m_head_dest:
+                hd_raw = m_head_dest.group(1).strip()
+                res_hd = _resolve_col_ref(hd_raw, table)
+                if res_hd:
+                    op["name"] = res_hd
+                    if "at" not in op and res_hd in tbl_cols_sorted:
+                        op["at"] = res_hd
         # 「金額の列を全部計算式にそろえて」のように既存列（数量×単価の隣など）を計算式で上書き統一する依頼
         if "expr" not in op and table and table.get("columns") and re.search(r"(?:計算式|数式|式)に(?:そろえ|揃え|統一|直|戻)", t_nfkc):
             target_c = op.get("at") or (names[0] if len(names) == 1 else None)
@@ -2336,7 +2473,7 @@ def build_op(shelf, text, table=None, sheets=None, cur_sheet=""):
             m_after = re.search(r"(?:(?:掛け|かけ|足[しす]|た[しす]|引[いけく]|ひ[いけく]|割[っりる]|わ[っりる]|乗算|加算|減算|除算)(?:て|た|算)?|[×*＊÷/／＋+−\-][^\s、,。をの]{1,20}?で)\s*(.+)$", t_nfkc)
             if m_after:
                 after_op = m_after.group(1)
-                m_dest = re.search(r"([^\s、,。をの]{1,20}?)(?:の列|列|の欄|欄)?(?:を(?:出し|求め|計算|足し|追加|作|入れ)|に(?:出し|入れ|して))", after_op)
+                m_dest = re.search(r"([^\s、,。をの]{1,20}?)(?:の列|列|の欄|欄)?(?:を(?:右端に|左端に|末尾に|先に|隣に)?(?:出し|求め|計算|足し|追加|作|入れ)|に(?:出し|入れ|して))", after_op)
                 cand_nm = m_dest.group(1).strip() if m_dest else ""
                 if cand_nm in ("数式", "式", "計算式", "計算結果", "結果", "値"):
                     after_cols = _col_names(after_op, table)
@@ -2362,7 +2499,46 @@ def build_op(shelf, text, table=None, sheets=None, cur_sheet=""):
                 op.pop("name", None)
         if op.get("expr") and op.get("name"):
             named = True
+    if shelf["name"] == "sheet.add":
+        if not op.get("rename") and not op.get("move"):
+            t_sa = nfkc(text).strip()
+            if orig_quotes_list and re.search(r"[」』\"”]\s*(?:という)?\s*(?:新しい|空の)?\s*(?:シート|タブ)", t_sa):
+                op["name"] = orig_quotes_list[0].strip()
+                named = True
+            elif not op.get("name"):
+                m_sa = re.search(r"([^\s、。のをに]{1,24}?)(?:という)?(?:新しい)?(?:シート|タブ)を?(?:追加|作成|作|足|増や)", t_sa)
+                if m_sa:
+                    cand_sa = m_sa.group(1).strip("「『\"”」』")
+                    if cand_sa and cand_sa not in ("新しい", "空の", "別の", "もう1つ", "1枚", "1つ", "いう"):
+                        op["name"] = cand_sa
+                        named = True
+    if shelf["name"] == "count.if":
+        t_ci = nfkc(text)
+        if not op.get("criteria"):
+            m_ci_c = re.search(
+                r"([^\s、,。をはにがの「」『』\"']{1,16}?)の(?:件数|人数|個数|数)を(?:数え|カウント|集計|出し)",
+                t_ci,
+            )
+            if m_ci_c:
+                crit_w = m_ci_c.group(1).strip()
+                if crit_w and not re.fullmatch(r"条件|各|それぞれ|すべて|全て|全部|合計|全体|どれ|何", crit_w):
+                    op["criteria"] = crit_w
+        if "range" not in op and table and table.get("data"):
+            ci_sp = _data_span(table)
+            if ci_sp:
+                ci_cols = _resolve_unique_cols(scan, table, number_only=False)
+                if len(ci_cols) == 1 and _letter_of(table, ci_cols[0]):
+                    cl_ci = _letter_of(table, ci_cols[0])
+                    op["range"] = f"{cl_ci}{ci_sp[0]}:{cl_ci}{ci_sp[1]}"
+                    named = True
+                elif table.get("first_col") and table.get("last_col"):
+                    op["range"] = f"{table['first_col']}{ci_sp[0]}:{table['last_col']}{ci_sp[1]}"
+                    named = True
     if shelf["name"] in ("summary", "pivot.new"):
+        if shelf["name"] == "pivot.new" and not op.get("values") and isinstance(op.get("rows"), list) and op["rows"] and table and _has_number_meta(table):
+            if all(_is_number_col(table, r) for r in op["rows"]) and not re.search(r"別|ごと", nfkc(text)):
+                op["values"] = list(op["rows"])
+                op.pop("rows", None)
         if shelf["name"] == "summary" and not op.get("func") and re.search(r"の(?:数|件数|回数|人数)|数え|カウント", nfkc(text)):
             op["func"] = "count"
         if shelf["name"] == "summary" and isinstance(op.get("by"), str):
@@ -2648,7 +2824,12 @@ def build_op(shelf, text, table=None, sheets=None, cur_sheet=""):
     if not missing and not bare_ok and len(what) >= WHAT_MIN and not any(k in op for k in what) and not any(a["req"] and a["type"] not in _LOCATOR_TYPES for a in shelf["args"]):
         missing.append("何をするか（" + "・".join(what[:6]) + " …）")
     _audit_built_op(shelf, op, text, scan, table, color_hits, missing)
-    if shelf["danger"] and named and not VAGUE.search(nfkc(text)) and not missing:
+    _no_del_word_blank = (
+        shelf["name"] == "clear.values"
+        and re.search(r"空欄|空白|空っぽ|ブランク", nfkc(text))
+        and not re.search(r"消|削除|取り除|クリア", nfkc(text))
+    )
+    if shelf["danger"] and named and not _is_vague_text(text) and not missing and not _no_del_word_blank:
         op["ok"] = True
     return op, missing, named
 
@@ -3038,6 +3219,11 @@ def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope
         if cl and re.search(r"(?:合って|正しい|問題ない|おかしく|ずれて).*?(?:見て|確かめて|確認して|チェックして)$", cl[-1]) and re.search(r"^(?:違っ|ずれて|おかしかっ|間違っ|合ってい?なかっ)", _c):
             cl[-1] = cl[-1] + " " + _c
             continue
+        _m_sa_multi = re.search(r"^([^\s、。をの]{1,16}?)と(?!いう)([^\s、。をの]{1,16}?)(?:という)?(?:新しい)?(?:シート|タブ)を?(?:追加|作成|作|足|増や)(.*)$", _c)
+        if _m_sa_multi:
+            cl.append(f"{_m_sa_multi.group(1)}というシートを追加{_m_sa_multi.group(3)}")
+            cl.append(f"{_m_sa_multi.group(2)}というシートを追加{_m_sa_multi.group(3)}")
+            continue
         # 1節に「合計と平均（／最大／最小）」の両方を表の下へ足す頼みがあるときは total + stat.row へ展開
         _m_ts = re.search(r"合計(?:行)?と(平均|最大値?|最小値?)(?:の?行)?", _c)
         if _m_ts and re.search(r"一番下|表の下|下に|行を?(?:足|追加|入れ)|足して|追加して|入れて", _c) and not re.search(r"ごと|別に|別シート|小計", _c):
@@ -3047,8 +3233,9 @@ def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope
         else:
             cl.append(_c)
     fatal_err = False
-    if VAGUE.search(nfkc(ask)):
-        p.reasons.append("どこを指すかが人にしか分かりません（" + VAGUE.search(nfkc(ask)).group(0) + "）")
+    _vague_hit = _is_vague_text(ask)
+    if _vague_hit:
+        p.reasons.append("どこを指すかが人にしか分かりません（" + _vague_hit + "）")
         fatal_err = True
     # 直前の節が棚に当たったが引数不足（missing）のとき、続く補足文（「赤にしてください」等）を合流させるための状態
     last_incomplete = None
@@ -3082,7 +3269,7 @@ def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope
             ):
                 m_missing, added = _apply_scope_fallback(m_op, m_missing, last_scope, shelf=prev_top, clause=merged)
                 m_named = m_named or added
-                if prev_top["danger"] and m_named and not VAGUE.search(nfkc(merged)) and not m_missing:
+                if prev_top["danger"] and m_named and not _is_vague_text(merged) and not m_missing:
                     m_op["ok"] = True
             if len(m_missing) < last_incomplete["missing_n"] or (len(m_op) > len(p.ops[-1]) and len(m_missing) <= last_incomplete["missing_n"]):
                 p.ops[-1] = m_op
@@ -3098,14 +3285,20 @@ def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope
                     last_incomplete = None
                 continue
         # セル番地を明示した値変更（例:「社員のD2を2022/04/01にして」）は drive.rename ではなく write へ
-        m_cell_set = re.search(r"(?<![A-Za-z0-9_])([A-Z]{1,3}[0-9]+)\s*を\s*([^\s、。]+?)\s*に(?:して|変えて|書き換えて|直して)", nfkc(c))
+        # 範囲の末尾(:C8)への誤マッチおよび書式語・色名への誤変換を防ぐ
+        m_cell_set = re.search(r"(?<![A-Za-z0-9_:])([A-Z]{1,3}[0-9]+)\s*を\s*([^\s、。]+?)\s*に(?:して|変えて|書き換えて|直して)", nfkc(c))
         if m_cell_set and kind != "doc":
             c_a1, c_val = m_cell_set.group(1), m_cell_set.group(2)
-            w_op = {"shelf": "write", "cells": {c_a1: int(c_val) if re.fullmatch(r"-?[0-9]+", c_val) else c_val}}
-            if cur_sheet:
-                w_op["sheet"] = cur_sheet
-            p.ops.append(w_op)
-            continue
+            _fmt_or_color = bool(
+                _color_hits(c_val)
+                or re.fullmatch(r"(?:中央|左|右)(?:揃え|寄せ)?|太字|斜体|赤字|折り返し|結合|解除|削除|消去|クリア", c_val)
+            )
+            if not _fmt_or_color:
+                w_op = {"shelf": "write", "cells": {c_a1: int(c_val) if re.fullmatch(r"-?[0-9]+", c_val) else c_val}}
+                if cur_sheet:
+                    w_op["sheet"] = cur_sheet
+                p.ops.append(w_op)
+                continue
         # 型ベースの優先調停（スコア0でも明確な型の依頼を救済する）
         boost_name = ""
         top_base = scored[0][0] if scored else gas_ws_find.WEAK_SCORE
@@ -3173,7 +3366,7 @@ def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope
             has_row_del_cond = bool(
                 re.search(r"の行|行を|行に|行は|行だけ|た行|る行|いない行|ない行|データ|明細|レコード|案件|商品", c)
                 and (
-                    re.search(r"以上|以下|未満|より大|より小|を超|超え|上回|下回|届か|届いてい?ない|以外|ではない|でない|じゃない|になっていない|になってない|を含|含む|欠席|出席|完了|未完了|済み|空欄|空白|ゼロ|0の行", c)
+                    re.search(r"以上|以下|未満|より大|より小|を超|超え|上回|下回|届か|届いてい?ない|以外|ではない|でない|じゃない|になっていない|になってない|を含|含む|欠席|出席|完了|未完了|済み|キャンセル|保留|否認|差戻|未対応|未処理|中止|空欄|空白|ゼロ|0の行", c)
                     or _DATE_CMP_CUE_RE.search(nfkc(c))
                     or _col_contains_of(nfkc(c), table)
                     or re.search(r"[^\s、。]+?(?:が|は)[^\s、。の]+?の(?:行|データ|明細|レコード|案件|商品)", c)
@@ -3232,7 +3425,7 @@ def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope
                     or re.search(r"[^\s、。]+?(?:が|は)[^\s、。の]+?の(?:行|データ|明細|レコード|案件|商品)", c)
                 )
                 and re.search(r"抽出", c)
-                and not re.search(r"上位|下位|トップ|ワースト|ベスト|URL|リンク|消|削除", c, re.IGNORECASE)
+                and not re.search(r"上位|下位|トップ|ワースト|ベスト|URL|リンク|ランダム|無作為|サンプル|括弧|カッコ|数字|メール|消|削除", c, re.IGNORECASE)
             )
             has_freeze_cue = bool(
                 re.search(r"固定|フリーズ", c)
@@ -3305,6 +3498,10 @@ def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope
                 _ensure_boost("validation.clear")
             elif not has_remove_act and re.search(r"プルダウン|選択肢から選|リストから選", c):
                 _ensure_boost("validation.list")
+            elif not has_remove_act and re.search(r"(?:日付|年月日).*?(?:以外|しか入|入らない|限定|入力規則)", c) and "validation.date" in finder.cat.by_name:
+                _ensure_boost("validation.date")
+            elif not has_remove_act and re.search(r"(?:数値|数字).*?(?:だけ|のみ|しか入|入らない|限定|入力規則)|(?:[0-9]+\s*以上|[0-9]+\s*以下).*?(?:数値|数字|しか入|入らない|入力規則)", nfkc(c)) and "validation.number" in finder.cat.by_name:
+                _ensure_boost("validation.number")
             elif has_remove_act and re.search(r"フィルタ|フィルター|絞り込み|▼", c):
                 _ensure_boost("filter.off")
             elif has_remove_act and re.search(r"固定|フリーズ|ウィンドウ枠", c):
@@ -3319,6 +3516,8 @@ def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope
                 _ensure_boost("dedupe")
             elif has_row_del_cond:
                 _ensure_boost("filter.delete")
+            elif bool(_rows_of(c) and re.search(r"消(?!費)|削除|取り除", _c_nfkc_cd) and not re.search(r"色|書式|罫線|フィルタ|フィルター|メモ|コメント|リンク|プルダウン|入力規則|重複|ダブ|空行|空白行", _mask_col_names(c, table))):
+                _ensure_boost("rows.delete")
             elif has_cols_del_cue:
                 _ensure_boost("cols.delete")
             elif (
@@ -3326,7 +3525,9 @@ def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope
                 or re.search(r"IF文|条件分岐|判定列", c, re.IGNORECASE)
             ) and "calc.if" in finder.cat.by_name:
                 _ensure_boost("calc.if")
-            elif re.search(r"経過年数|経過月数|経過日数|勤続年数|勤続月数|在籍年数|満?年齢|築年数", c) and not re.search(r"順|並べ|ソート", c) and not has_row_cf_cue and not has_row_del_cond and not has_filter_where_cue and len(_col_names(c, table)) <= 1 and "date.age" in finder.cat.by_name:
+            elif re.search(r"経過(?:日数|月数|年数)|営業日数", c) and re.search(r"と[^\s、。]{1,12}の|から[^\s、。]{1,12}まで", c) and "date.diff" in finder.cat.by_name:
+                _ensure_boost("date.diff")
+            elif re.search(r"経過年数|経過月数|経過日数|勤続年数|勤続月数|在籍年数|満?年齢|築年数", c) and not re.search(r"順|並べ|ソート|と[^\s、。]{1,12}の経過|から[^\s、。]{1,12}まで|入力規則|しか入|入らない|制限|だけ", c) and not has_row_cf_cue and not has_row_del_cond and not has_filter_where_cue and len(_col_names(c, table)) <= 1 and "date.age" in finder.cat.by_name:
                 _ensure_boost("date.age")
             elif (
                 (
@@ -3350,6 +3551,10 @@ def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope
                 _ensure_boost("chart.new")
             elif has_filter_where_cue:
                 _ensure_boost("filter.where")
+            elif re.search(r"ランダム|無作為|サンプル", c) and re.search(r"抽出|抜き出|抜い|ピックアップ", c) and "rows.sample" in finder.cat.by_name:
+                _ensure_boost("rows.sample")
+            elif re.search(r"(?:メール|URL|リンク|括弧|カッコ|数字|数値).*?(?:抽出|抜き出|取り出)", c, re.IGNORECASE) and re.search(r"列|欄", c) and not re.search(r"埋め込みリンク|ハイパーリンク|リンク先", c) and "text.extract" in finder.cat.by_name:
+                _ensure_boost("text.extract")
             elif has_filter_extract_cue:
                 _ensure_boost("filter.extract")
             elif (_date_shift_of(c, table) and re.search(r"列|欄", c)) or _multi_col_agg_of(c, table):
@@ -3358,6 +3563,18 @@ def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope
                 _ensure_boost("calc.col")
             elif re.search(r"重複|ダブ", c) and re.search(r"調べ|確認|チェック|ないか|探し|見つけ|色|目立|ハイライト", c) and not has_remove_act and "cf.dup" in finder.cat.by_name:
                 _ensure_boost("cf.dup")
+            elif re.search(r"連番|振り直|通し番号|番号を[振付]", c) and not re.search(r"消|削除|挿入|別シート|日付", c) and "renumber" in finder.cat.by_name:
+                _ensure_boost("renumber")
+            elif re.search(r"(?:新しい|空の)?(?:シート|タブ)を?(?:追加|作成|作|足|増や)", QUOTE_RE.sub(" ", c)) and not re.search(r"消|削除|複製|コピー|移動|並べ|名前を?変|目次|インデックス", QUOTE_RE.sub(" ", c)) and "sheet.add" in finder.cat.by_name:
+                _ensure_boost("sheet.add")
+            elif re.search(r"(?:シート|タブ).*(?:隠|非表示)", QUOTE_RE.sub(" ", c)) and not re.search(r"列|行|グリッド|枠線", QUOTE_RE.sub(" ", c)) and "sheet.hide" in finder.cat.by_name:
+                _ensure_boost("sheet.hide")
+            elif re.search(r"(?:シート|タブ).*(?:再表示|表示して|戻して|見せ)", QUOTE_RE.sub(" ", c)) and not re.search(r"列|行|フィルタ|だけ|のみ|グリッド|枠線", QUOTE_RE.sub(" ", c)) and "sheet.show" in finder.cat.by_name:
+                _ensure_boost("sheet.show")
+            elif re.search(r"(?:すべて|全て|全部)?(?:空欄|空白|空っぽ|ブランク)(?:に|へ)(?:変え|直|し)", QUOTE_RE.sub(" ", c)) and not re.search(r"背景|色|条件|埋め|埋める|削除|行を|列を", c) and "clear.values" in finder.cat.by_name:
+                _ensure_boost("clear.values")
+            elif re.search(r"提出前.*チェック|表を?チェック|エラーが?ないか|問題が?ないか|壊れていないか", c) and not re.search(r"ボックス|box", c, re.IGNORECASE) and "audit.check" in finder.cat.by_name:
+                _ensure_boost("audit.check")
             elif has_calc_diff_cue:
                 _ensure_boost("calc.diff")
             elif has_calc_cue:
@@ -3490,6 +3707,17 @@ def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope
             last_incomplete = None
             continue
         op, missing, named = build_op(top, c, table, sheets, cur_sheet)
+        if top["name"] == "renumber" and not op.get("col") and p.ops:
+            prev_op = p.ops[-1]
+            prev_col = prev_op.get("col") or ((prev_op.get("cols") or [None])[0] if isinstance(prev_op.get("cols"), list) else None)
+            if not prev_col and prev_op.get("range"):
+                m_pc = re.match(r"^([A-Z]{1,3})[0-9]+", str(prev_op["range"]))
+                if m_pc:
+                    prev_col = m_pc.group(1)
+            if prev_col:
+                op["col"] = prev_col
+                named = True
+                missing = [m for m in missing if m != "col"]
         if p.ops and p.ops[-1].get("shelf") == top["name"]:
             prev = p.ops[-1]
             if not any(k in op for k in ("header", "title", "range", "col")):
@@ -3506,7 +3734,7 @@ def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope
         ):
             missing, added = _apply_scope_fallback(op, missing, last_scope, shelf=top, clause=c_raw)
             named = named or added
-            if top["danger"] and named and not VAGUE.search(nfkc(c_raw)) and not missing:
+            if top["danger"] and named and not _is_vague_text(c_raw) and not missing:
                 op["ok"] = True
         if top["name"] == "chart.new" and not missing:
             agg_ops = _chart_summary_ops(op, c, table)

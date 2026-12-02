@@ -11,6 +11,7 @@ import json
 import re
 import unicodedata
 from datetime import date
+from functools import lru_cache
 from pathlib import Path
 
 import gas_ws_catalog
@@ -53,6 +54,9 @@ HEAD_WEAK = "近い棚は見つかりません。語を変えて引くか、棚�
 HEAD_NONE = "近い棚は見つかりません。語を変えて引くか、棚に無ければ api（Sheets API の batchUpdate。札は ws_find の ask=\"棚:api\"）を使う。"
 
 _HIRA = re.compile(r"^[ぁ-ゟ]+$")
+_SPACE_RE = re.compile(r"\s+")
+_CHAR_COLOR_RE = re.compile(r"(^|[^文])字の色")
+_TITLE_COLOR_RE = re.compile(r"(タイトル|表題|題名)の色")
 
 
 # ------------------------------------------------------------------ 下ごしらえ
@@ -72,21 +76,24 @@ def load_synonyms(path=SYNONYMS_FILE):
     return pairs
 
 
+@lru_cache(maxsize=2048)
 def _base(s):
-    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", s).lower())
+    return _SPACE_RE.sub("", unicodedata.normalize("NFKC", s or "").lower())
 
 
 def norm(s, synonyms):
     """NFKC・小文字・空白除去 → 言い換えの表 → 色表現の統一 → 助詞の「を」を抜く"""
     s = _base(s)
     for a, b in synonyms:
-        s = s.replace(a, b)
-    s = re.sub(r"(^|[^文])字の色", r"\1文字色", s)
+        if a in s:
+            s = s.replace(a, b)
+    if "の色" in s:
+        s = _CHAR_COLOR_RE.sub(r"\1文字色", s)
+        s = _TITLE_COLOR_RE.sub(r"\1の文字色", s)
     s = _FG_NOCOLOR_RE.sub(r"\1色\2", s)
     s = _BG_NOCOLOR_RE.sub(r"背景色\2", s)
     s = _PAINT_COLOR_RE.sub(r"背景色\1", s)
     s = _TITLE_NOCOLOR_RE.sub(r"\1文字色\2", s)
-    s = re.sub(r"(タイトル|表題|題名)の色", r"\1の文字色", s)
     return s.replace("を", "")
 
 
@@ -114,23 +121,37 @@ class Finder:
         self.guide = load_guide() if guide is None else guide
         self._guide_norm = [([nw for nw in (norm(w, self.syn) for w in words) if nw], text) for words, text in self.guide]
         self._index = []
+        self._fast_index = []
+        self._kind_index = {}
         for order, s in enumerate(self.cat.shelves):
             words = [norm(w, self.syn) for w in s["words"]]
             text = norm(s["title"] + "".join(s["words"]) + "".join(a for a, _ in s["examples"]), self.syn)
             self._index.append((order, s, words, text))
+            if s["searchable"]:
+                w_wts = tuple((w, len(w) * 2) for w in words if w)
+                bgs = frozenset(text[i:i + 2] for i in range(len(text) - 1) if not _HIRA.match(text[i:i + 2]))
+                self._fast_index.append((order, s, w_wts, bgs, s["name"]))
 
     # ---- 1 つの文を全棚に当てて (点, 目録の順, 棚, 点の内訳) を返す
     def score_all(self, ask, kind=""):
         q = norm(ask, self.syn)
         raw = _base(ask)
-        grams = {q[i:i + 2] for i in range(len(q) - 1) if len(q[i:i + 2]) == 2 and not _HIRA.match(q[i:i + 2])}
+        grams = {q[i:i + 2] for i in range(len(q) - 1) if not _HIRA.match(q[i:i + 2])}
+        entries = self._kind_index.get(kind)
+        if entries is None:
+            entries = tuple(
+                item for item in self._fast_index
+                if not kind or item[1]["kind"] == kind or item[1].get("shared") or item[4] in gas_ws_catalog.LOCAL_HANDLERS
+            )
+            self._kind_index[kind] = entries
         out = []
-        for order, s, words, text in self._index:
-            if not s["searchable"] or (kind and s["kind"] != kind and not s.get("shared") and s["name"] not in gas_ws_catalog.LOCAL_HANDLERS):
-                continue
-            wp = sum(len(w) for w in words if w and w in q) * 2
-            cp = sum(1 for g in grams if g in text)
-            bonus = NAME_BONUS if s["name"] in raw else 0
+        for order, s, w_wts, bgs, nm in entries:
+            wp = 0
+            for w, wt in w_wts:
+                if w in q:
+                    wp += wt
+            cp = len(grams & bgs)
+            bonus = NAME_BONUS if nm in raw else 0
             total = wp + cp + bonus
             if total >= MIN_SCORE:
                 out.append((total, order, s, {"語": wp, "字": cp, "名": bonus}))
@@ -265,13 +286,16 @@ def log_miss(ask, top_name, top_score, path=None):
         return False
 
 
-def build_ai_shelf_prompt(finder, ask, kind="sheet", detail_limit=1600, top_args=25, priority_names=None):
+def build_ai_shelf_prompt(finder, ask, kind="sheet", detail_limit=1600, top_args=25, priority_names=None,
+                          include_all=True, include_detail=True):
     """AI プロンプト向けに、関連棚の詳細＋主要引数一覧＋全棚のカテゴリ別圧縮インデックスを組み立てる。"""
     cat = finder.cat
-    lines = ["【よく関連する棚の詳細】"]
-    detail = finder.ask(ask, kind, log_to=False)
-    if detail:
-        lines.append(detail[:detail_limit])
+    lines = []
+    if include_detail:
+        detail = finder.ask(ask, kind, log_to=False)
+        if detail:
+            lines.append("【よく関連する棚の詳細】")
+            lines.append(detail[:detail_limit])
 
     shelves = [
         s for s in cat.shelves
@@ -298,15 +322,16 @@ def build_ai_shelf_prompt(finder, ask, kind="sheet", detail_limit=1600, top_args
         if s and s in shelves:
             lines.append(f"- {s['name']}: {s.get('title', '')} | {s.get('args_raw', 'なし')}")
 
-    rest = [s for s in shelves if s["name"] not in seen]
-    if rest:
-        lines.append("\n【その他すべての利用可能な棚（カテゴリ別・全件。使いたい棚があればそのまま名前を指定）】")
-        by_cat = {}
-        for s in rest:
-            by_cat.setdefault(s.get("category") or "その他", []).append(f"{s['name']}({s.get('title', '')})")
-        for cat_name, items in by_cat.items():
-            lines.append(f"- {cat_name}: " + " / ".join(items))
-    return "\n".join(lines)
+    if include_all:
+        rest = [s for s in shelves if s["name"] not in seen]
+        if rest:
+            lines.append("\n【その他すべての利用可能な棚（カテゴリ別・全件。使いたい棚があればそのまま名前を指定）】")
+            by_cat = {}
+            for s in rest:
+                by_cat.setdefault(s.get("category") or "その他", []).append(f"{s['name']}({s.get('title', '')})")
+            for cat_name, items in by_cat.items():
+                lines.append(f"- {cat_name}: " + " / ".join(items))
+    return "\n".join(lines).lstrip("\n")
 
 
 _default = None
