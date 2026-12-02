@@ -387,7 +387,7 @@ function doGet(e) {
   if (z !== 1) out.append('<style>html{zoom:' + z + '}</style>');
   // 拡張機能を使えない環境向け：アドオン操作窓に「右寄せ・縦長」で開き直すボタンを追加する
   if (!(e && e.parameter && String(e.parameter.z || '') === '1')) {
-    var popUrl = comboAddonWindowUrl_(id || '');
+    var popUrl = comboAddonWindowUrl_(id || '', kind || '');
     out.append(
       '<script>(function(){' +
       'var url=' + JSON.stringify(popUrl) + ';' +

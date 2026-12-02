@@ -185,8 +185,20 @@ class _PersistentSyntaxWorker:
             return None
 
 
+_prev_syntax_worker = globals().get("_SYNTAX_WORKER")
+if _prev_syntax_worker is not None and hasattr(_prev_syntax_worker, "close"):
+    try:
+        _prev_syntax_worker.close()
+    except Exception:
+        pass
 _SYNTAX_WORKER = _PersistentSyntaxWorker()
-atexit.register(_SYNTAX_WORKER.close)
+if not globals().get("_SYNTAX_ATEXIT_REGISTERED"):
+    def _close_current_syntax_worker():
+        w = globals().get("_SYNTAX_WORKER")
+        if w is not None and hasattr(w, "close"):
+            w.close()
+    atexit.register(_close_current_syntax_worker)
+    _SYNTAX_ATEXIT_REGISTERED = True
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
 # ホットリロード時のみ Workspace 道具・キャッシュをフラッシュ（初回 import 時の二重ロードを防ぐ）
@@ -1140,15 +1152,16 @@ class GasClient(GasClientDiagMixin, GasClientRecipesMixin, GasClientUiMixin):
             # リフレッシュトークンで新しいアクセストークンを取得
             url = "https://oauth2.googleapis.com/token"
             payload = {
-                "client_id": self._token_data["client_id"],
-                "client_secret": self._token_data["client_secret"],
+                "client_id": self._token_data.get("client_id") or getattr(self, "CLASP_CLIENT_ID", ""),
+                "client_secret": self._token_data.get("client_secret") or getattr(self, "CLASP_CLIENT_SECRET", ""),
                 "refresh_token": self._token_data["refresh_token"],
                 "grant_type": "refresh_token"
             }
             res = None
+            sess = self._get_session() if hasattr(self, "_get_session") else self.session
             for attempt in range(3):
                 try:
-                    res = self.session.post(url, data=payload, timeout=10)
+                    res = sess.post(url, data=payload, timeout=10)
                     if res.status_code == 200 or res.status_code < 500:
                         break
                 except (requests.ConnectionError, requests.Timeout):
@@ -2441,7 +2454,8 @@ class GasClient(GasClientDiagMixin, GasClientRecipesMixin, GasClientUiMixin):
             self._save_cache()
             new_sid = self.resolve_script_id(script_id)
             if new_sid != sid:
-                url = f"https://script.googleapis.com/v1/projects/{new_sid}/content"
+                sid = new_sid
+                url = f"https://script.googleapis.com/v1/projects/{sid}/content"
                 res = self._request_with_retry("GET", url, headers=self._headers(), timeout=15)
 
         if res.status_code != 200:
@@ -4453,10 +4467,9 @@ class GasClient(GasClientDiagMixin, GasClientRecipesMixin, GasClientUiMixin):
                                       name=f"gas-put-{sid[:8]}", daemon=False)
                 th._gm_started = time.time()
                 self._put_threads[sid] = th
+                th.start()
         self._purge_sid_derived_caches(sid)
         self._mark_async_put_used(sid)
-        if not running:
-            th.start()
         return {"status": "sending", "delivery": "送り中", "files": cleaned_files, "queued": bool(running)}
 
     def _send_content(self, url, payload):
@@ -4552,9 +4565,8 @@ class GasClient(GasClientDiagMixin, GasClientRecipesMixin, GasClientUiMixin):
                                       name=f"gas-deploy-{sid[:8]}", daemon=False)
                 th._gm_started = time.time()
                 self._put_threads[sid] = th
+                th.start()
             dep = self._cache_data.get("deployments", {}).get(sid, {}) or {}
-        if start:
-            th.start()
         return {"status": "queued", "delivery": "裏でデプロイ中",
                 "webAppUrl": dep.get("url", ""), "devUrl": dep.get("dev_url", ""),
                 "note": "本番へのデプロイは裏で進めています（7 秒ほど）。失敗したら次の返事で知らせます"}
@@ -4696,6 +4708,7 @@ class GasClient(GasClientDiagMixin, GasClientRecipesMixin, GasClientUiMixin):
             syntax_status = self._validate_syntax(matched_file["name"], new_source, file_type=ftype)
 
         if dry_run:
+            matched_file["source"] = new_source
             self._verify_and_rollback_if_broken(sid, orig_files, files, force=force, dry_run=True, fast=fast)
             return {
                 "status": "dry_run",
@@ -7435,12 +7448,3 @@ try:
     GasClient.add_qquick_channel = gas_local_extras.add_qquick_channel
 except ImportError:
     pass
-
-# ホットリロード時（importlib.reload(gas_client)）に Workspace 系モジュールも連動して再読み込みする
-import importlib as _il
-for _ws_mod in ("gas_ws_catalog", "gas_ws_find", "gas_ws_ask", "gas_ws_api", "gas_workspace"):
-    if _ws_mod in sys.modules:
-        try:
-            _il.reload(sys.modules[_ws_mod])
-        except Exception:
-            pass

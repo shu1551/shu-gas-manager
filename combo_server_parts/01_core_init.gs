@@ -785,14 +785,14 @@ function comboFastUndoSave_(sh, ops, table, optSsId) {
       } else if (lr * lc2 <= 800) {
         minR = 1; minC = 1; maxR = lr; maxC = lc2;
       } else {
-        cache.remove(COMBO_PROP_FAST_UNDO);
+        if (cache) cache.remove(COMBO_PROP_FAST_UNDO);
         return false;
       }
     }
 
     var nr = maxR - minR + 1, nc = maxC - minC + 1;
     if (nr * nc > 800) {
-      cache.remove(COMBO_PROP_FAST_UNDO);
+      if (cache) cache.remove(COMBO_PROP_FAST_UNDO);
       return false;
     }
 
@@ -892,13 +892,14 @@ function comboFastUndoSave_(sh, ops, table, optSsId) {
       jsonStr = encodeStack(stack);
     }
     if (jsonStr.length > 95000) {
-      cache.remove(COMBO_PROP_FAST_UNDO);
+      if (cache) cache.remove(COMBO_PROP_FAST_UNDO);
       return false;
     }
+    if (!cache) return false;
     cache.put(COMBO_PROP_FAST_UNDO, jsonStr, COMBO_TBL_CACHE_TTL);
     return true;
   } catch (err) {
-    try { cache.remove(COMBO_PROP_FAST_UNDO); } catch (eDel) {}
+    try { if (cache) cache.remove(COMBO_PROP_FAST_UNDO); } catch (eDel) {}
     return false;
   }
 }

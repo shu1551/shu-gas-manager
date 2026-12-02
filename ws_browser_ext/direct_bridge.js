@@ -20,15 +20,28 @@
     if (location.hostname === "docs.google.com") return Promise.resolve(true);
     if (location.hostname !== "script.google.com") return Promise.resolve(false);
     if (!_trustedWindowPromise) {
-      _trustedWindowPromise = fetch(chrome.runtime.getURL("combo_window.json"), { cache: "no-store" })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((j) => {
-          const base = String((j && j.base) || "").trim();
-          if (!base) return false;
+      _trustedWindowPromise = new Promise((resolve) => {
+        try {
+          chrome.runtime.sendMessage({ type: "GAS_COMBO_GET_TOKEN_BG" }, (res) => {
+            void chrome.runtime.lastError;
+            resolve(String((res && res.base) || "").trim());
+          });
+        } catch (_e) {
+          resolve("");
+        }
+      })
+        .then((base) => {
+          if (!base) {
+            _trustedWindowPromise = null;
+            return false;
+          }
           const u = new URL(base);
           return u.origin === location.origin && location.pathname.startsWith(u.pathname.replace(/\/(exec|dev)$/, "/"));
         })
-        .catch(() => false);
+        .catch(() => {
+          _trustedWindowPromise = null;
+          return false;
+        });
     }
     return _trustedWindowPromise;
   }

@@ -69,11 +69,13 @@ def test_watcher_health_streaming_and_pid_guard(tmp_path):
     assert isinstance(health["pid"], int) and health["pid"] > 0
     assert pid_path.is_file()
 
-    # /resolve-stream で NDJSON チャンクを受信
+    # /resolve-stream で NDJSON チャンクを受信（合い言葉があれば付ける）
+    btok = combo_mod.BRIDGE_TOKEN_PATH.read_text(encoding="utf-8").strip() if combo_mod.BRIDGE_TOKEN_PATH.exists() else ""
+    tok_h = {"X-Combo-Token": btok} if btok else {}
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}/resolve-stream",
         data=json.dumps({"kind": "ops", "ask": "テスト質問"}).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **tok_h},
         method="POST",
     )
     stream_text = urllib.request.urlopen(req, timeout=3).read().decode("utf-8")
@@ -97,7 +99,7 @@ def test_watcher_health_streaming_and_pid_guard(tmp_path):
     assert (time.perf_counter() - t_dup0) < 2.0
 
     # /stop で停止し、PID ファイルが削除されること
-    urllib.request.urlopen(f"http://127.0.0.1:{port}/stop", timeout=1).read()
+    urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/stop", headers=tok_h), timeout=1).read()
     th.join(timeout=3.0)
     assert not th.is_alive()
     assert not pid_path.is_file()

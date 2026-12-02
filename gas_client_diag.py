@@ -727,8 +727,9 @@ class GasClientDiagMixin:
 
         diag_broken_rpcs = set()
         for b in diag.get("broken_rpc_calls", []):
-            fn = b.get("function") if isinstance(b, dict) else str(b)
-            diag_broken_rpcs.add(fn)
+            fn = (b.get("target_function") or b.get("function") or "") if isinstance(b, dict) else str(b)
+            if fn:
+                diag_broken_rpcs.add(fn)
         if xr and "ghost_rpcs" in xr:
             for g in xr["ghost_rpcs"]:
                 fn = g if isinstance(g, str) else g.get("name", str(g))
@@ -802,7 +803,7 @@ class GasClientDiagMixin:
                 })
 
         for tmpl in diag.get("broken_html_templates", []):
-            tmpl_name = tmpl.get("template", "") if isinstance(tmpl, dict) else str(tmpl)
+            tmpl_name = (tmpl.get("template_name") or tmpl.get("template") or "") if isinstance(tmpl, dict) else str(tmpl)
             prescriptions.append({
                 "category": "テンプレート未定義",
                 "target": tmpl_name,
@@ -812,27 +813,32 @@ class GasClientDiagMixin:
 
         for dup in diag.get("duplicate_functions", []):
             name = dup.get("name", "")
+            locs = dup.get("locations") or []
+            dup_file = dup.get("file") or (locs[0].get("file", "") if locs and isinstance(locs[0], dict) else "")
             prescriptions.append({
                 "category": "重複定義",
-                "target": f"{dup.get('file', '')}:{name}",
+                "target": f"{dup_file}:{name}",
                 "reason": f"関数 '{name}' が複数ファイルで重複定義されています",
-                "action": f"py gas.py del-func {project_label} {dup.get('file', '')} {name}"
+                "action": f"py gas.py del-func {project_label} {dup_file} {name}"
             })
         for dg in diag.get("duplicate_globals", []):
             name = dg.get("name", "")
+            locs = dg.get("locations") or []
+            dg_file = dg.get("file") or (locs[0].get("file", "") if locs and isinstance(locs[0], dict) else "")
             prescriptions.append({
                 "category": "重複定義",
-                "target": f"{dg.get('file', '')}:{name}",
+                "target": f"{dg_file}:{name}",
                 "reason": f"グローバル変数 '{name}' が複数ファイルで重複定義されています",
-                "action": f"py gas.py del-func {project_label} {dg.get('file', '')} {name}"
+                "action": f"py gas.py del-func {project_label} {dg_file} {name}"
             })
 
         for w in diag.get("rpc_arity_warnings", []):
+            w_fn = w.get("target_function") or w.get("function") or ""
             prescriptions.append({
                 "category": "RPC引数不一致",
-                "target": f"{w.get('file', '')}:{w.get('function', '')}",
+                "target": f"{w.get('file', '')}:{w_fn}",
                 "reason": w.get("reason", "引数の個数が一致していません"),
-                "action": f"py gas.py func {project_label} {w.get('file', '')} {w.get('function', '')} で引数定義とHTML側呼出を合わせる"
+                "action": f"py gas.py func {project_label} {w.get('file', '')} {w_fn} で引数定義とHTML側呼出を合わせる"
             })
 
         for w in diag.get("performance_warnings", []):
@@ -965,14 +971,18 @@ class GasClientDiagMixin:
         if diag.get("broken_html_templates"):
             lines.append("### 🔴 テンプレート未定義")
             for t in diag["broken_html_templates"]:
-                lines.append(f"  - {t.get('template')}: {t.get('reason')}")
+                lines.append(f"  - {t.get('template_name') or t.get('template')}: {t.get('reason')}")
 
         if diag.get("duplicate_functions") or diag.get("duplicate_globals"):
             lines.append("### 🟡 重複定義")
             for d in diag.get("duplicate_functions", []):
-                lines.append(f"  - 関数 {d.get('name')} (file: {d.get('file')})")
+                locs = d.get("locations") or []
+                f_info = d.get("file") or ", ".join(l.get("file", "") for l in locs if isinstance(l, dict))
+                lines.append(f"  - 関数 {d.get('name')} (file: {f_info})")
             for g in diag.get("duplicate_globals", []):
-                lines.append(f"  - グローバル {g.get('name')} (file: {g.get('file')})")
+                locs = g.get("locations") or []
+                f_info = g.get("file") or ", ".join(l.get("file", "") for l in locs if isinstance(l, dict))
+                lines.append(f"  - グローバル {g.get('name')} (file: {f_info})")
 
         if diag.get("performance_warnings"):
             lines.append("### 🟡 パフォーマンス警告")
@@ -1910,11 +1920,19 @@ class GasClientDiagMixin:
                 new_mocks[rpc_name] = resp
 
         if save_mock and (new_mocks or sid):
-            m_dir = Path(mock_dir)
+            m_dir = Path(mock_dir).resolve()
             m_dir.mkdir(parents=True, exist_ok=True)
-            p_out = Path(mock_file) if mock_file else (m_dir / f"{sid or 'default'}_mock.json")
+            if mock_file:
+                cand = Path(mock_file)
+                p_out = (m_dir / cand).resolve() if not cand.is_absolute() else cand.resolve()
+                try:
+                    p_out.relative_to(m_dir)
+                except ValueError:
+                    raise ValueError(f"不正なモック保存パスです（{m_dir} 配下のみ許可）: {mock_file}")
+            else:
+                p_out = (m_dir / f"{sid or 'default'}_mock.json").resolve()
             p_out.write_text(json.dumps(new_mocks, ensure_ascii=False, indent=2), encoding="utf-8")
-            saved_mock_path = str(p_out.resolve())
+            saved_mock_path = str(p_out)
 
         unique_rpcs = sorted(list(set([t.get("rpc") for t in traces if t.get("rpc")])))
         return {
@@ -1963,7 +1981,8 @@ class GasClientDiagMixin:
                 latest_b = backups[0]
                 import json
                 try:
-                    b_data = json.loads(Path(latest_b["filepath"]).read_text(encoding="utf-8"))
+                    bak_path = Path(latest_b["filepath"]) if latest_b.get("filepath") else (self.backup_dir / latest_b["backup_file"])
+                    b_data = json.loads(bak_path.read_text(encoding="utf-8"))
                     base_files = b_data.get("files", [])
                 except Exception:
                     pass

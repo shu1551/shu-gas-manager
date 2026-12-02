@@ -162,6 +162,7 @@ function comboRunOps(req) {
 
   // フル控えモード（backup=true）：Engine の actDo_ に委譲
   if (backupOn) {
+    try { var cFast = comboCache_(); if (cFast) cFast.remove(COMBO_PROP_FAST_UNDO); } catch (eDelU) {}
     try { CacheService.getScriptCache().remove(COMBO_PROP_FAST_UNDO); } catch (eDelC) {}
     try { PropertiesService.getScriptProperties().deleteProperty(COMBO_PROP_FAST_UNDO); } catch (eDel) {}
     var fullRes = actDo_({

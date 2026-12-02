@@ -2058,10 +2058,14 @@ def test_postbox_watcher_resolve_direct_and_http(monkeypatch):
         "ask": "テスト質問",
         "aiModel": "sonnet",
     }).encode("utf-8")
+    btok = combo_mod.BRIDGE_TOKEN_PATH.read_text(encoding="utf-8").strip() if combo_mod.BRIDGE_TOKEN_PATH.exists() else ""
+    req_headers = {"Content-Type": "application/json"}
+    if btok:
+        req_headers["X-Combo-Token"] = btok
     req = urllib.request.Request(
         f"http://127.0.0.1:{free_port}/resolve",
         data=req_body,
-        headers={"Content-Type": "application/json"},
+        headers=req_headers,
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=3.0) as resp:
@@ -2069,7 +2073,8 @@ def test_postbox_watcher_resolve_direct_and_http(monkeypatch):
     assert post_data["ok"] is True and post_data["direct"] is True
     assert post_data["action"] == "reply" and post_data["message"] == "HTTP直結テスト応答"
 
-    with urllib.request.urlopen(f"http://127.0.0.1:{free_port}/stop", timeout=2.0) as resp:
+    stop_req = urllib.request.Request(f"http://127.0.0.1:{free_port}/stop", headers={"X-Combo-Token": btok} if btok else {})
+    with urllib.request.urlopen(stop_req, timeout=2.0) as resp:
         stop_data = json.loads(resp.read().decode("utf-8"))
     assert stop_data.get("ok") is True
     srv_thread.join(timeout=5.0)
@@ -2574,18 +2579,23 @@ def test_postbox_watcher_fetch_recorded_macros_and_http(monkeypatch, tmp_path):
         except Exception:
             time.sleep(0.02)
 
+    btok = combo_mod.BRIDGE_TOKEN_PATH.read_text(encoding="utf-8").strip() if combo_mod.BRIDGE_TOKEN_PATH.exists() else ""
+    req_headers = {"Content-Type": "application/json"}
+    if btok:
+        req_headers["X-Combo-Token"] = btok
     req_body = json.dumps({"ssId": "SS_REC_1"}).encode("utf-8")
     req = urllib.request.Request(
         f"http://127.0.0.1:{free_port}/recorded-macros",
         data=req_body,
-        headers={"Content-Type": "application/json"},
+        headers=req_headers,
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=3.0) as resp:
         post_data = json.loads(resp.read().decode("utf-8"))
     assert post_data["ok"] is True and post_data["macros"][0]["name"] == "UntitledMacro"
 
-    with urllib.request.urlopen(f"http://127.0.0.1:{free_port}/stop", timeout=2.0):
+    stop_req = urllib.request.Request(f"http://127.0.0.1:{free_port}/stop", headers={"X-Combo-Token": btok} if btok else {})
+    with urllib.request.urlopen(stop_req, timeout=2.0):
         pass
     srv_thread.join(timeout=5.0)
     assert not srv_thread.is_alive()

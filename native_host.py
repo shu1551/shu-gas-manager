@@ -18,14 +18,26 @@ COMBO_WATCH_PORT = 18766
 PING_URL = f"http://127.0.0.1:{COMBO_WATCH_PORT}/ping"
 
 
+def _read_exact(stream, size):
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = stream.read(size - len(buf))
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 def _read_message():
-    raw_len = sys.stdin.buffer.read(4)
+    raw_len = _read_exact(sys.stdin.buffer, 4)
     if not raw_len or len(raw_len) < 4:
         return None
     msg_len = struct.unpack("<I", raw_len)[0]
     if msg_len <= 0 or msg_len > 1024 * 1024:
         return None
-    raw = sys.stdin.buffer.read(msg_len)
+    raw = _read_exact(sys.stdin.buffer, msg_len)
+    if len(raw) < msg_len:
+        return None
     return json.loads(raw.decode("utf-8"))
 
 
@@ -48,12 +60,13 @@ def _ping_watcher(timeout=0.5):
 
 
 def _resolve_default_sid():
+    import re
     state_file = HERE / ".combo_engine_state.json"
     try:
         if state_file.exists():
             st = json.loads(state_file.read_text(encoding="utf-8"))
             sid = str(st.get("addon_sid") or "").strip()
-            if sid:
+            if sid and re.fullmatch(r"[A-Za-z0-9_-]+", sid):
                 return sid
     except Exception:
         pass
@@ -62,13 +75,17 @@ def _resolve_default_sid():
 
 def _launch_detached_windows(exe, gas_py, sid):
     """Windows で親の Job Object (Chrome Native Messaging 等) 終了に道連れにされないよう独立起動する。"""
+    import re
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", str(sid or "")):
+        sid = "DIRECT"
     # 1. WMI Win32_Process.Create 経由: WmiPrvSE.exe を親にして起動するため Job Object から完全に独立する
     try:
         cmd_str = f'"{exe}" "{gas_py}" combo watch {sid}'
         ps_cmd = (
-            "Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+            "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
             f"-Arguments @{{CommandLine='{cmd_str.replace(chr(39), chr(39)*2)}'; "
-            f"CurrentDirectory='{str(HERE).replace(chr(39), chr(39)*2)}'}} | Out-Null"
+            f"CurrentDirectory='{str(HERE).replace(chr(39), chr(39)*2)}'}}; "
+            "exit [int]$r.ReturnValue"
         )
         r = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_cmd],

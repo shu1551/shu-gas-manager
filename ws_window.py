@@ -41,10 +41,17 @@ def _start_browser_sync_server(ui_queue):
             pass
 
         def _origin_ok(self):
-            # 拡張機能（chrome-extension://）と Google の画面（docs.google.com）からだけ受ける。
-            # ほかのサイトが勝手に「相手のシート」をすり替えられないように
+            # 固定の GASコンボ拡張機能と Google の画面（docs.google.com）からだけ受ける
+            try:
+                import gas_ws_combo
+                allowed_ext = f"chrome-extension://{gas_ws_combo.EXT_FIXED_ID}"
+            except Exception:
+                allowed_ext = ""
             o = str(self.headers.get("Origin") or "").strip()
-            return (not o) or o.startswith("chrome-extension://") or o == "https://docs.google.com"
+            if o:
+                return (bool(allowed_ext) and o == allowed_ext) or o == "https://docs.google.com"
+            sfs = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            return sfs in ("", "none")
 
         def _send_json(self, code, obj):
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -79,6 +86,9 @@ def _start_browser_sync_server(ui_queue):
                 return
             try:
                 length = int(self.headers.get("Content-Length") or 0)
+                if length < 0 or length > 64 * 1024:
+                    self._send_json(413, {"ok": False, "error": "payload too large"})
+                    return
                 raw = self.rfile.read(length).decode("utf-8", "replace") if length > 0 else "{}"
                 data = json.loads(raw)
                 if isinstance(data, dict) and data.get("id"):
@@ -92,15 +102,22 @@ def _start_browser_sync_server(ui_queue):
             except Exception as e:
                 self._send_json(400, {"ok": False, "error": str(e)})
 
+    class _NoReuseThreadingHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = False
+
+    srv_holder = [None]
+
     def serve():
         try:
-            srv = ThreadingHTTPServer(("127.0.0.1", BROWSER_SYNC_PORT), _SyncHandler)
+            srv = _NoReuseThreadingHTTPServer(("127.0.0.1", BROWSER_SYNC_PORT), _SyncHandler)
             srv.daemon_threads = True
+            srv_holder[0] = srv
             srv.serve_forever()
         except Exception:
             pass
 
     threading.Thread(target=serve, daemon=True).start()
+    return srv_holder
 
 
 def _code_signature():
@@ -234,7 +251,7 @@ class GasComboWindow:
         self._build_vars()
         self._build_ui()
         self._refresh_from_state()
-        _start_browser_sync_server(self.ui_queue)
+        self._sync_srv_holder = _start_browser_sync_server(self.ui_queue)
         self.root.after(100, self._poll_queue)
         self.root.after(200, self._poll_cmd)
         self.root.after(250, self._refresh_drive_targets_async)
@@ -1107,6 +1124,13 @@ class GasComboWindow:
 
     def on_quit_app(self):
         self.ai.close()
+        srv = self._sync_srv_holder[0] if getattr(self, "_sync_srv_holder", None) else None
+        if srv is not None:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
         self.root.destroy()
 
     def on_use_hist(self):
@@ -1189,6 +1213,7 @@ def main():
                     break
                 _close_mutex(_mutex)
         if already:
+            _close_mutex(_mutex)
             send_window_cmd(action="show", target=args.target, sheet=args.sheet)
             return
 

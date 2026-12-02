@@ -135,7 +135,21 @@ def reload_tools() -> str:
     import importlib
     import gas_client
 
+    # 再読込前に旧常駐 Node 構文ワーカーを終了してリークを防ぐ
+    try:
+        old_worker = getattr(gas_client, "_SYNTAX_WORKER", None)
+        if old_worker is not None and hasattr(old_worker, "close"):
+            old_worker.close()
+    except Exception:
+        pass
+
+    # GasClient が継承する Mixin 4本を先に再読込する
+    for _mixin_name in ("gas_client_common", "gas_client_diag", "gas_client_recipes", "gas_client_ui"):
+        if _mixin_name in sys.modules:
+            importlib.reload(sys.modules[_mixin_name])
+
     importlib.reload(gas_client)
+    globals()["GasClient"] = gas_client.GasClient
     if "gas_local_extras" in sys.modules:
         import gas_local_extras
         importlib.reload(gas_local_extras)
@@ -183,6 +197,12 @@ def reload_tools() -> str:
         new_client._xray_cache = getattr(old_client, "_xray_cache", {})
         new_client._access_token = getattr(old_client, "_access_token", None)
         new_client._token_expiry = getattr(old_client, "_token_expiry", 0)
+        new_client._put_errors = getattr(old_client, "_put_errors", {})
+        new_client._write_gens = getattr(old_client, "_write_gens", {})
+        new_client._self_fresh_at = getattr(old_client, "_self_fresh_at", {})
+        new_client._last_run_context = getattr(old_client, "_last_run_context", None)
+        new_client._deployments_list_cache = getattr(old_client, "_deployments_list_cache", {})
+        new_client._version_content_cache = getattr(old_client, "_version_content_cache", {})
         if getattr(old_client, "_aliases_file", None):
             new_client.aliases_file = old_client.aliases_file
         _client = new_client
@@ -1359,6 +1379,11 @@ def inspect_ui(
         if isinstance(actions, dict):
             actions = [actions]
 
+    if is_read_only():
+        if actions:
+            return "[READ-ONLY] 読み取り専用モードのため inspect_ui の actions_json（画面操作・eval）は実行できません。"
+        screenshot = False
+
     res = client.inspect_ui(
         script_id=project or None,
         filename=filename,
@@ -1367,6 +1392,8 @@ def inspect_ui(
         all_themes=all_themes,
         actions=actions,
         screenshot=screenshot,
+        auto_click=not is_read_only(),
+        device=device,
         check_contrast=check_contrast,
         check_axe=check_axe,
         baseline_screenshot=baseline or None,
@@ -1409,9 +1436,10 @@ def inspect_ui(
         else:
             lines.append("\n【画像差分 (Visual Diff)】: 差分なし (一致)")
 
-    if res.get("screenshots"):
-        lines.append(f"\n【実機スクリーンショット物証 ({len(res['screenshots'])}枚)】:")
-        for s in res["screenshots"]:
+    shots = res.get("screenshots") or ([res["screenshot_path"]] if res.get("screenshot_path") else [])
+    if shots:
+        lines.append(f"\n【実機スクリーンショット物証 ({len(shots)}枚)】:")
+        for s in shots:
             lines.append(f"  - {s}")
 
     return "\n".join(lines)
@@ -1495,7 +1523,8 @@ def setup_check(open_browser: bool = False) -> str:
         lines.append("【状態 / 手順】")
         for st in res["steps"]:
             lines.append(f"  {st}")
-    lines += GasClient.install_skill_files()
+    if not is_read_only():
+        lines += GasClient.install_skill_files()
     return "\n".join(lines)
 
 @mcp.tool()
@@ -1526,9 +1555,14 @@ def trace_rpc(
             acts = json.loads(actions)
         except Exception:
             pass
+    if is_read_only() and acts:
+        return "[READ-ONLY] 読み取り専用モードのため trace_rpc の actions（画面操作）は実行できません。"
     url = target if target.startswith("http") else None
     pid = None if url else target
-    res = client.trace_rpc(pid, filename=filename, url=url, duration_sec=duration, actions=acts, mock_file=mock_file or None)
+    res = client.trace_rpc(
+        pid, filename=filename, url=url, duration_sec=duration,
+        actions=acts, save_mock=not is_read_only(), mock_file=mock_file or None
+    )
     if not res.get("success"):
         return f"[ERROR] {res.get('error')}"
     lines = [

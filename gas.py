@@ -423,7 +423,7 @@ def main():
     shelf_p.add_argument("project", nargs="?", default="", help="プロジェクト名またはスクリプトID")
     shelf_p.add_argument("query", nargs="*", default=[], help="自然言語の頼み文")
     shelf_p.add_argument("--id", "-i", default="", help="直接指定する棚ID (R01〜R12, S01〜S06, K01〜K04, D01〜D04, E01〜E02)")
-    shelf_p.add_argument("--file", "-f", default="Index", help="対象HTMLファイル名 (デフォルト: Index)")
+    shelf_p.add_argument("--file", "-f", default="", help="対象ファイル名 (未指定時は自動)")
     shelf_p.add_argument("--func", default="", help="対象関数名 (レシピ適用時)")
     shelf_p.add_argument("--apply", "-a", action="store_true", help="実際にプロジェクトへ変更を反映")
     shelf_p.add_argument("--deploy", "-d", action="store_true", help="反映後に本番Webアプリを自動デプロイ")
@@ -1229,9 +1229,12 @@ def main():
         elif args.command in ("shelf", "seiri"):
             p_val = args.project
             q_list = list(args.query) if isinstance(args.query, list) else ([args.query] if args.query else [])
-            if p_val and (any(ord(c) > 127 for c in p_val) or client.match_shelf(p_val).get("shelf_id")):
-                q_list.insert(0, p_val)
-                p_val = ""
+            if p_val and not q_list and (any(ord(c) > 127 for c in p_val) or client.match_shelf(p_val).get("shelf_id")):
+                try:
+                    client.resolve_script_id(p_val)
+                except Exception:
+                    q_list.insert(0, p_val)
+                    p_val = ""
             q_str = " ".join(q_list).strip()
             res = client.gas_shelf(
                 script_id=p_val,

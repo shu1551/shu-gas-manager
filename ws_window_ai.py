@@ -214,18 +214,30 @@ class _HeadlessClaudeSession:
             p.wait(timeout=2)
         except Exception:
             if os.name == "nt":
-                subprocess.run(
-                    ["taskkill", "/T", "/F", "/PID", str(p.pid)],
-                    capture_output=True,
-                    stdin=subprocess.DEVNULL,
-                    timeout=10,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
-                )
+                try:
+                    subprocess.run(
+                        ["taskkill", "/T", "/F", "/PID", str(p.pid)],
+                        capture_output=True,
+                        stdin=subprocess.DEVNULL,
+                        timeout=10,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                    )
+                except Exception:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
             else:
                 try:
                     p.kill()
                 except Exception:
                     pass
+        for strm in (getattr(p, "stdout", None), getattr(p, "stderr", None)):
+            try:
+                if strm:
+                    strm.close()
+            except Exception:
+                pass
 
 
 def _build_catalog_context(mgr, ask, kind):
@@ -250,21 +262,35 @@ class GasAiRunner:
     """GASコンボ窓から直接 AI で ops を組み立てて WorkspaceManager.do を実行する。"""
 
     def __init__(self, model=DEFAULT_MODEL):
+        import weakref
         self.model = model
         self.session = _HeadlessClaudeSession(model=model)
-        atexit.register(self.close)
+        _ref = weakref.ref(self)
+        def _cleanup():
+            obj = _ref()
+            if obj is not None:
+                obj.close()
+        self._atexit_cb = _cleanup
+        atexit.register(_cleanup)
 
     def set_model(self, model):
         if model and model != self.model:
             self.model = model
-            self.session.close()
+            # 画面の糸から呼ばれる。AI の返事待ち（錠を持ったまま）を待つと窓が固まるので、新しい方へすぐ替え、古い方は裏で閉じる
+            old_session = self.session
             self.session = _HeadlessClaudeSession(model=model)
+
+            def _close_old():
+                with old_session.lock:
+                    old_session.close()
+            threading.Thread(target=_close_old, daemon=True).start()
 
     def prewarm(self):
         """入力中に裏で claude プロセスを立ち上げて待機時間を削る。"""
         try:
             if shutil.which("claude"):
-                self.session.start()
+                with self.session.lock:
+                    self.session.start()
         except Exception:
             pass
 
@@ -331,6 +357,13 @@ class GasAiRunner:
         if not isinstance(ops, list) or not ops:
             raise ValueError("AI が実行可能な ops を返しませんでした。")
 
+        def _strip_ok(ops_list):
+            if not isinstance(ops_list, list):
+                return ops_list
+            return [{k: v for k, v in o.items() if k != "ok"} if isinstance(o, dict) else o for o in ops_list]
+
+        ops = _strip_ok(ops)
+
         # 引数・棚名エラーが出た場合は同じウォームセッションで 1 回だけ自動修復を試みる
         try:
             mgr.validate_ops(ops)
@@ -343,7 +376,7 @@ class GasAiRunner:
             parsed2 = _parse_ai_json(raw2)
             if parsed2.get("action") == "reply":
                 return f"[AI返答]\n{parsed2.get('message') or ''}", look_text
-            ops = parsed2.get("ops")
+            ops = _strip_ok(parsed2.get("ops"))
             note = (parsed2.get("note") or note).strip()
             mgr.validate_ops(ops)
 

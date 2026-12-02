@@ -345,12 +345,21 @@ class GasClientRecipesMixin:
                 new_block = f"  <style>\n    :root {{{selected['dark_body']}\n    }}\n  </style>\n{head_tag}"
                 patches.append({"target": head_tag, "replacement": new_block})
             else:
-                return {"success": False, "error": "HTML内に <style>, :root または </head> タグが見つかりませんでした"}
+                err_msg = "HTML内に <style>, :root または </head> タグが見つかりませんでした"
+                return {"success": False, "error": err_msg, "markdown_report": f"❌ デザイン着せ替え失敗: {err_msg}"}
 
         res = self.patch_code(script_id=sid, filename=target_fname, patches=json.dumps(patches), deploy=deploy)
         if res.get("status") != "success" and not res.get("success"):
+            if isinstance(res, dict) and "markdown_report" not in res:
+                res["markdown_report"] = f"❌ デザイン着せ替え失敗: {res.get('error') or res.get('message') or res}"
             return res
 
+        dep_note = "（本番デプロイ済み）" if deploy else ""
+        md_lines = [
+            f"=== 🎨 GAS デザイン着せ替え完了: [{preset_key}] {selected['name']} ===",
+            f"対象ファイル: {target_fname} / 適用パッチ数: {len(patches)}{dep_note}",
+            f"概要: {selected['desc']}"
+        ]
         return {
             "success": True,
             "project": project,
@@ -359,7 +368,8 @@ class GasClientRecipesMixin:
             "preset_name": selected["name"],
             "desc": selected["desc"],
             "deployed": deploy,
-            "patches_applied": len(patches)
+            "patches_applied": len(patches),
+            "markdown_report": "\n".join(md_lines)
         }
 
 
@@ -461,20 +471,61 @@ class GasClientRecipesMixin:
                     abs_start, abs_end = self._get_function_absolute_span(f, curr_fn_name)
                 fn_source = source[abs_start:abs_end]
 
+                def _find_js_loop(src_text: str):
+                    """ネストした {} に対応して for/while ループ全体と本体を抽出する"""
+                    for hm in re.finditer(r"\b(for|while)\s*\([^{]+\)\s*\{", src_text):
+                        open_pos = hm.end() - 1
+                        depth = 0
+                        i = open_pos
+                        n = len(src_text)
+                        in_str = None
+                        while i < n:
+                            ch = src_text[i]
+                            if in_str:
+                                if ch == "\\" and i + 1 < n:
+                                    i += 2
+                                    continue
+                                if ch == in_str:
+                                    in_str = None
+                                i += 1
+                                continue
+                            if ch in ("'", '"', "`"):
+                                in_str = ch
+                                i += 1
+                                continue
+                            if ch == "/" and i + 1 < n:
+                                nxt = src_text[i + 1]
+                                if nxt == "/":
+                                    nl = src_text.find("\n", i + 2)
+                                    i = n if nl == -1 else nl + 1
+                                    continue
+                                if nxt == "*":
+                                    ce = src_text.find("*/", i + 2)
+                                    i = n if ce == -1 else ce + 2
+                                    continue
+                            if ch == "{":
+                                depth += 1
+                            elif ch == "}":
+                                depth -= 1
+                                if depth == 0:
+                                    return hm.group(1), src_text[hm.start():i + 1], src_text[open_pos + 1:i]
+                            i += 1
+                    return None
+
                 # R01: ループ内 appendRow
                 if not recipe_id or recipe_id == "R01":
                     r01_pat = re.compile(r"([A-Za-z0-9_$]+)\s*\.\s*appendRow\s*\(([^;\n]+?)\)\s*;?")
-                    loop_m = re.search(r"\b(for|while)\s*\([^{]+\)\s*\{([\s\S]+?)\}", fn_source)
-                    if loop_m and r01_pat.search(loop_m.group(2)):
-                        ap_m = r01_pat.search(loop_m.group(2))
+                    loop_info = _find_js_loop(fn_source)
+                    if loop_info and r01_pat.search(loop_info[2]):
+                        loop_kw, old_loop, loop_body = loop_info
+                        ap_m = r01_pat.search(loop_body)
                         sheet_var = ap_m.group(1)
                         arg_expr = ap_m.group(2).strip()
 
-                        old_loop = loop_m.group(0)
-                        body_replaced = r01_pat.sub(f"__batchRows.push({arg_expr});", loop_m.group(2))
+                        body_replaced = r01_pat.sub(f"__batchRows.push({arg_expr});", loop_body)
                         new_loop = (
                             f"const __batchRows = [];\n  "
-                            f"{loop_m.group(1)} {old_loop[len(loop_m.group(1)):old_loop.find('{') + 1]}"
+                            f"{loop_kw} {old_loop[len(loop_kw):old_loop.find('{') + 1]}"
                             f"{body_replaced}"
                             f"}}\n  "
                             f"if (__batchRows.length > 0) {{\n    "
@@ -562,12 +613,13 @@ class GasClientRecipesMixin:
                                 f"  }}\n"
                             )
                             fn_body = fn_source[body_start + 1:]
-                            ret_m = re.search(r"return\s+([^;]+?);", fn_body)
+                            ret_matches = list(re.finditer(r"\breturn\s+([^;]+?);", fn_body))
+                            ret_m = ret_matches[-1] if ret_matches else None
                             if ret_m:
                                 ret_expr = ret_m.group(1).strip()
                                 new_ret = (
                                     f"const __ret = {ret_expr};\n"
-                                    f"  __cache.put(__ckey, JSON.stringify(__ret), {ttl});\n"
+                                    f"  try {{ __cache.put(__ckey, JSON.stringify(__ret), {ttl}); }} catch (_) {{}}\n"
                                     f"  return __ret;"
                                 )
                                 new_body = fn_body[:ret_m.start()] + new_ret + fn_body[ret_m.end():]
@@ -597,12 +649,12 @@ class GasClientRecipesMixin:
                 # R05: ループ内 PropertiesService.getProperty
                 if not recipe_id or recipe_id == "R05":
                     prop_pat = re.compile(r"([A-Za-z0-9_$.()]+)\.getProperty\s*\(([^)]+)\)")
-                    loop_m = re.search(r"\b(for|while)\s*\([^{]+\)\s*\{([\s\S]+?)\}", fn_source)
-                    if loop_m and prop_pat.search(loop_m.group(2)):
-                        old_loop = loop_m.group(0)
-                        body_replaced = prop_pat.sub(r"__props[\2]", loop_m.group(2))
+                    loop_info = _find_js_loop(fn_source)
+                    if loop_info and prop_pat.search(loop_info[2]):
+                        loop_kw, old_loop, loop_body = loop_info
+                        body_replaced = prop_pat.sub(r"__props[\2]", loop_body)
                         hoist_header = "const __props = PropertiesService.getScriptProperties().getProperties();\n  "
-                        new_loop = hoist_header + loop_m.group(1) + old_loop[len(loop_m.group(1)):old_loop.find('{') + 1] + body_replaced + "}"
+                        new_loop = hoist_header + loop_kw + old_loop[len(loop_kw):old_loop.find('{') + 1] + body_replaced + "}"
                         transformed_code = fn_source.replace(old_loop, new_loop, 1)
                         line_no = source.count('\n', 0, abs_start) + 1
                         det = {
@@ -629,9 +681,9 @@ class GasClientRecipesMixin:
                 # R06: ループ内 thread.getMessages()
                 if not recipe_id or recipe_id == "R06":
                     msg_pat = re.compile(r"([A-Za-z0-9_$]+)(?:\[([A-Za-z0-9_$]+)\])?\s*\.\s*getMessages\s*\(\)")
-                    loop_m = re.search(r"\b(for|while)\s*\([^{]+\)\s*\{([\s\S]+?)\}", fn_source)
-                    if loop_m and msg_pat.search(loop_m.group(2)):
-                        old_loop = loop_m.group(0)
+                    loop_info = _find_js_loop(fn_source)
+                    if loop_info and msg_pat.search(loop_info[2]):
+                        loop_kw, old_loop, loop_body = loop_info
                         threads_var = "threads"
                         idx_var = "i"
                         th_m = re.search(r"\bfor\s*\(\s*(?:var|let|const)?\s*(\w+)\s*=\s*0;\s*\1\s*<\s*(\w+)\.length", old_loop)
@@ -639,17 +691,17 @@ class GasClientRecipesMixin:
                             idx_var = th_m.group(1)
                             threads_var = th_m.group(2)
                         else:
-                            mp = msg_pat.search(loop_m.group(2))
+                            mp = msg_pat.search(loop_body)
                             if mp and mp.group(2):
                                 threads_var = mp.group(1)
                                 idx_var = mp.group(2)
                             elif mp and mp.group(1):
                                 threads_var = mp.group(1)
-                        body_replaced = re.sub(rf"{re.escape(threads_var)}\s*\[\s*{re.escape(idx_var)}\s*\]\s*\.\s*getMessages\s*\(\)", f"__threadMsgs[{idx_var}]", loop_m.group(2))
-                        if body_replaced == loop_m.group(2):
-                            body_replaced = msg_pat.sub(f"__threadMsgs[{idx_var}]", loop_m.group(2))
+                        body_replaced = re.sub(rf"{re.escape(threads_var)}\s*\[\s*{re.escape(idx_var)}\s*\]\s*\.\s*getMessages\s*\(\)", f"__threadMsgs[{idx_var}]", loop_body)
+                        if body_replaced == loop_body:
+                            body_replaced = msg_pat.sub(f"__threadMsgs[{idx_var}]", loop_body)
                         hoist_header = f"const __threadMsgs = GmailApp.getMessagesForThreads({threads_var});\n  "
-                        new_loop = hoist_header + loop_m.group(1) + old_loop[len(loop_m.group(1)):old_loop.find('{') + 1] + body_replaced + "}"
+                        new_loop = hoist_header + loop_kw + old_loop[len(loop_kw):old_loop.find('{') + 1] + body_replaced + "}"
                         transformed_code = fn_source.replace(old_loop, new_loop, 1)
                         line_no = source.count('\n', 0, abs_start) + 1
                         det = {
@@ -813,7 +865,8 @@ class GasClientRecipesMixin:
                                 "    try {"
                             )
                             retry_footer = (
-                                "\n    } catch (__err) {\n"
+                                "\n      break;\n"
+                                "    } catch (__err) {\n"
                                 "      if (__attempt >= __maxAttempts) throw __err;\n"
                                 "      Utilities.sleep(Math.pow(2, __attempt) * 500 + Math.floor(Math.random() * 250));\n"
                                 "    }\n"
@@ -1952,7 +2005,7 @@ class GasClientRecipesMixin:
             }
 
         matched_shelf = None
-        if query:
+        if query and not shelf_id:
             match_res = self.match_shelf(query)
             if match_res.get("shelf_id"):
                 shelf_id = match_res["shelf_id"]
@@ -1994,7 +2047,7 @@ class GasClientRecipesMixin:
 
         target_fname = filename or "Index"
         if h_type == "recipe":
-            dispatch_res = self.gas_recipe(sid, filename=target_fname, func_name=func_name, recipe_id=target_shelf["id"], apply=effective_apply, deploy=deploy)
+            dispatch_res = self.gas_recipe(sid, filename=filename, func_name=func_name, recipe_id=target_shelf["id"], apply=effective_apply, deploy=deploy)
         elif h_type == "scaffold":
             dispatch_res = self.gas_scaffold(sid, scaffold_id=target_shelf["id"], filename=target_fname, apply=effective_apply, deploy=deploy)
         elif h_type == "skin":

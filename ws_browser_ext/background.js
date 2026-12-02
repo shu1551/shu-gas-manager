@@ -11,6 +11,27 @@ const DIRECT_RESOLVE_STREAM_URL = "http://127.0.0.1:18766/resolve-stream";
 const DIRECT_RECORDED_URL = "http://127.0.0.1:18766/recorded-macros";
 const NATIVE_HOST_NAME = "com.shu.gas_combo_host";
 
+async function _readComboWindowConfig() {
+  try {
+    const r = await fetch(chrome.runtime.getURL("combo_window.json"), { cache: "no-store" });
+    if (!r.ok) return { token: "", base: "" };
+    const j = await r.json();
+    return {
+      token: String((j && j.token) || "").trim(),
+      base: String((j && j.base) || "").trim(),
+    };
+  } catch (_e) {
+    return { token: "", base: "" };
+  }
+}
+
+async function _directJsonHeaders() {
+  const h = { "Content-Type": "application/json" };
+  const cfg = await _readComboWindowConfig();
+  if (cfg.token) h["X-Combo-Token"] = cfg.token;
+  return h;
+}
+
 let _ensuringWatcherPromise = null;
 function ensureLocalWatcherRunning() {
   if (_ensuringWatcherPromise) return _ensuringWatcherPromise;
@@ -136,9 +157,10 @@ async function fetchRecordedMacrosViaDirect(payload, _retried) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 20000);
   try {
+    const headers = await _directJsonHeaders();
     const res = await fetch(DIRECT_RECORDED_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ ssId, scriptId }),
       cache: "no-store",
       signal: ac.signal,
@@ -201,9 +223,10 @@ async function resolveViaDirectLocal(payload, _retried) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 65000);
   try {
+    const headers = await _directJsonHeaders();
     const res = await fetch(DIRECT_RESOLVE_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify(payload || {}),
       cache: "no-store",
       signal: ac.signal,
@@ -293,9 +316,10 @@ async function streamResolveViaDirectLocal(port, payload) {
   }, 10000);
 
   try {
+    const headers = await _directJsonHeaders();
     const res = await fetch(DIRECT_RESOLVE_STREAM_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify(payload || {}),
       cache: "no-store",
       signal: ac.signal,
@@ -408,10 +432,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
   if (msg && msg.type === "GAS_COMBO_GET_TOKEN_BG") {
-    fetch(chrome.runtime.getURL("combo_window.json"), { cache: "no-store" })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((j) => sendResponse({ token: String((j && j.token) || "") }))
-      .catch(() => sendResponse({ token: "" }));
+    _readComboWindowConfig()
+      .then((cfg) => sendResponse({ token: cfg.token, base: cfg.base }))
+      .catch(() => sendResponse({ token: "", base: "" }));
     return true;
   }
   if (msg && msg.type === "GAS_COMBO_PING_LOCAL_BG") {

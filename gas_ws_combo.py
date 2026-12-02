@@ -8,6 +8,7 @@ gas_ws_combo.py - GASコンボ ビルダー・インストーラー・PC の AI 
 """
 
 import argparse
+import hmac
 import json
 import os
 import re
@@ -1733,6 +1734,8 @@ class ComboLocalWatcher:
                     kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
                 self_s.err = []
                 self_s.lines = queue.Queue()
+                self_s.turns = 0
+                self_s.last_used_at = time.monotonic()
                 self_s.proc = subprocess.Popen(cmd, **kwargs)
                 threading.Thread(target=self_s._pump, args=(self_s.proc.stdout, self_s.lines), daemon=True).start()
                 threading.Thread(target=self_s._pump, args=(self_s.proc.stderr, None), daemon=True).start()
@@ -2192,13 +2195,26 @@ class ComboLocalWatcher:
                 sfs = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
                 return sfs in ("", "none")
 
+            def _token_ok(self):
+                # .combo_bridge_token が存在する場合は X-Combo-Token ヘッダで必須検証する
+                if not BRIDGE_TOKEN_PATH.exists():
+                    return True
+                try:
+                    expected = BRIDGE_TOKEN_PATH.read_text(encoding="utf-8").strip()
+                except Exception:
+                    return False
+                if not expected:
+                    return True
+                got = str(self.headers.get("X-Combo-Token") or "").strip()
+                return bool(got) and hmac.compare_digest(got, expected)
+
             def _send_cors(self):
                 o = str(self.headers.get("Origin") or "").strip()
                 if o and o == allowed_ext_origin:
                     self.send_header("Access-Control-Allow-Origin", o)
                     self.send_header("Vary", "Origin")
                     self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                    self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                    self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Combo-Token")
                     self.send_header("Access-Control-Allow-Private-Network", "true")
 
             def _reply(self, data=None, code=200):
@@ -2220,6 +2236,9 @@ class ComboLocalWatcher:
                     self._reply({"ok": False, "error": "origin not allowed"}, code=403)
                     return
                 if self.path.startswith("/stop"):
+                    if not self._token_ok():
+                        self._reply({"ok": False, "error": "invalid bridge token"}, code=403)
+                        return
                     stop_ev.set()
                     kick.set()
                     self._reply()
@@ -2238,6 +2257,9 @@ class ComboLocalWatcher:
                     self._reply({"ok": False, "error": "origin not allowed"}, code=403)
                     return
                 if self.path.startswith("/sync") or self.path.startswith("/resolve-stream") or self.path.startswith("/resolve") or self.path.startswith("/recorded-macros"):
+                    if not self.path.startswith("/sync") and not self._token_ok():
+                        self._reply({"ok": False, "direct": True, "error": "invalid bridge token"}, code=403)
+                        return
                     try:
                         raw_len = self.headers.get("Content-Length") or "0"
                         length = int(raw_len)
@@ -2602,7 +2624,16 @@ def install_watch_autostart(script_id, start_now=True, restart=False):
             import urllib.request
             old_pid = None
             try:
-                raw_stop = urllib.request.urlopen(f"http://127.0.0.1:{COMBO_WATCH_PORT}/stop", timeout=1.5).read().decode("utf-8", "ignore")
+                stop_headers = {}
+                if BRIDGE_TOKEN_PATH.exists():
+                    try:
+                        _btok = BRIDGE_TOKEN_PATH.read_text(encoding="utf-8").strip()
+                        if _btok:
+                            stop_headers["X-Combo-Token"] = _btok
+                    except Exception:
+                        pass
+                stop_req = urllib.request.Request(f"http://127.0.0.1:{COMBO_WATCH_PORT}/stop", headers=stop_headers)
+                raw_stop = urllib.request.urlopen(stop_req, timeout=1.5).read().decode("utf-8", "ignore")
                 try:
                     info = json.loads(raw_stop or "{}")
                     if isinstance(info, dict) and isinstance(info.get("pid"), int):
