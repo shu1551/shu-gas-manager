@@ -104,6 +104,10 @@ DIRECT_SHELVES = {"format", "format.negred", "font.unify", "bg.clear", "freeze",
                   "validation.list", "validation.clear", "validation.number", "validation.date",
                   "checkbox", "checkbox.toggle",
                   "banding.add", "banding.remove"}
+# 組み替えの中でそのまま通す手（セルの位置も値も動かさない見た目・規則だけ）
+_LOWER_PASSTHRU = {"format", "format.negred", "font.unify", "bg.clear", "freeze", "unfreeze", "width", "cf.add", "cf.clear",
+                   "banding.add", "banding.remove", "validation.list", "validation.clear", "validation.number",
+                   "validation.date", "note.set", "note.clear"}
 _SHARED_DEFS_FILE = Path(__file__).resolve().parent / "ws_shared_defs.json"
 
 
@@ -2893,6 +2897,7 @@ def lower_ops(ops, light, sheet, sheet_names=None, light_of=None, ok=False):
     names_now = list(sheet_names or [])
     mem = {}                                       # 作ったシートの中身（続く手の元になる）
     conv = []                                      # 日付の比べを式に組み替えた印（書く物が無くても直の道へ）
+    passthru = []                                  # 見た目だけの手（書式・条件付き書式・入力規則等）＝組み替えずに、そのまま直の道で撃つ
 
     def cell(r, c):
         return cells.get((r, c)) or {}
@@ -3377,7 +3382,7 @@ def lower_ops(ops, light, sheet, sheet_names=None, light_of=None, ok=False):
                         nv = re.sub(r"^[\s　]+|[\s　]+$", "", nv)
                     out = nv
                     cpat = (((cell(r, ci).get("userEnteredFormat") or {}).get("numberFormat")) or {}).get("pattern")
-                    if op.get("numbers") and not keep and not re.match(r"^[+-]?0\d", nv) and cpat != "@":
+                    if op.get("numbers") and not keep and not re.match(r"^[+-]?0\d", nv):
                         nc = re.sub(r"[０-９，．－＋]", lambda mm: chr(ord(mm.group(0)) - 0xFEE0), nv)
                         nc = re.sub(r"\s*(?:円|個|件|本|枚|台)$", "", re.sub(r"^[¥￥$]\s*", "", nc)).strip()
                         if _LOW_NUM_RE.fullmatch(nc):
@@ -3388,6 +3393,9 @@ def lower_ops(ops, light, sheet, sheet_names=None, light_of=None, ok=False):
                     if isinstance(out, str) and _LOW_AUTO_PARSE.search(out):
                         return None        # 書くと数や日付に化ける文字はエンジンの道で（@ の扱い）
                     put(r, ci, out)
+                    if cpat == "@" and not isinstance(out, str):
+                        # 文字の書式（@）のままだと数を書いても文字に戻る＝エンジンと同じく数の書式に替える（12/2 直の道は黙って飛ばしていた）
+                        fmts.append({"shelf": "format", "range": f"{col_letter(ci)}{r}", "number_format": _LOW_NUM_FMT})
                     got.append(f"{col_letter(ci)}{r}")
                 if got:
                     said.append(f"{sheet}!{'・'.join(got[:4])}{(' ほか' + str(len(got) - 4) + ' 件') if len(got) > 4 else ''} {hname}列の汚れを直した")
@@ -3517,6 +3525,9 @@ def lower_ops(ops, light, sheet, sheet_names=None, light_of=None, ok=False):
                         return None
                     put(r1, c1, v)
                 said.append(f"{sheet}!{'・'.join(list(op['cells'])[:4])} 値・式を書いた")
+            elif s in _LOWER_PASSTHRU:
+                # 汚れ直し（seiri）と一緒に来た「見出しを太字」等で、全部をエンジンの道（9 秒）に回していた（12/2）
+                passthru.append(op)
             else:
                 return None
         except Skip:
@@ -3525,6 +3536,6 @@ def lower_ops(ops, light, sheet, sheet_names=None, light_of=None, ok=False):
         return None
     if mem and any(o.get("shelf") == "sort" for o in ops):
         return None
-    out_ops = news + copies + fmts + ([{"shelf": "write", "cells": writes}] if writes else []) + new_writes + sorts
+    out_ops = news + copies + fmts + ([{"shelf": "write", "cells": writes}] if writes else []) + new_writes + passthru + sorts
     lower_ops.last_notes = notes
     return out_ops, said + [o["said"] for o in news if o.get("said")]
