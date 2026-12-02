@@ -88,3 +88,11 @@ date.today	B2に現在時刻のタイムスタンプを入力して
 date.today	C1に本日の日付と今の日時を入れて
 ?date.today	今日の日付 現在時刻 タイムスタンプ
 date.fix	日付列の文字列を日付に変換して
+match.master	商品名の表記ゆれを商品マスタに合わせて直して
+match.master	担当者名を社員表の書き方に合わせて直して
+?match.master	表記ゆれ マスタに合わせる
+script	スクリプトで各行の単価と数量を掛けて右に書いて
+script	GASで書いて、空白の行を上に詰めて
+?script	Apps Scriptで 棚に無い手
+match.master	顧客名の表記を顧客表に合わせてそろえて
+script	コードで直して、日付ごとに小計の行を差し込んで

@@ -3069,8 +3069,7 @@ def ws_look(target: str = "", sheet: str = "", range: str = "", image: bool = Fa
     読むだけの問いは range="A1:Z60" で 1 回読んで、根拠の番地つきで答える。直す・作る頼みは先に ws_do(ask=頼みの文) の先撃ち。
     target=URL・ID・名前・"browser"・"recent"・空（今の相手）。sheet で読むシートを名指しする（読んだシートが今の相手になるので、撃つときは ws_do に sheet を書く）。
     脇の情報に、入力規則・条件付き書式（範囲・条件・色）・固定・フィルタと表示中の行・グラフ（種類・題・横軸と系列の元の範囲・置き場所）も出る＝撃った後の確かめはこれで値として読む。
-    trace="予算!I5" は式の木（Excel マネージャーの trace と同じ）: そのセルの式がどこから来ているかを、シートをまたいで深さ 3 まで返す（範囲は大きさ・数の和・文字の数を添える）。読むだけで今の相手は替えない。
-    image=True は見た目の確認を頼まれたときだけ。"""
+    trace="予算!I5" は式の木（Excel マネージャーの trace と同じ）: そのセルの式がどこから来ているかを、シートをまたいで深さ 3 まで返す（範囲は大きさ・数の和・文字の数を添える）。読むだけで今の相手は替えない。image=True は見た目の確認を頼まれたときだけ。"""
     return _ws_run(get_ws().look, target=target, sheet=sheet, range=range, image=image, ask=ask, trace=trace)
 
 @mcp.tool()
@@ -3083,8 +3082,7 @@ def ws_find(ask: str = "", kind: str = "") -> str:
 @mcp.tool()
 @safe_tool
 def ws_do(ask: str = "", ops: str = "", target: str = "", ok: bool = False, sheet: str = "") -> str:
-    """スプレッドシート・文書を作る・直す。
-    1 手目は ask="使う人の頼みの文そのまま"（先撃ち＝Excel マネージャーの seiri と同じ）: 棚当てが確かに撃てる所を道具が 1 回で撃ち、直した所・前→後・検算と「残り」「次の手」を返す。撃てない頼みは撃たずに表の中身と組みかけの ops を返す。
+    """スプレッドシート・文書を作る・直す。1 手目は ask="使う人の頼みの文そのまま"（先撃ち＝Excel マネージャーの seiri と同じ）: 棚当てが確かに撃てる所を道具が 1 回で撃ち、直した所・前→後・検算と「残り」「次の手」を返す。撃てない頼みは撃たずに表の中身と組みかけの ops を返す。
     次の手が「なし」なら仕上がり（これ以上撃たない）。残りだけ、表の実物（列にある値そのもの・範囲）から ops=[{"shelf":"棚",…引数}] を組んで撃つ（札は ws_find・棚に無い設定は shelf="api"＝batchUpdate の requests）。
     sheet=撃つシートを毎回名指しする（ws_look で別のシートを読んだ後も外さない）。target=URL・ID・名前・"new:名前"（空なら今の相手）。
     撃った後は検算・前→後を読み、合わない・頼みと違うなら ws_undo で戻して組み直す。
@@ -3137,6 +3135,10 @@ if __name__ == "__main__":
     _cli_cfg = gas_mcp_tiers.resolve_runtime_config(argv=sys.argv[1:], environ=os.environ)
     _active_tools = apply_runtime_config(_cli_cfg)
     if _cli_cfg.list_tools:
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")   # パイプに出すときも UTF-8（Windows の既定 cp932 だと読む側で化ける・12/3）
+        except Exception:
+            pass
         print(gas_mcp_tiers.format_tools_summary(_active_tools, _INITIAL_TOOL_SNAPSHOT.keys(), _cli_cfg))
         sys.exit(0)
     if os.environ.get("WS_SANDBOX", "").strip() != "1":

@@ -93,7 +93,7 @@ def test_watcher_health_streaming_and_pid_guard(tmp_path):
     # 同一ポート＋PID ファイルへの多重起動は即終了すること
     w2 = combo_mod.ComboLocalWatcher("DUMMY_SID", client=mock_client)
     t_dup0 = time.perf_counter()
-    w2.watch(direct_only=True, port=port, pid_path=pid_path)
+    w2.watch(port=port, pid_path=pid_path)   # 受け手は直結だけになった（direct_only の引数は無くなった）
     assert (time.perf_counter() - t_dup0) < 2.0
 
     # /stop で停止し、PID ファイルが削除されること
@@ -137,10 +137,13 @@ function mkSheet(name) {
     setFrozenColumns: (n) => { frozenC = n; },
     getBandings: () => [],
     getFilter: () => null,
-    getDataRange: () => ({ getValues: () => values, getA1Notation: () => 'A1:B2' }),
+    getDataRange: () => ({ getValues: () => values, getDisplayValues: () => values.map(r => r.map(String)), getA1Notation: () => 'A1:B2' }),
     getActiveRange: () => sh.getRange('A1:B2'),
     getRange: (a1OrR, c, nr, nc) => ({
       getA1Notation: () => typeof a1OrR === 'string' ? a1OrR : 'A1',
+      getValues: () => values,
+      getDisplayValues: () => values.map(r => r.map(String)),
+      getFormulas: () => values.map(r => r.map(() => '')),
       setFontWeight: () => sh.getRange(a1OrR),
       setBackground: () => sh.getRange(a1OrR),
       copyTo: () => {},

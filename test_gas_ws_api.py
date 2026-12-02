@@ -114,7 +114,7 @@ def test_api_card_and_head_lines_say_use_api_when_there_is_no_shelf():
     assert "棚に無ければ `api`" in (HERE / "WORKSPACE.md").read_text(encoding="utf-8")
     import gas_ws_check as K
     lines = K.mcp_doc_lines()
-    assert all(n <= 4 for n in lines.values()) and sum(lines.values()) <= 16          # 説明の量は増やさない
+    assert all(n <= 5 for n in lines.values()) and sum(lines.values()) <= 13          # 説明の量は増やさない（1 本 5 行まで＝test_gas_offline と同じ決まり）
     assert len(K.doc_shelf_names(gw.CATALOG)) <= 5
 
 

@@ -2278,6 +2278,8 @@ var ComboPlanner = (function () {
       var tTax = nfkc(text), mRt = /([0-9]+(?:\.[0-9]+)?)\s*%/.exec(tTax);
       if (mRt) op.rate = parseFloat(mRt[1]);
       if (!_hasOwn(op, "mode")) op.mode = /税抜|本体価格|税抜き/.test(tTax) ? "out" : (/税額|消費税額|消費税だけ/.test(tTax) ? "tax" : "in");
+      var mTnm = /((?:税込|税抜|消費税)[^\s、。をのにでが「」]{1,8})の?列/.exec(tTax);
+      if (mTnm && !_hasOwn(op, "name")) op.name = mTnm[1];
       if (!_hasOwn(op, "col") && table && table.columns && table.columns.length) {
         var amtC = table.columns.filter(function (cx) { return cx && cx.number && /金額|売上|価格|代金|小計|単価|費用/.test(String(cx.name || "")); }).map(function (cx) { return cx.name; });
         if (amtC.length === 1) op.col = amtC[0];

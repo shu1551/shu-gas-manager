@@ -371,19 +371,29 @@ def find_hardcoded_names(cat, root=None):
     """共通部に棚の名前の決め打ちが残っていないか。見つけた所を文字列のリストで返す"""
     root = Path(root) if root else HERE
     hits = []
+    names = list(cat.names())
+    # 名前をまとめて 1 本の正規表現にする（名前ごとに組み直すと 182 棚 × 3 本で re のキャッシュがあふれ、試験 1 本に 80 秒かかった・12/3）
+    alt = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+    alt_d = "|".join(re.escape(n) for n in sorted((n for n in names if "." in n), key=len, reverse=True))
+    re_fix = re.compile(r"(?:shelf\s*[:=]+\s*|\.shelf\s*[!=]==?\s*)['\"](" + alt + r")['\"]") if alt else None
+    re_dot = re.compile(r"(?<![\w.])['\"](" + alt_d + r")['\"]") if alt_d else None
+    re_idx = re.compile(r"SHELF\[\s*['\"]")
     for fn in HARDCODE_FILES:
         p = root / fn
         if not p.exists():
             continue
         text = p.read_text(encoding="utf-8")
         for ln_no, ln in enumerate(text.split("\n"), 1):
-            if re.search(r"SHELF\[\s*['\"]", ln):
+            if "'" not in ln and '"' not in ln:
+                continue
+            if re_idx.search(ln):
                 hits.append(f"{fn}:{ln_no}: SHELF の添字に名前を書いている")
-            for n in cat.names():
-                q = re.escape(n)
-                if re.search(r"shelf\s*[:=]+\s*['\"]" + q + r"['\"]", ln) or re.search(r"\.shelf\s*[!=]==?\s*['\"]" + q + r"['\"]", ln):
+            fixed = set(re_fix.findall(ln)) if re_fix else set()
+            dotted = set(re_dot.findall(ln)) if re_dot else set()
+            for n in names:
+                if n in fixed:
                     hits.append(f"{fn}:{ln_no}: 棚「{n}」の決め打ち")
-                elif "." in n and re.search(r"(?<![\w.])['\"]" + q + r"['\"]", ln):
+                elif n in dotted:
                     hits.append(f"{fn}:{ln_no}: 棚「{n}」の名前")
     return hits
 

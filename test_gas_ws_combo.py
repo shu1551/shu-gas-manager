@@ -520,17 +520,10 @@ const rHitLearned = ctx.comboRunAsk({ ask: 'タイトルをどーんと赤に。
 const bgAfterLearned = fcolors[0][0];
 ctx.comboUndo({});
 
-// 郵便受けフロー
-const rPb = ctx.comboRunAsk({ ask: 'この表の傾向を日本語で説明して', aiAuto: true });
-const rPoll = ctx.comboPostboxPoll();
-const reqId = rPoll.queue[0].reqId;
-const rDeliv = ctx.comboPostboxDeliver({ reqId, action: 'reply', message: '売上が順調です。' });
-const rSidePoll = ctx.comboPollSelection({});
-
 process.stdout.write(JSON.stringify({
   rInit, rLook, rFind, rAskRed, colorAfterRed, rUndo, colorAfterUndo,
   rAskHonest, colorAfterHonest, rUndo2, colorFinal,
-  rPb, rPoll, rDeliv, rSidePoll, rMiss, rLearn, rLearned, rHitLearned, bgAfterLearned
+  rMiss, rLearn, rLearned, rHitLearned, bgAfterLearned
 }));
 """
     res = _run_node_json(
@@ -562,12 +555,7 @@ process.stdout.write(JSON.stringify({
     assert res["rLearn"]["ok"] is True and len(res["rLearned"]["learned"]) == 1
     assert res["rHitLearned"]["ok"] is True and res["rHitLearned"]["source"] == "shelf"
     assert res["bgAfterLearned"].lower() != "#0000ff"
-
-    assert res["rPb"]["pendingPostbox"] is True
-    assert res["rPoll"]["count"] == 1
-    assert res["rDeliv"]["ok"] is True
-    assert len(res["rSidePoll"]["postboxDone"]) == 1
-    assert "売上が順調です" in res["rSidePoll"]["postboxDone"][0]["text"]
+    # 郵便受け（comboPostboxPoll・Deliver）は bb15dab で取り除いた（頼みは PC の受け手が直に受ける）
 
 
 # ---------------------------------------------------------------- 4. install_combo / CLI / MCP 統合
@@ -773,10 +761,12 @@ process.stdout.write(JSON.stringify({
     )
     assert {"combo_init", "combo_look", "combo_find", "combo_ask", "combo_ops", "combo_undo", "combo_poll", "combo_set_target"} <= set(res["keys"])
     assert res["rFastNoUndo"]["ok"] is True
-    assert res["fastNoUndoGetters"] == {"getValues": 0, "getFormulas": 0, "getBackgrounds": 0, "getFontColors": 0, "getName": 0, "getUrl": 0}
+    # 控えなしでも、書式の棚が「すでにその色か」を見るために文字色を 1 回だけ読む（同じ色なら撃たない）
+    assert res["fastNoUndoGetters"] == {"getValues": 0, "getFormulas": 0, "getBackgrounds": 0, "getFontColors": 1, "getName": 0, "getUrl": 0}
     assert res["rAsk"]["ok"] is True
     assert res["afterBlue"].lower() in ("#0000ff", "blue")
-    assert res["getterCalls"] == {"getValues": 0, "getFormulas": 0, "getBackgrounds": 0, "getFontColors": 1, "getName": 0, "getUrl": 0}
+    # fastUndo: 戻すための控えに 1 回＋「すでにその色か」に 1 回
+    assert res["getterCalls"] == {"getValues": 0, "getFormulas": 0, "getBackgrounds": 0, "getFontColors": 2, "getName": 0, "getUrl": 0}
     assert res["rUndo"]["ok"] is True
     assert res["afterUndo"].lower() in ("#ff0000", "#cc0000", "red")
 
@@ -1393,6 +1383,7 @@ var c3 = { notes: [] }; errReport_(c3, [{ shelf: 'text.case' }], b3, a3); out.dr
 var c4 = { notes: [] }; errReport_(c4, [{ shelf: 'formula.tovalue' }], b3, a3); out.dropOk = c4;
 out.skipFormat = errScanNeeded_([{ shelf: 'format' }, { shelf: 'width' }]);
 out.needWrite = errScanNeeded_([{ shelf: 'format' }, { shelf: 'write' }]);
+out.needShape = errScanNeeded_([{ shelf: 'format' }, { shelf: 'rows.insert' }]);
 __out = JSON.stringify(out);
 `, ctx);
 process.stdout.write(ctx.__out);
@@ -1403,7 +1394,8 @@ process.stdout.write(ctx.__out);
     assert res["none"]["newErrors"] == [] and res["none"]["notes"] == []
     assert res["drop"]["newErrors"] == ["明細 の A 列の式が 2 → 0 個"] and res["drop"]["notes"][0].startswith("式が減った")
     assert res["dropOk"]["newErrors"] == []
-    assert res["skipFormat"] is False and res["needWrite"] is True
+    # ブック全体のエラー数えは形を動かす手だけ（c9c9c10）: 書式・書き込みだけなら数えない、行の差し込みがあれば数える
+    assert res["skipFormat"] is False and res["needWrite"] is False and res["needShape"] is True
 
 
 def test_addon_files_have_workspace_manifest_library_and_planner(tmp_path):
@@ -1718,7 +1710,6 @@ def test_combo_lite_catalog_trims_defaults_and_has_list_tab():
         "previewOnly: true",
         "gemini_hydrogen",
         "gemini_neon",
-        "postboxOnly = true",
         "#pane-list {",
     ):
         assert marker in sidebar, f"ComboSidebar missing marker: {marker}"
@@ -2047,7 +2038,7 @@ def test_postbox_watcher_resolve_direct_and_http(monkeypatch):
         "message": "HTTP直結テスト応答",
     }
     w.poll_once = lambda: []
-    srv_thread = threading.Thread(target=lambda: w.watch(idle_interval=0.05), daemon=True)
+    srv_thread = threading.Thread(target=lambda: w.watch(port=free_port, pid_path=str(Path(__import__("tempfile").mkdtemp()) / "watch.pid")), daemon=True)
     srv_thread.start()
 
     ping_data = None
@@ -2573,7 +2564,7 @@ def test_postbox_watcher_fetch_recorded_macros_and_http(monkeypatch, tmp_path):
         free_port = s.getsockname()[1]
 
     monkeypatch.setattr(combo_mod, "COMBO_WATCH_PORT", free_port)
-    srv_thread = threading.Thread(target=lambda: w.watch(idle_interval=0.05), daemon=True)
+    srv_thread = threading.Thread(target=lambda: w.watch(port=free_port, pid_path=str(Path(__import__("tempfile").mkdtemp()) / "watch.pid")), daemon=True)
     srv_thread.start()
 
     for _ in range(100):

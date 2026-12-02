@@ -410,7 +410,7 @@ def test_no_question_mark_corruption():
     manager_dir = Path(__file__).resolve().parent
     triple_q = "?" * 3
     for py_file in manager_dir.glob("*.py"):
-        if py_file.name.startswith("test_client") or py_file.name == "publish_check.py":
+        if py_file.name.startswith("check_client") or py_file.name == "publish_check.py":
             continue
         text = py_file.read_text(encoding="utf-8", errors="ignore")
         assert triple_q not in text, f"{py_file.name} に文字化けが残っています！"
@@ -6087,6 +6087,7 @@ def test_ws_install_engine_creates_project_when_missing(ws_env):
 
 def test_ws_look_formats_sheet_and_doc(ws_env):
     mgr, fc, _ = ws_env
+    mgr._save(dict(mgr._load(), direct_off=True))   # エンジンの道の look の形を見る（直の道の鍵取りが返事を横取りしないように）
     fc.script = [{"ok": True, "target": {"id": SID_A, "name": "名簿", "kind": "sheet", "url": "https://x/a", "sheet": "名簿"},
                   "sheets": [{"name": "名簿", "rows": 13, "cols": 4}],
                   "table": {"header_row": 1, "first_col": "A", "last_col": "D", "data": "2-13", "total_row": None,

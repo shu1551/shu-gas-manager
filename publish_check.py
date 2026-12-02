@@ -80,7 +80,7 @@ PUBLIC_FILES = [
     "ws_exam/phrases_集計.tsv",
     "WORKSPACE.md",
     "test_gas_offline.py",
-    "test_client.py",
+    "check_client.py",
     "verify_gas_manager.py",
     "publish_check.py",
     "axe.min.js",

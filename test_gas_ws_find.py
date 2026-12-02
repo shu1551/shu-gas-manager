@@ -272,7 +272,7 @@ def test_ws_check_writes_answers_only_when_clean(tmp_path):
 def test_description_volume_is_pinned():
     lines = gas_ws_check.mcp_doc_lines()
     assert set(lines) == {"ws_look", "ws_find", "ws_do", "ws_undo"}
-    assert all(n <= 4 for n in lines.values()) and sum(lines.values()) <= 16
+    assert all(n <= 5 for n in lines.values()) and sum(lines.values()) <= 13   # 1 本 5 行まで（test_gas_offline と同じ決まり）
     assert len(gas_ws_check.doc_shelf_names(gw.CATALOG)) <= 5      # 手順書に棚の名前の表は無い（棚を足しても 1 字も変わらない）
 
 

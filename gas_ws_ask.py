@@ -2400,6 +2400,9 @@ def build_op(shelf, text, table=None, sheets=None, cur_sheet=""):
                 op["mode"] = "tax"
             else:
                 op["mode"] = "in"
+        m_tnm = re.search(r"((?:税込|税抜|消費税)[^\s、。をのにでが「」]{1,8})の?列", t_tax)
+        if m_tnm and "name" not in op:
+            op["name"] = m_tnm.group(1)      # 「税込価格の列」＝使う人が言った列名で作る（12/3）
         if "col" not in op and table and table.get("columns"):
             amt_cands = [c["name"] for c in table.get("columns") or [] if c.get("number") and re.search(r"金額|売上|価格|代金|小計|単価|費用", str(c.get("name") or ""))]
             if len(amt_cands) == 1:

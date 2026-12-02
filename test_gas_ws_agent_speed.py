@@ -293,7 +293,7 @@ def test_grade_uses_haiku_by_default_and_watcher_reuses_manager(monkeypatch):
     captured_agents = []
 
     class FakeAgent:
-        def __init__(self, mgr, model=None, max_turns=4, grade=True, budget_sec=None):
+        def __init__(self, mgr, model=None, max_turns=4, grade=True, budget_sec=None, on_event=None):
             captured_agents.append({"mgr": mgr, "model": model, "max_turns": max_turns, "grade": grade, "budget_sec": budget_sec})
 
         def run(self, request, target="", sheet="", selection=""):

@@ -26,8 +26,8 @@ MCP_FILE = HERE / "gas_mcp_server.py"
 DOC_FILES = ["WORKSPACE.md", "SKILL.md"]
 MIN_QUESTIONS = 4
 MIN_FIREABLE = 2       # 棚 1 本につき、指す物が決まる問（? 印の無い問。AI が聞き返さずに撃てる）を 2 問以上
-DOC_LINES_EACH = 4
-DOC_LINES_TOTAL = 16
+DOC_LINES_EACH = 5   # MCP の説明は 1 本 5 行まで（test_gas_offline と同じ決まり）
+DOC_LINES_TOTAL = 13
 DOC_NAMES_MAX = 5
 RATE_DROP = 5.0
 
@@ -102,6 +102,9 @@ def mcp_doc_lines(path=MCP_FILE):
     out = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name.startswith("ws_"):
+            # MCP に出している物（@mcp.tool() 付き）だけ数える。ws_agent はサイドバーの裏方で MCP に出さない（12/3）
+            if not any("tool" in ast.unparse(dc) for dc in node.decorator_list):
+                continue
             d = ast.get_docstring(node, clean=True) or ""
             out[node.name] = len([x for x in d.splitlines() if x.strip()])
     return out
