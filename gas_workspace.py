@@ -1586,7 +1586,8 @@ class WorkspaceManager:
                 if c2.get("number"):
                     continue
                 vs = {val(cm2, r, c2) for r in rows2}
-                n = len(vs & mine_set)
+                # 同じ名前の列を先に（重なりが 0 でも「日付」などに化けない）、無ければ値の重なりが多い列
+                n = (10 ** 6 if c2.get("name") == y_c["name"] else 0) + len(vs & mine_set)
                 if n > best_n:
                     best, best_n = (c2, vs), n
             if not best:
