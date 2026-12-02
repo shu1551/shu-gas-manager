@@ -1658,6 +1658,7 @@ class DirectRunner:
         anchors = sorted(((r, c), str(((cv or {}).get("userEnteredValue") or {}).get("formulaValue") or ""))
                          for (r, c), cv in cells.items()
                          if self._SPILL_FN_RE.search(str(((cv or {}).get("userEnteredValue") or {}).get("formulaValue") or "")))
+        self._spill_watch = []
         if empties and anchors:
             # 空の文字の映し（合計の行の空き欄など）は、映している式の広がりの中かで見る
             for (ar, ac), fv in anchors:
@@ -1665,6 +1666,11 @@ class DirectRunner:
                 for (r, c) in empties:
                     if ar <= r <= er and ac <= c <= ec and (r, c) != (ar, ac):
                         hits.append((r, c))
+                    elif (ac <= c <= ec and r > er) or (ar <= r <= er and c > ec):
+                        # 見えている広がりのすぐ外（最後の行・列が空の文字の映しかもしれない）＝書いた後に式が #REF! に変わらないかを見る
+                        was = bool(((cells.get((ar, ac)) or {}).get("effectiveValue") or {}).get("errorValue"))
+                        if (ar, ac, fv) not in [(w[0], w[1], w[3]) for w in self._spill_watch]:
+                            self._spill_watch.append((ar, ac, was, fv))
         if not hits:
             return ""
         hits = sorted(set(hits))
@@ -1675,7 +1681,10 @@ class DirectRunner:
                 if anchor is None or (r, c) > anchor[0]:
                     anchor = ((r, c), fv)
         where = "・".join(a1(r, c, r, c) for r, c in hits[:5]) + (f" ほか {len(hits) - 5} セル" if len(hits) > 5 else "")
-        src = ""
+        return self._spill_text(where, anchor)
+
+    @staticmethod
+    def _spill_text(where, anchor):
         if anchor:
             (ar, ac), fv = anchor
             refs = sorted(set(m.group(1) or m.group(2) for m in re.finditer(r"'((?:[^']|'')+)'!|([^\s'!(),{};=&+\-*/<>\"]+)!", fv)))
@@ -1798,6 +1807,23 @@ class DirectRunner:
             _lc = max([col_num(tb["last_col"])] + [c2 for s, r1, c1, r2, c2 in touched if r1 and s == sheet])
             after_ranges = sorted(set(after_ranges) | {f"{q(sheet)}!A1:{col_letter(_lc)}{_end}"})
         writes = any(o.get("shelf") in ("write", "clear.values", "clear.all", "sort", "rows.insert", "cols.insert", "checkbox.toggle") for o in ops)
+        watch = [w for w in (getattr(self, "_spill_watch", None) or []) if not w[2]]
+        self._spill_watch = []
+        if watch and writes:
+            # 見えている映しのすぐ外に書いた → 映している式が #REF!（映しを広げられない）に変わっていたら、すぐ戻して止める（12/3）
+            try:
+                chk = self._get(st, tgt["id"], [f"{q(sheet)}!{a1(w[0], w[1], w[0], w[1])}" for w in watch])
+                ent_c = chk.sheet(sheet).get("cells") or {}
+                broke = [w for w in watch if ((ent_c.get((w[0], w[1])) or {}).get("effectiveValue") or {}).get("errorValue")]
+            except Exception:
+                broke = []
+            if broke:
+                self._call(st, "POST", SHEETS + tgt["id"] + ":batchUpdate", json={"requests": undo})
+                out_t = {k: tgt[k] for k in ("id", "name", "kind", "url") if tgt.get(k)}
+                out_t["sheet"] = sheet
+                where = "・".join(sorted({a1(r1, c1, r2, c2) for s_, r1, c1, r2, c2 in touched if r1 and s_ == sheet}))[:60] or "書いた所"
+                return {"ok": False, "blocked": True, "spill": True, "target": out_t, "changed": [], "backup": 0, "direct": True,
+                        "error": self._spill_text(where, ((broke[0][0], broke[0][1]), broke[0][3])) + "（書いた直後に式が #REF! になったので、すぐ元に戻しました）"}
         after, fp = None, None
         if writes:     # 値を書いたときは、新しいエラーを返事に入れるので、ここで読み直す
             try:

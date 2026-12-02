@@ -1220,6 +1220,7 @@ function runDo_(req, T0) {
     var errBefore = (file && kind === 'sheet' && !created && errScanNeeded_(ops)) ? errScan_(ctx.ss) : null;   // 撃った後に新しく出たエラー・消えた式を返すため、撃つ前を数えておく
     if (errBefore) { ctx._colInsertBefore = errBefore; lap_(tm, 'err0'); }
     if (!isLite && _TBL_CACHE) _TBL_CACHE._once = true;
+    _SPILL_WATCH_ = [];
     for (var i = 0; i < ops.length; i++) {
       var op = ops[i], fn = SHELF[op.shelf];
       if (!fn) throw new ArgError('棚「' + op.shelf + '」はありません');
@@ -1228,6 +1229,7 @@ function runDo_(req, T0) {
       fn(ctx, op);
       if (!isLite) _TBL_CACHE = null;
     }
+    if (kind === 'sheet') spillAfter_(ctx.ss);     // 最後の行が空の文字の映しのすぐ外に書いて、式が #REF! に変わっていないか（12/3）
     lap_(tm, 'ops');
     if (errBefore) {
       SpreadsheetApp.flush();
@@ -2276,8 +2278,20 @@ function guardSpill_(rg) {
       var x = cell(r, c);
       if (x && x.userEnteredValue) continue;
       if (x && x.effectiveValue) { hits.push([r, c]); continue; }
+      var inRect = false;
       for (var ai = 0; ai < anchors.length; ai++) {
-        if (r >= anchors[ai][0] && r <= rects[ai][0] && c >= anchors[ai][1] && c <= rects[ai][1]) { hits.push([r, c]); break; }
+        var A = anchors[ai], R = rects[ai];
+        if (r >= A[0] && r <= R[0] && c >= A[1] && c <= R[1]) { hits.push([r, c]); inRect = true; break; }
+      }
+      if (inRect) continue;
+      for (var aj = 0; aj < anchors.length; aj++) {
+        var A2 = anchors[aj], R2 = rects[aj];
+        // 見えている広がりのすぐ外（最後の行・列が空の文字の映しかもしれない）＝棚を回し終えた後に式が #REF! に変わらないかを見る
+        if ((c >= A2[1] && c <= R2[1] && r > R2[0]) || (r >= A2[0] && r <= R2[0] && c > R2[1])) {
+          var ax = cell(A2[0], A2[1]), was = !!(ax && ax.effectiveValue && ax.effectiveValue.errorValue);
+          if (!was && !_SPILL_WATCH_.some(function (w) { return w.sheet === sh.getName() && w.r === A2[0] && w.c === A2[1]; }))
+            _SPILL_WATCH_.push({ sheet: sh.getName(), r: A2[0], c: A2[1], f: A2[2], at: a1_(r, c) });
+        }
       }
     }
   }
@@ -2285,6 +2299,21 @@ function guardSpill_(rg) {
   var hr = hits[0][0], hc = hits[0][1], anchor = null;
   anchors.forEach(function (a) { if (a[0] <= hr && a[1] <= hc && (!anchor || a[0] > anchor[0] || (a[0] === anchor[0] && a[1] > anchor[1]))) anchor = a; });
   var where = hits.slice(0, 5).map(function (h) { return a1_(h[0], h[1]); }).join('・') + (hits.length > 5 ? ' ほか ' + (hits.length - 5) + ' セル' : '');
+  throw new Blocked(spillText_(where, anchor));
+}
+var _SPILL_WATCH_ = [];
+// 棚を回し終えた後: 見張っていた式が #REF! に変わっていたら止める（止めの例外で、run が控えから元に戻す）
+function spillAfter_(ss) {
+  var w = _SPILL_WATCH_; _SPILL_WATCH_ = [];
+  if (!w.length || !ss) return;
+  SpreadsheetApp.flush();
+  for (var i = 0; i < w.length; i++) {
+    var sh = ss.getSheetByName(w[i].sheet);
+    if (sh && /^#REF!/.test(String(sh.getRange(w[i].r, w[i].c).getDisplayValue())))
+      throw new Blocked(spillText_(w[i].at, [w[i].r, w[i].c, w[i].f]) + '（書いた直後に式が #REF! になったので、元に戻しました）');
+  }
+}
+function spillText_(where, anchor) {
   var src = 'ほかのセルの式が映している値です。値を変えるなら、映している式か、式が読んでいる元を直してください。';
   if (anchor) {
     var refs = [], m, re = /'((?:[^']|'')+)'!|([^\s'!(),{};=&+\-*\/<>"]+)!/g;
@@ -2292,7 +2321,7 @@ function guardSpill_(rg) {
     src = a1_(anchor[0], anchor[1]) + ' の式（' + anchor[2].slice(0, 40) + (anchor[2].length > 40 ? '…' : '') + '）が映している値です。' +
       (refs.length ? '値を変えるなら元の「' + refs.slice(0, 2).join('」「') + '」シートを直してください。' : '値を変えるなら、映している式か、式が読んでいる元を直してください。');
   }
-  throw new Blocked(where + ' は' + src + 'ここに書くと映しが崩れて、映していた表全体が #REF! になります');
+  return where + ' は' + src + 'ここに書くと映しが崩れて、映していた表全体が #REF! になります';
 }
 function guardOverwrite_(ctx, rg, msg) {
   guardSpill_(rg);
