@@ -2232,7 +2232,51 @@ function wideRange_(sh, rg) {
   return false;
 }
 function wideRowCount_(t, n) { return !!t && n > (t.lastData - t.firstData + 1) / 2; }
+// 書く先が、ほかのセルの式（FILTER・ARRAYFORMULA など）が映している範囲なら、ok=True でも止める（12/3・直の道と同じ）。
+// 書くと映しが崩れて、映していた表全体が #REF! になる。映しのセルは「自分の中身が無いのに値が見える」ので API で 1 回だけ見分ける
+var SPILL_FN_RE_ = /^=\s*(?:IFERROR\s*\(\s*)?(?:\{|ARRAYFORMULA|FILTER|QUERY|SORT|SORTN|UNIQUE|IMPORTRANGE|SEQUENCE|FLATTEN|SPLIT|TRANSPOSE|MMULT|VSTACK|HSTACK|CHOOSECOLS|CHOOSEROWS|TOCOL|TOROW|MAP|BYROW|BYCOL|MAKEARRAY)/i;
+function guardSpill_(rg) {
+  if (!rg || rg.getNumRows() * rg.getNumColumns() > 5000) return;
+  var vals = rg.getValues(), forms = rg.getFormulas(), any = false;
+  for (var r = 0; r < vals.length && !any; r++) {
+    for (var c = 0; c < vals[r].length; c++) {
+      if (vals[r][c] !== '' && vals[r][c] !== null && !forms[r][c]) { any = true; break; }
+    }
+  }
+  if (!any || typeof Sheets === 'undefined' || !Sheets.Spreadsheets) return;   // 値の見えるセルが無ければ API は撃たない
+  var sh = rg.getSheet(), r0 = rg.getRow(), c0 = rg.getColumn(), hits = [];
+  var a1q = "'" + sh.getName().replace(/'/g, "''") + "'!" + rg.getA1Notation();
+  var resp;
+  try {
+    resp = Sheets.Spreadsheets.get(sh.getParent().getId(), { includeGridData: true, ranges: [a1q], fields: 'sheets(data(rowData(values(userEnteredValue,effectiveValue))))' });
+  } catch (e) { return; }
+  var rows = (((resp.sheets || [])[0] || {}).data || [{}])[0].rowData || [];
+  for (var i = 0; i < rows.length; i++) {
+    var vs = rows[i].values || [];
+    for (var j = 0; j < vs.length; j++) {
+      if (vs[j] && !vs[j].userEnteredValue && vs[j].effectiveValue) hits.push([r0 + i, c0 + j]);
+    }
+  }
+  if (!hits.length) return;
+  var hr = hits[0][0], hc = hits[0][1], anchor = null;
+  var fs = sh.getRange(1, 1, hr, hc).getFormulas();
+  for (var ar = fs.length - 1; ar >= 0 && !anchor; ar--) {
+    for (var ac = fs[ar].length - 1; ac >= 0; ac--) {
+      if (fs[ar][ac] && SPILL_FN_RE_.test(fs[ar][ac])) { anchor = [ar + 1, ac + 1, fs[ar][ac]]; break; }
+    }
+  }
+  var where = hits.slice(0, 5).map(function (h) { return a1_(h[0], h[1]); }).join('・') + (hits.length > 5 ? ' ほか ' + (hits.length - 5) + ' セル' : '');
+  var src = 'ほかのセルの式が映している値です。値を変えるなら、映している式か、式が読んでいる元を直してください。';
+  if (anchor) {
+    var refs = [], m, re = /'((?:[^']|'')+)'!|([^\s'!(),{};=&+\-*\/<>"]+)!/g;
+    while ((m = re.exec(anchor[2])) !== null) { var nm = m[1] || m[2]; if (refs.indexOf(nm) < 0) refs.push(nm); }
+    src = a1_(anchor[0], anchor[1]) + ' の式（' + anchor[2].slice(0, 40) + (anchor[2].length > 40 ? '…' : '') + '）が映している値です。' +
+      (refs.length ? '値を変えるなら元の「' + refs.slice(0, 2).join('」「') + '」シートを直してください。' : '値を変えるなら、映している式か、式が読んでいる元を直してください。');
+  }
+  throw new Blocked(where + ' は' + src + 'ここに書くと映しが崩れて、映していた表全体が #REF! になります');
+}
 function guardOverwrite_(ctx, rg, msg) {
+  guardSpill_(rg);
   if (ctx.ok) return;
   var vals = rg.getValues(), forms = rg.getFormulas();
   var r0 = rg.getRow(), c0 = rg.getColumn();

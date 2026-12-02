@@ -2069,7 +2069,7 @@ class WorkspaceManager:
                 lines.append(" ／ ".join(tail))
             return "\n".join(lines[:8])
         err = res.get("error") or "不明なエラー"
-        if res.get("blocked") and res.get("spill"):
+        if res.get("blocked") and (res.get("spill") or "映していた表全体が #REF!" in err):     # エンジンの道の止めは文で見分ける
             lines.append("止めました: " + err)
             lines.append("何も変えていません。ok=True でも撃ちません（式の映しの範囲には書かない）。元のシートの同じ値を直す手に組み直してください。")
         elif res.get("blocked"):
