@@ -1376,6 +1376,13 @@ class WorkspaceManager:
         if kind != "sheet" or not tgt.get("id"):
             look_txt = self._look(target=target)
             return "[読むだけ] シート・文書は変更していません。以下の内容から質問に答えてください。\n" + look_txt
+        try:
+            ans = self._answer_by_values(ask, tgt, tc)
+        except Exception:
+            ans = None
+        if ans:
+            tim.lap("道具の答え")
+            return f"[道具の答え] {self._title(tgt)}（シートは変更していません）\n" + ans
         snip = self._fetch_sheet_snippet(tgt, tc, tim)
         if not snip:
             # 直接トークンもエンジンURLも無い場合は従来の _post でエラーを出す
@@ -1450,6 +1457,151 @@ class WorkspaceManager:
                 lines.append("- " + df["text"])
         lines.append("上の表の中身と根拠セル・健診結果をもとに、シートを変更せずそのまま答えてください。")
         return "\n".join(lines)
+
+    def _answer_by_values(self, ask, tgt, tc):
+        """読むだけの問いのうち、表の値から道具が答えられる型を AI に回さず答える（12/3）。
+        ①「現在庫が安全在庫を下回っている商品は？」＝条件で絞った一覧
+        ②「締め日ごとの顧客数を教えて」＝ごとの数（列なら重なりを除いた数）
+        ③「顧客表にいない受注先を洗い出して」＝よそのシートに無い値
+        型に合わない・列が決まらないときは None（今までどおり表の中身を AI に渡す）"""
+        import gas_ws_ask, gas_ws_direct
+        t = gas_ws_ask.nfkc(ask or "").strip()
+        sid, sheet = tgt.get("id"), tgt.get("sheet") or (tc or {}).get("sheet") or ""
+        if not sid or not sheet:
+            return None
+        st = self._load()
+
+        def read(sh):
+            lt = gas_ws_direct.fetch_sheet_snapshot_light(self, st, sid, sh, "A1:Z1000")
+            if not lt:
+                return None, {}, []
+            tb = lt["table"]
+            cm = gas_ws_direct.snapshot_cell_map(lt["snap"], sh)
+            dm = re.fullmatch(r"(\d+)-(\d+)", str(tb.get("data") or ""))
+            rows = list(range(int(dm.group(1)), int(dm.group(2)) + 1)) if dm else []
+            return tb, cm, rows
+
+        def col_of(tb, word, want_num=None):
+            word = str(word or "").strip()
+            if not word:
+                return None
+            cs = [c for c in tb.get("columns") or [] if c.get("name") and (want_num is None or bool(c.get("number")) == want_num)]
+            return (next((c for c in cs if c["name"] == word), None)
+                    or next((c for c in cs if word in c["name"]), None)
+                    or next((c for c in cs if c["name"] in word), None))
+
+        def val(cm, r, c):
+            return str(cm.get((r, gas_ws_direct.col_num(c["col"]))) or "").strip()
+
+        def num(s):
+            s = gas_ws_ask.nfkc(s).replace(",", "").replace("円", "").strip()
+            try:
+                return float(s)
+            except ValueError:
+                return None
+
+        def name_col(tb, word=""):
+            texts = [c for c in tb.get("columns") or [] if c.get("name") and not c.get("number")]
+            return ((col_of(tb, word + "名", False) if word and not word.endswith("名") else None)   # 「商品は？」は商品コードでなく商品名
+                    or (col_of(tb, word, False) if word else None)) or next((c for c in texts if c["name"].endswith("名")), None) or (texts[0] if texts else None)
+
+        def fmt_n(x):
+            return str(int(x)) if float(x).is_integer() else str(x)
+
+        # ① 〈X〉が〈Y〉を下回っている〈Z〉は？（X を言わない「発注点を下回っている商品は？」は在庫・残の列）
+        m1 = re.search(r"(?:(?P<x>[^\s、,。で]+?)が)?(?P<y>[^\s、,。が]+?)(?:を|より)(?P<op>下回って|上回って|超えて|切って|少な|多|小さ|大き|未満|以下|以上)[^\s、,。]*?(?P<z>[^\s、,。]+?)(?:は|を)(?:[?？]|どれ|何|教えて|洗い出して|出して|一覧|挙げて|$)", t)
+        if m1:
+            tb, cm, rows = read(sheet)
+            if not tb or not rows:
+                return None
+            y_c = col_of(tb, m1.group("y"), True)
+            y_n = num(m1.group("y")) if not y_c else None
+            x_c = col_of(tb, m1.group("x"), True) if m1.group("x") else next(
+                (c for c in tb.get("columns") or [] if c.get("number") and c is not y_c and re.search(r"現在庫|在庫数|残|現在", c["name"])), None)
+            z_c = name_col(tb, re.sub(r"^(?:い?る|た)", "", m1.group("z")))
+            if x_c and z_c and (y_c or y_n is not None) and x_c is not y_c:
+                op = m1.group("op")
+                less = bool(re.match(r"下回|切|少な|小さ|未満|以下", op))
+                eq = op in ("以下", "以上")
+                hits = []
+                for r in rows:
+                    xv, yv = num(val(cm, r, x_c)), (num(val(cm, r, y_c)) if y_c else y_n)
+                    if xv is None or yv is None:
+                        continue
+                    ok_ = (xv < yv or (eq and xv == yv)) if less else (xv > yv or (eq and xv == yv))
+                    if ok_:
+                        hits.append(f"- {val(cm, r, z_c) or '(空)'}（{z_c['col']}{r}・{x_c['name']} {fmt_n(xv)}／{(y_c or {}).get('name', '基準')} {fmt_n(yv)}）")
+                cond = f"{x_c['name']}が{y_c['name'] if y_c else m1.group('y')}を{'下回る' if less else '上回る'}"
+                if not hits:
+                    return f"{cond}{z_c['name']}はありません（明細 {len(rows)} 行を見ました）。"
+                return "\n".join([f"{cond}{z_c['name']}は {len(hits)} 件です（明細 {len(rows)} 行を見ました）。"] + hits[:50]
+                                 + ([f"…ほか {len(hits) - 50} 件"] if len(hits) > 50 else []))
+        # ② 〈X〉ごとの〈Y〉数を教えて
+        m2 = re.search(r"(?P<x>[^\s、,。]+?)(?:ごと|別)の(?P<y>[^\s、,。]+?)(?:の)?(?:数|件数|人数)(?:を|は)", t)
+        if m2:
+            tb, cm, rows = read(sheet)
+            if not tb or not rows:
+                return None
+            x_c = col_of(tb, m2.group("x"))
+            y_c = col_of(tb, m2.group("y"), False) if m2.group("y") not in ("件", "行") else None
+            if not x_c:
+                return None
+            groups = {}
+            for r in rows:
+                k = val(cm, r, x_c)
+                if not k:
+                    continue
+                groups.setdefault(k, set() if y_c else [])
+                if y_c:
+                    v = val(cm, r, y_c)
+                    if v:
+                        groups[k].add(v)
+                else:
+                    groups[k].append(r)
+            if not groups:
+                return None
+            unit = f"{y_c['name']}の数（重なりを除く）" if y_c else "件数"
+            return "\n".join([f"{x_c['name']}ごとの{unit}です（{x_c['col']}列・明細 {len(rows)} 行）。"]
+                             + [f"- {k}: {len(v)}" for k, v in groups.items()][:50])
+        # ③ 〈シート〉にいない〈列〉を洗い出して
+        m3 = re.search(r"(?P<s>[^\s、,。]+?)に(?:いない|ない|無い|載っていない|含まれない)(?P<y>[^\s、,。]+?)(?:を|は)", t)
+        if m3:
+            sheets = (tc or {}).get("sheets") or []
+            s_word = m3.group("s")
+            other = next((s for s in sheets if s == s_word), None) or next(
+                (s for s in sheets if s != sheet and (s in s_word or s_word in s or s_word.rstrip("表一覧") in s)), None)
+            if not other or other == sheet:
+                return None
+            tb, cm, rows = read(sheet)
+            tb2, cm2, rows2 = read(other)
+            if not tb or not tb2 or not rows:
+                return None
+            y_c = col_of(tb, m3.group("y"), False)
+            if not y_c:
+                return None
+            mine = [(r, val(cm, r, y_c)) for r in rows if val(cm, r, y_c)]
+            mine_set = {v for _, v in mine}
+            best, best_n = None, -1
+            for c2 in tb2.get("columns") or []:
+                if c2.get("number"):
+                    continue
+                vs = {val(cm2, r, c2) for r in rows2}
+                n = len(vs & mine_set)
+                if n > best_n:
+                    best, best_n = (c2, vs), n
+            if not best:
+                return None
+            c2, theirs = best
+            miss = {}
+            for r, v in mine:
+                if v not in theirs:
+                    miss.setdefault(v, []).append(r)
+            head = f"「{other}」の{c2['name']}（{c2['col']}列）にいない{y_c['name']}"
+            if not miss:
+                return f"{head}はありません（{y_c['col']}列の {len(mine_set)} 種を照らしました）。"
+            return "\n".join([f"{head}は {len(miss)} 種です（{y_c['col']}列の {len(mine_set)} 種を照らしました）。"]
+                             + [f"- {v}（{', '.join(y_c['col'] + str(r) for r in rs[:5])}{' ほか' if len(rs) > 5 else ''}）" for v, rs in miss.items()][:50])
+        return None
 
     def _unify_style_ops(self, st, tgt, sheet, ask, table):
         """「内線の書き方をそろえて」: 列の値を、頭と尻の文字（内線・ext. など）と数字に分け、多い方の書き方に少ない方をそろえる"""
@@ -2222,6 +2374,8 @@ class WorkspaceManager:
                 except Exception:
                     pass
                 st.pop("last_distill", None)
+            if res.get("ok") and (st.get("book_diagnosis") or {}).get(item.get("id") or tid):
+                st["book_diagnosis"][item.get("id") or tid]["stale"] = True   # 戻した後に古い気づきを出し続けない（12/3）
             self._save(st)
             t = {"name": item.get("name") or "", "sheet": item.get("sheet", "")}
             if res.get("ok"):
@@ -2233,6 +2387,10 @@ class WorkspaceManager:
                           "target_id": (st.get("target") or {}).get("id", "")})
         t = res.get("target") or {}
         if res.get("ok"):
+            sid_u = t.get("id") or tid
+            if (st.get("book_diagnosis") or {}).get(sid_u):
+                st["book_diagnosis"][sid_u]["stale"] = True   # 戻した後に古い気づき（消えた集計シートの参照など）を出し続けない（12/3）
+                self._save(st)
             if isinstance(st.get("last_distill"), dict) and st["last_distill"].get("id") == (t.get("id") or tid):
                 try:
                     import gas_ws_distill

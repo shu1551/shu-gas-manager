@@ -3814,6 +3814,26 @@ var ComboPlanner = (function () {
       for (var i = 0; i < cols.length; i++) { if (/状態|ステータス|状況|区分|承認/.test(cols[i])) { stC = cols[i]; break; } }
       if (stC) return { shelf: "filter.delete", col: stC, equals: m3[1] };
     }
+    // 「否認と差戻しを除いた金額の合計をK2に出して」＝状態などの列で値を除いた SUMIFS の式をそのセルに書く（Python と同じ・12/3）
+    var m7 = /^(.+?)を(?:除いた|除外した|抜いた|省いた)(.+?)の合計を([A-Z]{1,3}[0-9]{1,6})(?:セル)?に(?:出して|入れて|書いて|表示して|出す)/.exec(t);
+    if (m7) {
+      var vals7 = m7[1].split(/[と・、,]|および|及び/).filter(function (x) { return x.trim(); });
+      var sumC = m7[2].trim();
+      if (cols.indexOf(sumC) < 0) {
+        sumC = null;
+        for (var i7 = 0; i7 < cols.length; i7++) { if (cols[i7] && (m7[2].indexOf(cols[i7]) >= 0 || cols[i7].indexOf(m7[2].trim()) >= 0)) { sumC = cols[i7]; break; } }
+      }
+      var stC7 = null;
+      for (var j7 = 0; j7 < cols.length; j7++) { if (/状態|ステータス|状況|区分|承認|結果/.test(cols[j7])) { stC7 = cols[j7]; break; } }
+      var sumL = sumC ? _letterOf(table, sumC) : null, stL = stC7 ? _letterOf(table, stC7) : null;
+      var sumRg = sumL ? _colRange(table, [sumL]) : null, stRg = stL ? _colRange(table, [stL]) : null;
+      if (vals7.length && sumRg && stRg) {
+        var conds7 = vals7.map(function (v) { return "," + stRg + ',"<>' + v.trim() + '"'; }).join("");
+        var cells7 = {};
+        cells7[m7[3]] = "=SUMIFS(" + sumRg + conds7 + ")";
+        return { shelf: "write", cells: cells7 };
+      }
+    }
     var m4 = /^(\d{1,2})月(?:分)?の(?:[^\s、,。]{0,8}?)(?:を|だけ)?(?:全部|すべて)?(?:消して|削除して)/.exec(t);
     if (m4 && +m4[1] >= 1 && +m4[1] <= 12) {
       var dC = null;
@@ -3890,7 +3910,10 @@ var ComboPlanner = (function () {
       p.previewText = _buildPreviewText(p);
       return p;
     }
-    if ((kind === "" || kind === "sheet") && /均等割|均等に割り?付|均等配置|均等揃え/.test(nfkc(askText))) {
+    // 音声の「青」の化け（「タイトルを合おにして」）と、「顧客名で選択して表示できるようにして」＝その列のプルダウン（Python と同じ・12/3）
+    askText = askText.replace(/を合おう?/g, "を青");
+    if (kind === "" || kind === "sheet") askText = askText.replace(/で選択(?:して[^、。,]{0,6}?)?できるように(?:して|する)?/g, "のプルダウンにして");
+    if ((kind === "" || kind === "sheet") && /均等割|均等に割り?付|均等配置|均等揃え|セルの文字を均等に|文字の表示を?均等|文字を均等に(?:配置|並べ|揃え|そろえ|割)/.test(nfkc(askText))) {
       // Google スプレッドシートに無い揃え。split.col や format に化けさせず、無いと答える（12/2・Python と同じ）
       p.reasons.push("スプレッドシートには均等割付がありません（横の揃えは左・中央・右だけ）。近い形にするなら「中央揃えにして」と頼んでください。");
       p.previewText = _buildPreviewText(p);

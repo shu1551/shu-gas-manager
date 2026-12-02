@@ -468,7 +468,12 @@ class Agent:
         turns, parsed, last_outs, report, ask_human = 0, None, [], "", []
         trail = []                                   # 往復の全文（検分の材料・Excel の _last_agent_log.jsonl と同じ）
 
-        if prefire_fast_done:
+        if prefire.startswith("[道具の答え]"):
+            # 読むだけの問いに道具が表の値から答えた → AI に回さずそのまま返す（12/3）
+            tool_sec += time.time() - tt
+            parsed = {"done": True}
+            report = prefire.split("\n", 1)[1].strip() if "\n" in prefire else prefire
+        elif prefire_fast_done:
             tool_sec += time.time() - tt
             parsed = {"done": True}
             report = _summarize_prefire_report(prefire)

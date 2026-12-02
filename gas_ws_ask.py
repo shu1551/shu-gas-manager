@@ -136,6 +136,8 @@ _VOICE_NORM_PAIRS = (
     ("右ぞろえ", "右揃え"),
     ("ふり直", "振り直"),
     ("ふりなおし", "振り直し"),
+    ("を合おう", "を青"),      # 「タイトルを合おにして」＝音声の「青」の化け（12/3）
+    ("を合お", "を青"),
 )
 
 
@@ -1918,8 +1920,8 @@ def build_op(shelf, text, table=None, sheets=None, cur_sheet=""):
                 elif bg_i > fg_i:
                     target_k = "bg"
                 elif len(color_hits) == 1:
-                    if any(k in text for k in _FG_COLOR_KEYS) and "背景" not in text:
-                        target_k = "color"
+                    if (any(k in text for k in _FG_COLOR_KEYS) or re.search(r"タイトル|表題", text)) and not re.search(r"背景|塗", text):
+                        target_k = "color"     # 「タイトルを赤」はタイトルの文字の色（11/20 の決め・12/3 戻りを直した）
                     else:
                         target_k = "bg"
                 else:
@@ -3188,6 +3190,18 @@ def _early_calc_col(t, table):
         st_c = next((c for c in cols if re.search(r"状態|ステータス|状況|区分|承認", c)), None)
         if st_c:
             return {"shelf": "filter.delete", "col": st_c, "equals": m3.group(1)}
+    # ⑦「否認と差戻しを除いた金額の合計をK2に出して」＝状態などの列で値を除いた SUMIFS の式をそのセルに書く（12/3）
+    m7 = re.search(r"^(.+?)を(?:除いた|除外した|抜いた|省いた)(.+?)の合計を([A-Z]{1,3}[0-9]{1,6})(?:セル)?に(?:出して|入れて|書いて|表示して|出す)", t)
+    if m7:
+        vals7 = [x for x in re.split(r"[と・、,]|および|及び", m7.group(1)) if x.strip()]
+        sum_c = m7.group(2).strip()
+        sum_c = sum_c if sum_c in cols else next((c for c in cols if c and (c in sum_c or sum_c in c)), None)
+        st_c = next((c for c in cols if re.search(r"状態|ステータス|状況|区分|承認|結果", c)), None)
+        sum_l, st_l = (_letter_of(table, sum_c) if sum_c else None), (_letter_of(table, st_c) if st_c else None)
+        sum_rg, st_rg = (_col_range(table, [sum_l]) if sum_l else None), (_col_range(table, [st_l]) if st_l else None)
+        if vals7 and sum_rg and st_rg:
+            conds = "".join(f',{st_rg},"<>{v.strip()}"' for v in vals7)
+            return {"shelf": "write", "cells": {m7.group(3): f"=SUMIFS({sum_rg}{conds})"}}
     # ④「10月の申請を消して」＝日付の列でその月（1 日〜末日）を条件に消す。消す手なので撃つ前の確かめは道具がする
     m4 = re.search(r"^(\d{1,2})月(?:分)?の(?:[^\s、,。]{0,8}?)(?:を|だけ)?(?:全部|すべて)?(?:消して|削除して)", t)
     if m4 and 1 <= int(m4.group(1)) <= 12:
@@ -3228,7 +3242,9 @@ def _early_calc_col(t, table):
     return None
 
 
-NO_SUCH_IN_SHEETS_RE = r"均等割|均等に割り?付|均等配置|均等揃え"
+NO_SUCH_IN_SHEETS_RE = (r"均等割|均等に割り?付|均等配置|均等揃え"
+                        r"|セルの文字を均等に|文字の表示を?均等|文字を均等に(?:配置|並べ|揃え|そろえ|割)")   # 「選択しているセルの文字を均等に分割」も均等割付の聞き違い（列を分ける「B列を均等に分割」は残す・12/3）
+PULLDOWN_SAY_RE = r"で選択(?:して[^、。,]{0,6}?)?できるように(?:して|する)?"   # 「顧客名で選択して表示できるようにして」＝その列のプルダウン（12/3）
 NO_SUCH_IN_SHEETS_MSG = ("スプレッドシートには均等割付がありません（横の揃えは左・中央・右だけ）。"
                          "近い形にするなら「中央揃えにして」と頼んでください。")
 
@@ -3240,6 +3256,8 @@ def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope
     if not ask:
         p.reasons.append("頼みの文が空です")
         return p
+    if kind in ("", "sheet"):
+        ask = re.sub(PULLDOWN_SAY_RE, "のプルダウンにして", ask)
     if kind in ("", "sheet") and re.search(NO_SUCH_IN_SHEETS_RE, nfkc(ask)):
         # Google スプレッドシートに無い揃え。AI に回しても split.col や format に化けるだけなので、無いと答える（12/2）
         p.reasons.append(NO_SUCH_IN_SHEETS_MSG)
