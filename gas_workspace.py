@@ -2069,7 +2069,10 @@ class WorkspaceManager:
                 lines.append(" ／ ".join(tail))
             return "\n".join(lines[:8])
         err = res.get("error") or "不明なエラー"
-        if res.get("blocked"):
+        if res.get("blocked") and res.get("spill"):
+            lines.append("止めました: " + err)
+            lines.append("何も変えていません。ok=True でも撃ちません（式の映しの範囲には書かない）。元のシートの同じ値を直す手に組み直してください。")
+        elif res.get("blocked"):
             lines.append("止めました: " + err)
             lines.append("何も変えていません。消える物をユーザーに見せて確認し、ユーザーの承認の言葉があるときだけ ok=True で撃ち直してください。")
         elif res.get("busy"):

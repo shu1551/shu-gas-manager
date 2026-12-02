@@ -310,7 +310,7 @@ def _summarize_action_report(outs, ai_report):
             line = raw.strip()
             if not line or line.startswith(("▼ ", "対象:", "https://", "---", "次の手:", "控え")):
                 continue
-            if line.startswith(("直した所:", "前→後:", "検算:", "気づき:")):
+            if line.startswith(("直した所:", "前→後:", "検算:", "気づき:", "止めました:")):
                 keep.append(line)
     if keep:
         return "\n".join(keep[:6])
@@ -691,10 +691,11 @@ class Agent:
             pass
         lines = [f"入口: agent（{used_model}・往復 {turns}・{secs:.1f} 秒＝AI {ai_sec:.1f}・道具 {tool_sec:.1f}）",
                  report.strip() or "（報告なし）"]
-        if ask_human or log["ok_stripped"]:
+        spill_stop = "映していた表全体が #REF!" in report     # 式の映しで止めたときは承認の話ではない（ok=True でも撃たない）
+        if ask_human or (log["ok_stripped"] and not spill_stop):
             lines.append("【人に判断してほしいこと】")
             lines += [f"- {x}" for x in ask_human]
-            if log["ok_stripped"]:
+            if log["ok_stripped"] and not spill_stop:
                 lines.append("- 消す・上書きの手は、頼みに承認の言葉が無いので止めました（「消してよい」と言っていただければ撃ちます）")
         if log["changed"]:
             lines.append("変わった所: " + " ／ ".join(log["changed"][:6]) + (f"（ほか {len(log['changed']) - 6} 件）" if len(log["changed"]) > 6 else ""))

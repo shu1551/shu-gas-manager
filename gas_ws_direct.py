@@ -1588,6 +1588,63 @@ class DirectRunner:
                         out[f"{shn}!{col_letter(c)}{r}"] = ERR_LABEL.get(ev.get("type")) or "#" + str(ev.get("type"))
         return out
 
+    # ------------------------------------------------------------ 式の映し（FILTER・ARRAYFORMULA など）
+    _SPILL_FN_RE = re.compile(r"^=\s*(?:IFERROR\s*\(\s*)?(?:\{|ARRAYFORMULA|FILTER|QUERY|SORT|SORTN|UNIQUE|IMPORTRANGE|SEQUENCE|FLATTEN|SPLIT|TRANSPOSE|MMULT|VSTACK|HSTACK|CHOOSECOLS|CHOOSEROWS|TOCOL|TOROW|MAP|BYROW|BYCOL|MAKEARRAY)", re.I)
+
+    def _spill_hits(self, ops, sheet, before, more=None):
+        """値を書くセルが、ほかのセルの式が映している範囲（自分の中身が無いのに値が見えるセル）なら、止める文を返す（12/3）。
+        書くと映しが崩れて、映していた表全体が #REF! になる"""
+        try:
+            ent = before.sheet(sheet)
+        except Exception:
+            return ""
+        cells = ent.get("cells") or {}
+        hits = []
+        for o in ops:
+            if o.get("shelf") != "write" or o.get("_new") or (o.get("sheet") and o.get("sheet") != sheet):
+                continue
+            keys = list((o.get("cells") or {}).keys()) if isinstance(o.get("cells"), dict) else []
+            if o.get("range") and o.get("tsv") is not None:
+                keys.append(str(o["range"]))
+            for k in keys:
+                k = re.sub(r"^.*!", "", str(k)).replace("$", "")
+                try:
+                    r1, c1, r2, c2 = parse_a1(k)
+                except Exception:
+                    continue
+                for r in range(r1, min(r2, r1 + 200) + 1):
+                    for c in range(c1, min(c2, c1 + 26) + 1):
+                        cv = cells.get((r, c)) or {}
+                        if cv.get("userEnteredValue"):
+                            continue
+                        shown = cv.get("formattedValue")
+                        if (shown not in (None, "")) or (cv.get("effectiveValue") or {}):
+                            hits.append((r, c))
+        if not hits:
+            return ""
+        r0, c0 = hits[0]
+        if more and not any(self._SPILL_FN_RE.search(str(((cv or {}).get("userEnteredValue") or {}).get("formulaValue") or "")) for cv in cells.values()):
+            try:      # 撃つ前の読みが書くセルだけのとき、映している式の番地を探すために上を読み足す（見つけたときだけの 1 回）
+                cells = dict(more().sheet(sheet).get("cells") or {}, **{})
+            except Exception:
+                pass
+        anchor = None
+        for (r, c), cv in cells.items():
+            fv = str(((cv or {}).get("userEnteredValue") or {}).get("formulaValue") or "")
+            if r <= r0 and c <= c0 and self._SPILL_FN_RE.search(fv):
+                if anchor is None or (r, c) > anchor[0]:
+                    anchor = ((r, c), fv)
+        where = "・".join(a1(r, c, r, c) for r, c in hits[:5]) + (f" ほか {len(hits) - 5} セル" if len(hits) > 5 else "")
+        src = ""
+        if anchor:
+            (ar, ac), fv = anchor
+            refs = sorted(set(m.group(1) or m.group(2) for m in re.finditer(r"'((?:[^']|'')+)'!|([^\s'!(),{};=&+\-*/<>\"]+)!", fv)))
+            src = f"{a1(ar, ac, ar, ac)} の式（{fv[:40]}{'…' if len(fv) > 40 else ''}）が映している値です。" + (
+                f"値を変えるなら元の「{'」「'.join(refs[:2])}」シートを直してください。" if refs else "値を変えるなら、映している式か、式が読んでいる元を直してください。")
+        else:
+            src = "ほかのセルの式が映している値です。値を変えるなら、映している式か、式が読んでいる元を直してください。"
+        return f"{where} は{src}ここに書くと映しが崩れて、映していた表全体が #REF! になります"
+
     # ------------------------------------------------------------ 撃つ
     def try_do(self, st, tgt, ops, tim=None):
         """直接撃てたら res（エンジンの返事と同じ形）を返す。乗らなければ None（エンジンの道へ）"""
@@ -1632,6 +1689,12 @@ class DirectRunner:
                 if now != want:
                     st["direct_last_skip"] = "見出しが覚えた形と違う"
                     return None
+            spill = self._spill_hits(ops, sheet, before, more=lambda: self._get(st, tgt["id"], [f"{q(sheet)}!A1:Z60"]))
+            if spill:
+                out_t = {k: tgt[k] for k in ("id", "name", "kind", "url") if tgt.get(k)}
+                out_t["sheet"] = sheet
+                return {"ok": False, "blocked": True, "spill": True, "target": out_t, "changed": [], "backup": 0, "direct": True,
+                        "error": spill}
             req, undo, changed, touched = self._build(ops, sheet, tb, before)
             already = getattr(self, "_last_already", []) or []
             vals = [r["_values"] for r in req if "_values" in r]
