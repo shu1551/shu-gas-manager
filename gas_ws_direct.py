@@ -30,6 +30,69 @@ _FOOTER_LABEL_RE = re.compile(r"^(合計|総計|小計|税込合計|税抜合計
 
 SHEETS = "https://sheets.googleapis.com/v4/spreadsheets/"
 TOKEN_LIFE = 45 * 60          # GAS の鍵はおよそ 1 時間。余裕を見て 45 分で取り直す
+TOKEN_AHEAD = 15 * 60         # 切れる 15 分前から裏で取り直す（頼みの最中に GAS の起き上がりを待たせない）
+TOKEN_KEEP = 3 * 3600         # 最後に使ってから 3 時間は、切れる前に取り直し続ける
+
+# 鍵は同じプロセスの中で 1 つを分け合う（呼ぶたびに作る DirectRunner や古い st に縛られない）
+_TOK = {"token": "", "until": 0.0, "last_use": 0.0}
+_TOK_LOCK = threading.Lock()
+_KEEPER = {"thread": None}
+
+
+def _fetch_token(mgr):
+    """GAS から鍵をもらい、分け合う鍵を替える。もらった鍵を返す。"""
+    res = mgr._post({"action": "token"})
+    tok = res.get("token") or ""
+    if not tok:
+        raise Skip("鍵がもらえない")
+    with _TOK_LOCK:
+        _TOK["token"], _TOK["until"] = tok, time.time() + TOKEN_LIFE
+    return tok
+
+
+def _keeper_loop(mgr):
+    while True:
+        time.sleep(30)
+        with _TOK_LOCK:
+            now = time.time()
+            if now - _TOK["last_use"] > TOKEN_KEEP:
+                _KEEPER["thread"] = None
+                return
+            due = _TOK["until"] - now < TOKEN_AHEAD
+        if due:
+            try:
+                _fetch_token(mgr)
+            except Exception:
+                pass     # 取れなければ、次の頼みが自分で取り直す（今までと同じ道）
+
+
+def _ensure_keeper(mgr):
+    with _TOK_LOCK:
+        _TOK["last_use"] = time.time()
+        th = _KEEPER["thread"]
+        if th is not None and th.is_alive():
+            return
+        th = threading.Thread(target=_keeper_loop, args=(mgr,), name="direct-token-keeper", daemon=True)
+        _KEEPER["thread"] = th
+    th.start()
+
+
+def prewarm(mgr):
+    """MCP の立ち上がりで、直の道を前に使ったことがある人だけ、鍵を先にもらっておく（エンジンを入れる手は撃たない）。"""
+    try:
+        st = mgr._load()
+        if not st.get("engine_url") or not st.get("direct_token") or st.get("direct_off"):
+            return
+        tk = st["direct_token"]
+        with _TOK_LOCK:
+            if tk.get("token") and tk.get("until", 0) > _TOK["until"]:
+                _TOK["token"], _TOK["until"] = tk["token"], tk["until"]
+            need = _TOK["until"] - time.time() < TOKEN_AHEAD
+        _ensure_keeper(mgr)
+        if need:
+            _fetch_token(mgr)
+    except Exception:
+        pass
 LEDGER_KEEP = 30
 DIRECT_SHELVES = {"format", "format.negred", "font.unify", "bg.clear", "freeze", "unfreeze", "width", "write",
                   "clear.values", "clear.all", "clear.format", "sort", "rows.insert", "cols.insert", "cf.clear",
@@ -230,17 +293,23 @@ class DirectRunner:
     # ------------------------------------------------------------ 鍵・通信
     def _token(self, st, fresh=False):
         tk = st.get("direct_token") or {}
-        if not fresh and tk.get("token") and time.time() < tk.get("until", 0):
-            return tk["token"]
-        res = self.mgr._post({"action": "token"})
+        if not fresh:
+            with _TOK_LOCK:
+                if tk.get("token") and tk.get("until", 0) > _TOK["until"]:
+                    _TOK["token"], _TOK["until"] = tk["token"], tk["until"]     # 前のプロセスが取った鍵を引き継ぐ
+                tok, until = _TOK["token"], _TOK["until"]
+            if tok and time.time() < until:
+                st["direct_token"] = {"token": tok, "until": until}
+                _ensure_keeper(self.mgr)     # 切れる前に裏で取り直す
+                return tok
+        tok = _fetch_token(self.mgr)
         cur = self.mgr._load()     # _post がエンジンを入れ直していたら、その記録を手元の st にも写す（古い st で上書きしない）
         for k in ("engine_sid", "engine_url", "engine_deploy_id", "engine_ver"):
             if k in cur:
                 st[k] = cur[k]
-        tok = res.get("token") or ""
-        if not tok:
-            raise Skip("鍵がもらえない")
-        st["direct_token"] = {"token": tok, "until": time.time() + TOKEN_LIFE}
+        with _TOK_LOCK:
+            st["direct_token"] = {"token": tok, "until": _TOK["until"]}
+        _ensure_keeper(self.mgr)
         return tok
 
     def _call(self, st, method, url, **kw):

@@ -3150,4 +3150,13 @@ if __name__ == "__main__":
             _gwc.repair_local_bindings_if_stale()
         except Exception:
             pass
+        # 直の道の鍵を裏で先にもらう（最初の頼みが GAS の起き上がりを待たない）
+        def _prewarm_direct():
+            try:
+                import gas_workspace as _gw, gas_ws_direct as _gwd
+                _gwd.prewarm(_gw.WorkspaceManager())
+            except Exception:
+                pass
+        import threading as _th
+        _th.Thread(target=_prewarm_direct, name="direct-prewarm", daemon=True).start()
     mcp.run()
