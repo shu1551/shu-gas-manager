@@ -6305,7 +6305,10 @@ class _FakeGasCloud:
                     return _Resp(200, {"scriptId": sid, "files": cloud._with_meta(cloud.files)})
                 if method == "PUT" and url.endswith(f"/projects/{sid}/content"):
                     cloud.counts["content_put"] += 1
-                    req_files = kwargs.get("json", {}).get("files", [])
+                    body = kwargs.get("json")
+                    if body is None and kwargs.get("data"):   # 前もって文字にした送り方（data=）でも読む
+                        body = json.loads(kwargs["data"])
+                    req_files = (body or {}).get("files", [])
                     cloud.epoch += 2.0
                     cloud.files = cloud._copy.deepcopy(req_files)
                     return _Resp(200, {"scriptId": sid, "files": cloud._with_meta(cloud.files)})
