@@ -100,6 +100,7 @@ def test_ask_misses_logging_and_dedupe(tmp_path, monkeypatch):
     )
     mgr = W.WorkspaceManager(state_path=state_p, browser_detect=False)
     monkeypatch.setattr(mgr, "_look", lambda **kw: "")
+    monkeypatch.setattr(mgr, "_post", lambda *a, **kw: {"ok": False, "error": "試験では撃たない"})
 
     res = mgr.do(ask="進捗率が未定未満の行だけフィルタで表示して", target="")
     assert "撃っていません" in res

@@ -79,6 +79,7 @@ PUBLIC_FILES = [
     "ws_exam/phrases_見た目.tsv",
     "ws_exam/phrases_集計.tsv",
     "WORKSPACE.md",
+    "conftest.py",
     "test_gas_offline.py",
     "check_client.py",
     "verify_gas_manager.py",

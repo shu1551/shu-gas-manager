@@ -3422,7 +3422,9 @@ def test_108_3_clone_web_warning_for_anyone_anonymous(mock_client):
     mock_client._put_content = MagicMock()
     mock_client.deploy = MagicMock(return_value={"webAppUrl": "https://script.google.com/test"})
     mock_client.xray = MagicMock(return_value={"markdown_report": "レントゲン正常"})
-    mock_client._fetch_and_bundle = MagicMock(return_value={
+    mock_client._bundle_web_page = MagicMock(return_value={
+        "title": "Test",
+        "url": "https://example.com",
         "server_code": "function doGet(){}",
         "html": "<h1>Test</h1>",
         "total_html_length": 100,
