@@ -10,6 +10,7 @@ gas_ws_direct.py - ws_do の直接の道（エンジンの往復を省いて She
   ・覚えている表の形が今のシートと違えば（見出しの文字が違う）、直接は撃たずエンジンの道へ（エンジンがその場で形を見直す）
 """
 
+import copy
 import hashlib
 import json
 import re
@@ -238,6 +239,10 @@ def _intersects(m, r1, c1, r2, c2):
     return not (m["endRowIndex"] < r1 or m["startRowIndex"] + 1 > r2 or m["endColumnIndex"] < c1 or m["startColumnIndex"] + 1 > c2)
 
 
+def _memo_key(url, params):
+    return ("GET", url, json.dumps(params, ensure_ascii=False, sort_keys=True, default=str))
+
+
 class Snapshot:
     """1 回の GET の読み（シートごとの性質・フィルタ・結合・読んだ範囲のセル）"""
 
@@ -314,8 +319,19 @@ class DirectRunner:
 
     def _call(self, st, method, url, **kw):
         sess = self.mgr.client.session
-        if method != "GET" and isinstance(getattr(self.mgr, "_look_memo", None), dict):
-            self.mgr._look_memo.clear()      # 書いたら、覚えた表の読みは古い
+        if method != "GET":
+            self.mgr._diag_pref = None   # 書いたら、まとめ読みした健診の材料も古い
+        memo = getattr(self.mgr, "_look_memo", None)
+        if method != "GET" and isinstance(memo, dict):
+            memo.clear()      # 書いたら、覚えた表の読みは古い
+        gkey = None
+        if method == "GET" and isinstance(memo, dict):
+            # 同じ頼みの中で同じ範囲を何度も読まない（先撃ち・撃つ前・気づき・前→後が同じ A1:Z60 を読んでいた。
+            # Sheets API は 1 分 60 回までなので、続けて撃つと上限で 30 秒以上待たされていた）
+            gkey = _memo_key(url, kw.get("params"))
+            hit = memo.get(gkey)
+            if hit and time.time() - hit[0] < 20:
+                return copy.deepcopy(hit[1])
         waited, fresh = 0.0, False
         for attempt in range(8):
             h = {"Authorization": "Bearer " + self._token(st, fresh=fresh)}
@@ -337,7 +353,10 @@ class DirectRunner:
                 raise Skip("Sheets API が止められている")
             if r.status_code != 200:
                 raise DirectError(f"HTTP {r.status_code}: {r.text[:200]}")
-            return r.json()
+            data = r.json()
+            if gkey is not None:
+                memo[gkey] = (time.time(), copy.deepcopy(data))
+            return data
         raise DirectError("鍵が通らない")
 
     def _get(self, st, sid, ranges, extra_fields=""):
@@ -2545,10 +2564,50 @@ def snapshot_to_grids(snap, sheet_name, tb=None):
     return v_grid, f_grid, cmap
 
 
+def _diag_payload(resp):
+    snap = Snapshot(resp)
+    out = []
+    for d_sh in resp.get("sheets") or []:
+        nm = (d_sh.get("properties") or {}).get("title") or ""
+        grid_data = (d_sh.get("data") or [{}])[0]
+        row_data = grid_data.get("rowData") or []
+        tb = _find_table_direct(row_data, merges=d_sh.get("merges") or [])
+        v_grid, f_grid, _ = snapshot_to_grids(snap, nm, tb)
+        side = ["フィルタ"] if d_sh.get("basicFilter") else []
+        out.append({"sheet": nm, "table": tb, "values": v_grid, "formulas": f_grid, "side": side})
+    return out
+
+
+def prefetch_book_after(mgr, st, sid, sheet_names, cur_sheet, range_str="A1:Z60"):
+    """撃った後、今のシートの読み（気づき・前→後）とブック健診の読みを 1 回の GET にまとめる。
+    今のシート分は fetch_sheet_snapshot_light と同じ鍵で覚えに入れ、健診は _diag_pref から取る（Sheets API の 1 分 60 回の上限）"""
+    memo = getattr(mgr, "_look_memo", None)
+    names = [n for n in (sheet_names or [])[:15] if n]
+    if not sid or st.get("direct_off") or not isinstance(memo, dict) or not names or cur_sheet not in names:
+        return False
+    try:
+        runner = DirectRunner(mgr)
+        params = [("ranges", f"{q(nm)}!{range_str}") for nm in names] + [("fields", _FULL_FIELDS)]
+        resp = runner._call(st, "GET", SHEETS + sid, params=params)
+        now = time.time()
+        for d_sh in resp.get("sheets") or []:
+            nm = (d_sh.get("properties") or {}).get("title") or ""
+            one = {"spreadsheetId": resp.get("spreadsheetId"), "sheets": [d_sh]}
+            key = _memo_key(SHEETS + sid, [("ranges", f"{q(nm)}!{range_str}"), ("fields", _FULL_FIELDS)])
+            memo[key] = (now, copy.deepcopy(one))
+        mgr._diag_pref = (sid, tuple(names), now, _diag_payload(resp))
+        return True
+    except Exception:
+        return False
+
+
 def fetch_workbook_payload_for_diagnosis(mgr, st, sid, sheet_names=None, range_str="A1:Z60"):
     """全シートの表・値・数式を 1 リクエストで軽量取得し、ブック健診用のペイロードを返す。"""
     if not sid or st.get("direct_off"):
         return []
+    pref = getattr(mgr, "_diag_pref", None)
+    if pref and pref[0] == sid and pref[1] == tuple((sheet_names or [])[:15]) and time.time() - pref[2] < 20:
+        return pref[3]
     try:
         runner = DirectRunner(mgr)
         fields = (
@@ -2563,17 +2622,7 @@ def fetch_workbook_payload_for_diagnosis(mgr, st, sid, sheet_names=None, range_s
         else:
             params.append(("includeGridData", "true"))
         resp = runner._call(st, "GET", SHEETS + sid, params=params)
-        snap = Snapshot(resp)
-        out = []
-        for d_sh in resp.get("sheets") or []:
-            nm = (d_sh.get("properties") or {}).get("title") or ""
-            grid_data = (d_sh.get("data") or [{}])[0]
-            row_data = grid_data.get("rowData") or []
-            tb = _find_table_direct(row_data, merges=d_sh.get("merges") or [])
-            v_grid, f_grid, _ = snapshot_to_grids(snap, nm, tb)
-            side = ["フィルタ"] if d_sh.get("basicFilter") else []
-            out.append({"sheet": nm, "table": tb, "values": v_grid, "formulas": f_grid, "side": side})
-        return out
+        return _diag_payload(resp)
     except Exception:
         return []
 

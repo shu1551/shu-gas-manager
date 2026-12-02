@@ -674,6 +674,7 @@ class WorkspaceManager:
         self._after_light = None
         self._light_seen = None
         self._look_memo = {}      # この呼び出しの中だけの表の読みの覚え（書いたら捨てる）
+        self._diag_pref = None
         try:
             self._switch_sheet(target, sheet)
             tim.lap("シート")
@@ -1553,6 +1554,18 @@ class WorkspaceManager:
         insights = res.get("insights")
         diff_cells = [] if keeps_shape else list(res.get("diff_cells") or [])
         verify = res.get("verify") or {"ok": True, "checks": [], "mismatch": []}
+        if not st2.get("direct_off") and sid_out and sh_for_ins:
+            # この後で健診も読み直すなら、今のシートの読みと 1 回の GET にまとめる
+            _de = (st2.get("book_diagnosis") or {}).get(sid_out) or {}
+            try:
+                import gas_ws_insights as _gwi0
+                _will_diag = (not keeps_shape and res.get("changed")) or _de.get("stale") or (_de and _de.get("ver") != _gwi0.DIAG_VERSION)
+                if _will_diag:
+                    import gas_ws_direct
+                    _names = (self._cached_table(st2, tgt_out) or {}).get("sheets") or []
+                    gas_ws_direct.prefetch_book_after(self, st2, sid_out, _names, sh_for_ins)
+            except Exception:
+                pass
         if not st2.get("direct_off"):
             need_light = (insights is None) or (not keeps_shape and (not res.get("direct") or not diff_cells))
             if need_light:
@@ -1729,7 +1742,8 @@ class WorkspaceManager:
             # 値を書く棚（汚れの直し・電話番号・税込み・式の列・合計）は、先撃ちが読んだ今の表から write＋書式に組み替えて直の道に乗せる
             lowered = None
             lf = getattr(self, "_light_full", None)
-            self._light_seen = lf          # 組み替えなくても、撃つ前の読みに使い回す
+            if lf:
+                self._light_seen = lf      # 組み替えなくても、撃つ前の読みに使い回す（無ければ _prime_before の読みを残す）
             self._light_full = None
             if lf and lf[0] == dt.get("id") and lf[1] == dt.get("sheet"):
                 try:
