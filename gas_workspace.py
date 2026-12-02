@@ -901,6 +901,8 @@ class WorkspaceManager:
                     return self._answer_read_only(ask, target, tgt, kind, tc, tim)
                 if getattr(p, "choices", None):
                     return self._title(tgt) + "\n" + gas_ws_ask.render_unfired(p, self.finder)
+                if gas_ws_ask.NO_SUCH_IN_SHEETS_MSG in (p.reasons or []):
+                    return self._title(tgt) + "\n" + gas_ws_ask.NO_SUCH_IN_SHEETS_MSG + "\n次の手: なし＝撃たずに、このとおり使う人に伝える"
                 gas_ws_ask.log_ask_miss(ask, p, source="mcp", path=self.ask_misses_path)
                 try:
                     st_u = self._load()

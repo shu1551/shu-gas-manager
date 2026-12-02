@@ -2058,10 +2058,13 @@ def build_op(shelf, text, table=None, sheets=None, cur_sheet=""):
             op["items"] = cleaned_items
         if not op.get("items") and not op.get("from") and table and table.get("columns"):
             t_vl = nfkc(text)
-            src_col = None
+            src_col, own_col = None, False
             for nm_vl in sorted([str(c.get("name") or "").strip() for c in table["columns"] if c.get("name")], key=len, reverse=True):
                 if re.search(re.escape(nfkc(nm_vl)) + r"(?:の)?(?:一覧|リスト)", t_vl):
                     src_col = nm_vl
+                    break
+                if re.search(re.escape(nfkc(nm_vl)) + r"(?:の|を)?(?:プルダウン|選択肢)", t_vl):
+                    src_col, own_col = nm_vl, True     # 「顧客名のプルダウン」＝その列に、その列の今の値から選ぶプルダウン（12/2）
                     break
             if not src_col and len(names) == 1 and re.search(r"一覧|リスト", t_vl):
                 src_col = names[0]
@@ -2072,6 +2075,8 @@ def build_op(shelf, text, table=None, sheets=None, cur_sheet=""):
                     op["from"] = src_rg
                     if explicit_range:
                         op["range"] = explicit_range
+                    elif own_col:
+                        op["range"] = src_rg
                     elif op.get("range") == src_rg:
                         op.pop("range", None)
     if shelf["name"] == "validation.clear":
@@ -3198,12 +3203,21 @@ def _early_calc_col(t, table):
     return None
 
 
+NO_SUCH_IN_SHEETS_RE = r"均等割|均等に割り?付|均等配置|均等揃え"
+NO_SUCH_IN_SHEETS_MSG = ("スプレッドシートには均等割付がありません（横の揃えは左・中央・右だけ）。"
+                         "近い形にするなら「中央揃えにして」と頼んでください。")
+
+
 def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope=None):
     cur_sheet = cur_sheet or (sheets[0] if sheets else "")
     p = Plan()
     ask = (ask or "").strip()
     if not ask:
         p.reasons.append("頼みの文が空です")
+        return p
+    if kind in ("", "sheet") and re.search(NO_SUCH_IN_SHEETS_RE, nfkc(ask)):
+        # Google スプレッドシートに無い揃え。AI に回しても split.col や format に化けるだけなので、無いと答える（12/2）
+        p.reasons.append(NO_SUCH_IN_SHEETS_MSG)
         return p
     early = _early_calc_col(nfkc(ask), table) if kind in ("", "sheet") else None
     if early:

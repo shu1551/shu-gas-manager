@@ -2259,6 +2259,36 @@ var ComboPlanner = (function () {
     if (shelf.name === "validation.list") {
       var cleanedValItems = _cleanValidationItemsJs(text, origQuotesList, op.items);
       if (cleanedValItems && cleanedValItems.length) op.items = cleanedValItems;
+      // 「担当者一覧のプルダウン」＝その列の値から選択肢を作る（Python と同じ・12/2）
+      if (!(op.items && op.items.length) && !op.from && table && table.columns && table.columns.length) {
+        var tVl = nfkc(text), srcCol = null, ownCol = false, vlNames = [];
+        for (var vi = 0; vi < table.columns.length; vi++) {
+          var vnm = String((table.columns[vi] && table.columns[vi].name) || "").trim();
+          if (vnm) vlNames.push(vnm);
+        }
+        vlNames.sort(function (x, y) { return y.length - x.length; });
+        for (var vj = 0; vj < vlNames.length; vj++) {
+          var vEsc = nfkc(vlNames[vj]).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          if (new RegExp(vEsc + "(?:の)?(?:一覧|リスト)").test(tVl)) { srcCol = vlNames[vj]; break; }
+          if (new RegExp(vEsc + "(?:の|を)?(?:プルダウン|選択肢)").test(tVl)) { srcCol = vlNames[vj]; ownCol = true; break; }
+        }
+        if (!srcCol && names && names.length === 1 && /一覧|リスト/.test(tVl)) srcCol = names[0];
+        if (srcCol) {
+          var srcL = null;
+          for (var vk = 0; vk < table.columns.length; vk++) {
+            var cv = table.columns[vk] || {};
+            if (String(cv.name || "").trim() === srcCol) { srcL = cv.col || cv.letter || null; break; }
+          }
+          srcL = srcL || _letterOf(table, srcCol);
+          var srcRg = srcL ? _colRange(table, [srcL]) : null;
+          if (srcRg) {
+            op.from = srcRg;
+            if (explicitRange) op.range = explicitRange;
+            else if (ownCol) op.range = srcRg;
+            else if (op.range === srcRg) delete op.range;
+          }
+        }
+      }
     }
     var _COL_TOKEN_STOP_JS = {
       "集計": 1, "合計": 1, "平均": 1, "件数": 1, "人数": 1, "グラフ": 1, "ピボット": 1, "クロス": 1, "シート": 1, "別シート": 1,
@@ -3838,7 +3868,13 @@ var ComboPlanner = (function () {
       p.previewText = _buildPreviewText(p);
       return p;
     }
-    var early = (kind === "" || kind === "sheet") ? _earlyCalcCol(nfkc(askText), table) : null;
+    if ((kind === "" || kind === "sheet") && /均等割|均等に割り?付|均等配置|均等揃え/.test(nfkc(askText))) {
+      // Google スプレッドシートに無い揃え。split.col や format に化けさせず、無いと答える（12/2・Python と同じ）
+      p.reasons.push("スプレッドシートには均等割付がありません（横の揃えは左・中央・右だけ）。近い形にするなら「中央揃えにして」と頼んでください。");
+      p.previewText = _buildPreviewText(p);
+      return p;
+    }
+    var early =(kind === "" || kind === "sheet") ? _earlyCalcCol(nfkc(askText), table) : null;
     if (early) {
       p.ops = [early];
       p.fire = true;

@@ -19,7 +19,15 @@ SHELF['validation.list'] = function (ctx, op) {
     var items = Array.isArray(op.items) ? op.items : [op.items];
     builder.requireValueInList(items, true);
   } else if (op.from) {
-    var fromRg = rangeOf_(ctx.ss, op.from, sh);
+    // 「担当者一覧のプルダウン」＝別の範囲から選ぶ。'シート'!A1:A9 なら そのシート・番地だけなら今のシート（12/2 rangeOf_ が無く落ちていた）
+    var fromStr = String(op.from), fm = fromStr.match(/^(?:'((?:[^']|'')+)'|([^!]+))!(.+)$/), fromRg;
+    if (fm) {
+      var fsh = ctx.ss.getSheetByName((fm[1] || fm[2]).replace(/''/g, "'"));
+      if (!fsh) throw new ArgError('棚「validation.list」の from のシートがありません: ' + fromStr);
+      fromRg = fsh.getRange(fm[3]);
+    } else {
+      fromRg = sh.getRange(fromStr);
+    }
     builder.requireValueInRange(fromRg, true);
   }
   var strict = op.strict === undefined ? true : !!op.strict;
