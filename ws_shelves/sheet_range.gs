@@ -11,7 +11,7 @@
 // 触る: 値
 SHELF['write'] = function (ctx, op) {
   var sh = sheetCtx_(ctx, op), did = [];
-  if (op.cells) Object.keys(op.cells).forEach(function (a) { guardSpill_(sh.getRange(a)); });   // 式の映しに書くなら、何も書く前に止める（12/3）
+  if (op.cells) Object.keys(op.cells).forEach(function (a) { guardSpill_(sh.getRange(a), ctx.ok); });   // 式の映しに書くなら、何も書く前に止める（12/3）
   if (op.cells) Object.keys(op.cells).forEach(function (a) { sh.getRange(a).setValue(op.cells[a]); did.push(a); });
   if (op.tsv !== undefined) {
     need_(op, ['range']);
@@ -20,7 +20,7 @@ SHELF['write'] = function (ctx, op) {
     var nc = Math.max.apply(null, rows.map(function (r) { return r.length; }));
     rows = rows.map(function (r) { while (r.length < nc) r.push(''); return r; });
     var rg = sh.getRange(start.getRow(), start.getColumn(), rows.length, nc);
-    guardSpill_(rg);
+    guardSpill_(rg, ctx.ok);
     rg.setValues(rows); did.push(rg.getA1Notation());
   }
   if (!did.length) throw new ArgError('棚「write」に cells か（range と tsv）が要ります');

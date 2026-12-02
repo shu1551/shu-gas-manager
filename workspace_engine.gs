@@ -1178,7 +1178,9 @@ function runDo_(req, T0) {
     }
     lap_(tm, 'expect');
   }
-  var useBackup = !!file && req.backup !== false;
+  // 札が「控え: なし」の棚（ドライブ・書き出し・一覧）だけの頼みは、戻せる物が無いので台帳にも控え番号にも載せない（12/3）
+  var allNoBk = ops.length > 0 && ops.every(function (op) { var c = CATALOG[op.shelf]; return !DYNAMIC[op.shelf] && c && c.backup && c.backup.length === 1 && c.backup[0] === 'なし'; });
+  var useBackup = !!file && req.backup !== false && !allNoBk;
   var l = null, n = 0;
   if (useBackup) {
     l = ledger_(); l.seq++; n = l.seq;   // 番号は最後の書き込みでまとめて残す（鍵の中なので重ならない。失敗・変更なしでは番号を使い回す）
@@ -1934,7 +1936,9 @@ function actUndo_(req) {
     var sOrig = byId_(file, it.sheets[0].id);
     if (sOrig) outSheet = sOrig.getName();
   }
-  return { ok: true, undone: it.n, backup: n, what: it.what, notes: undoNotes, target: { id: it.id, name: it.name, kind: it.kind, url: file.getUrl(), sheet: outSheet } };
+  var nextIt = null;   // 戻した後に残る、このファイルの一番新しい控え（道具が直の道の控えとどちらを先に戻すか決め直す・12/3）
+  for (var j = l.items.length - 1; j >= 0; j--) { var y = l.items[j]; if (y !== it && !y.undone && !y.isUndo && y.id === it.id) { nextIt = y; break; } }
+  return { ok: true, undone: it.n, backup: n, what: it.what, notes: undoNotes, next_time: nextIt ? nextIt.time : '', target: { id: it.id, name: it.name, kind: it.kind, url: file.getUrl(), sheet: outSheet } };
 }
 
 // ---------------------------------------------------------------- look
@@ -2236,7 +2240,8 @@ function wideRange_(sh, rg) {
 function wideRowCount_(t, n) { return !!t && n > (t.lastData - t.firstData + 1) / 2; }
 // 書く先が、ほかのセルの式（FILTER・ARRAYFORMULA など）が映している範囲なら、ok=True でも止める（12/3・直の道と同じ）。
 // 書くと映しが崩れて、映していた表全体が #REF! になる。映しのセルは「自分の中身が無いのに値が見える」ので API で 1 回だけ見分ける
-var SPILL_FN_RE_ = /^=\s*(?:IFERROR\s*\(\s*)?(?:\{|ARRAYFORMULA|FILTER|QUERY|SORT|SORTN|UNIQUE|IMPORTRANGE|SEQUENCE|FLATTEN|SPLIT|TRANSPOSE|MMULT|VSTACK|HSTACK|CHOOSECOLS|CHOOSEROWS|TOCOL|TOROW|MAP|BYROW|BYCOL|MAKEARRAY)/i;
+// 式のどこかに配列を返す関数・{} があれば映す式の候補（=IF(…,FILTER(…))・=IFNA(FILTER(…))・LET で包んだ式も拾う）
+var SPILL_FN_RE_ = /^=[\s\S]*?(?:\{|\b(?:ARRAYFORMULA|FILTER|QUERY|SORT|SORTN|UNIQUE|IMPORTRANGE|SEQUENCE|FLATTEN|SPLIT|TRANSPOSE|MMULT|VSTACK|HSTACK|CHOOSECOLS|CHOOSEROWS|TOCOL|TOROW|MAP|BYROW|BYCOL|MAKEARRAY|IMPORTDATA|IMPORTHTML|IMPORTXML|GOOGLEFINANCE)\s*\()/i;
 // 空の文字を映すセル（合計の行の空き欄など）は API でも本当の空と同じに返るので、映している式の広がりの中かで見る
 function spillRect_(cell, ar, ac, maxR, maxC) {
   var u = function (r, c) { var x = cell(r, c); return !!(x && x.userEnteredValue); };
@@ -2251,8 +2256,8 @@ function spillRect_(cell, ar, ac, maxR, maxC) {
   }
   return [er, ec];
 }
-function guardSpill_(rg) {
-  if (!rg || rg.getNumRows() * rg.getNumColumns() > 5000 || typeof Sheets === 'undefined' || !Sheets.Spreadsheets) return;
+function guardSpill_(rg, ok) {
+  if (!rg || rg.getNumRows() * rg.getNumColumns() > 500000 || typeof Sheets === 'undefined' || !Sheets.Spreadsheets) return;
   var sh = rg.getSheet(), r0 = rg.getRow(), c0 = rg.getColumn(), br = rg.getLastRow(), bc = rg.getLastColumn();
   // 映しのセルは必ず式の右下にあるので、先に左上の式だけを見る（映す式が無ければ API は撃たない）
   var fs = sh.getRange(1, 1, br, bc).getFormulas(), anchors = [];
@@ -2262,6 +2267,15 @@ function guardSpill_(rg) {
     }
   }
   if (!anchors.length) return;
+  if (!ok) {
+    // 映している式のセルそのものへの上書きは、映しの表ごと消えるので承認（ok）が要る
+    for (var oi = 0; oi < anchors.length; oi++) {
+      var oa = anchors[oi];
+      if (oa[0] >= r0 && oa[0] <= br && oa[1] >= c0 && oa[1] <= bc)
+        throw new Blocked("'" + sh.getName() + "'!" + a1_(oa[0], oa[1]) + ' は映している式のセルです（' + oa[2].slice(0, 40) + (oa[2].length > 40 ? '…' : '') +
+          '）。上書きすると、映していた表ごと消えます。消してよいなら、その承認の言葉（「上書きしてよい」）を添えて ok=True で撃ち直してください');
+    }
+  }
   var minR = Math.min.apply(null, anchors.map(function (a) { return a[0]; })), minC = Math.min.apply(null, anchors.map(function (a) { return a[1]; }));
   var maxR = Math.min(Math.max(br, sh.getLastRow()), minR + 2000), maxC = Math.min(Math.max(bc, sh.getLastColumn()), minC + 60);
   var a1q = "'" + sh.getName().replace(/'/g, "''") + "'!" + a1_(minR, minC) + ':' + a1_(maxR, maxC);
@@ -2324,7 +2338,7 @@ function spillText_(where, anchor) {
   return where + ' は' + src + 'ここに書くと映しが崩れて、映していた表全体が #REF! になります';
 }
 function guardOverwrite_(ctx, rg, msg) {
-  guardSpill_(rg);
+  guardSpill_(rg, ctx.ok);
   if (ctx.ok) return;
   var vals = rg.getValues(), forms = rg.getFormulas();
   var r0 = rg.getRow(), c0 = rg.getColumn();

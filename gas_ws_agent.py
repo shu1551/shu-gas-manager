@@ -34,7 +34,8 @@ AI_TIMEOUT = 180
 OUT_CAP = 3500
 
 APPROVAL_RE = re.compile(r"消してよい|消していい|削除してよい|削除していい|置き換えてよい|置き換えていい|上書きしてよい|上書きしていい|"
-                         r"消して|削除して|取り除いて|クリアして")
+                         r"消して|削除して|取り除いて|クリアして|"
+                         r"(?:上書き|消|削除|置き換え|変更|書き換え)して(?:も)?(?:OK|ok|ＯＫ|オーケー|大丈夫|構いません|かまいません|問題ありません))")
 _LONG_FORMULA_RE = re.compile(r"\{=([^}\n]{101,})\}")
 
 
@@ -589,6 +590,12 @@ class Agent:
                         and not ask_human
                     )
                     if parsed.get("done") or auto_done:
+                        if outs and not all_ok and any("映していた表全体が #REF!" in o for o in outs):
+                            # 式の映しで止めた＝承認の話ではない（ok=True でも撃たない）。止めた文をそのまま返す（12/3）
+                            parsed["done"] = True
+                            report = str(parsed.get("report") or "").strip() or next(
+                                (ln for o in outs for ln in str(o).splitlines() if ln.startswith("止めました:")), "式の映しの範囲なので書かずに止めました。")
+                            break
                         if outs and not all_ok and not approved and all("止めました" in o for o in outs):
                             parsed["done"] = True
                             if not ask_human:

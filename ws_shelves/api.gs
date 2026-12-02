@@ -47,11 +47,18 @@ function apiScan_(reqs) {
     var t = ks[0], spec = API_TYPES[t];
     if (!spec) { bad.push((i + 1) + ' 番目の型「' + t + '」は表にありません（許す型: ' + Object.keys(API_TYPES).sort().join('・') + '）'); return; }
     if (types.indexOf(t) < 0) types.push(t);
-    if (spec.danger) danger.push(t);
     var fields = String((r[t] || {}).fields || '');
+    // この形なら消す型（値を空で上書き・全シートの置き換え・空への置き換え）＝ ok が要る（12/3）
+    var dIf = (spec.dangerIf || []).some(function (d) {
+      if (d.fields) return d.fields.some(function (f) { return fields.indexOf(f) >= 0; });
+      if (d.empty) { var ev = apiDig_(r[t], d.empty); return ev === undefined || ev === null || ev === ''; }
+      if (d.when) return Object.keys(d.when).every(function (k) { return apiDig_(r[t], k) === d.when[k]; });
+      return false;
+    });
+    if (spec.danger || dIf) danger.push(t);
     (spec.deny || []).forEach(function (d) {
       var ok = true; Object.keys(d.when || {}).forEach(function (k) { if (apiDig_(r[t], k) !== d.when[k]) ok = false; });
-      if (ok && d.fields.some(function (f) { return fields.indexOf(f) >= 0; })) bad.push((i + 1) + ' 番目の「' + t + '」の fields「' + fields + '」は ws_undo で戻らない物を含むので断ります');
+      if (ok && (fields.indexOf('*') >= 0 || d.fields.some(function (f) { return fields.indexOf(f) >= 0; }))) bad.push((i + 1) + ' 番目の「' + t + '」の fields「' + fields + '」は ws_undo で戻らない物を含むので断ります');   // 「*」は断る欄を全部含む
     });
   });
   return { bad: bad, danger: danger, types: types };

@@ -2155,7 +2155,9 @@ var ComboPlanner = (function () {
           // 頼みに該当動作の語が無い任意列引数（at / renumber / number 等）には流さない
         } else if (shelf.name === "calc.col" && k === "at") {
           // calc.col の at は専用解析で決める
-        } else if (shelf.name === "seiri" && !/列|欄/.test(nfkc(text))) {
+        } else if (shelf.name === "seiri" && !/列|欄/.test(nfkc(text)) &&
+                   !(colPool.length && nfkc(text).trim().indexOf(nfkc(String(colPool[0])) + "の") === 0)) {
+          // 「備考の前後の空白を取って」のように列名＋「の」で始まるときは、その列だけ（Python と同じ・12/3）
           // 全体掃除では「〇〇の表」等で単一列に絞らない
         } else if (colPool.length && !(anyList.indexOf(k) >= 0 && hasAnyFilled())) {
           av = colPool.shift();
@@ -2269,6 +2271,23 @@ var ComboPlanner = (function () {
         if (/(?:^|[\s、,])(?:中央|真ん中)(?:に|へ|にして)?$/.test(tAl)) op.align = "center";
         else if (/(?:^|[\s、,])右(?:に|へ|にして)?$/.test(tAl)) op.align = "right";
         else if (/(?:^|[\s、,])左(?:に|へ|にして)?$/.test(tAl)) op.align = "left";
+      }
+    }
+    if (shelf.name === "calc.tax") {
+      // 税率・税込か税抜か・元の金額の列を埋める（Python と同じ・12/3）
+      var tTax = nfkc(text), mRt = /([0-9]+(?:\.[0-9]+)?)\s*%/.exec(tTax);
+      if (mRt) op.rate = parseFloat(mRt[1]);
+      if (!_hasOwn(op, "mode")) op.mode = /税抜|本体価格|税抜き/.test(tTax) ? "out" : (/税額|消費税額|消費税だけ/.test(tTax) ? "tax" : "in");
+      if (!_hasOwn(op, "col") && table && table.columns && table.columns.length) {
+        var amtC = table.columns.filter(function (cx) { return cx && cx.number && /金額|売上|価格|代金|小計|単価|費用/.test(String(cx.name || "")); }).map(function (cx) { return cx.name; });
+        if (amtC.length === 1) op.col = amtC[0];
+        else if (amtC.length >= 2) {
+          var prefA = amtC.filter(function (cn) { return cn.indexOf("金額") >= 0 || cn.indexOf("売上") >= 0; });
+          op.col = prefA.length ? prefA[0] : amtC[amtC.length - 1];
+        } else {
+          var fbT = _singleNumericFallbackJs(table);
+          if (fbT) op.col = fbT;
+        }
       }
     }
     if (shelf.name === "validation.list") {
@@ -3851,7 +3870,7 @@ var ComboPlanner = (function () {
         for (var i5 = 0; i5 < cols.length; i5++) { if (cols[i5] && (c5.indexOf(cols[i5]) >= 0 || cols[i5].indexOf(c5) >= 0)) { hit5 = cols[i5]; break; } }
         c5 = hit5;
       }
-      if (c5) return { shelf: "seiri", col: c5, halfwidth: true, trim: false, numbers: false, dates: false, tidy: false };
+      if (c5) return { shelf: "seiri", col: c5, halfwidth: true, trim: false, numbers: false, dates: false, tidy: false, ok: true };
     }
     if (/消化率|達成率|執行率/.test(t) && /列|足して|追加|作って|出して/.test(t)) {
       var act6 = null, bud6 = null, tot6 = null;
@@ -3935,7 +3954,9 @@ var ComboPlanner = (function () {
     var cl = [];
     for (var rci0 = 0; rci0 < rawCl.length; rci0++) {
       var rc0 = rawCl[rci0];
-      var mTs = /合計(?:行)?と(平均|最大値?|最小値?)(?:の?行)?/.exec(rc0);
+      // 「上書きしてOKです」のような承認だけの節は手にしない（Python と同じ・12/3）
+      if (rawCl.length > 1 && /^(?:(?:(?:上書き|消|削除|置き換え|変更|書き換え)(?:して|しても|するのは|で)?)?(?:OK|ok|オーケー|よい|良い|いい|構いません|かまいません|大丈夫|問題ありません|問題ない)(?:です|だよ|ですよ|でお願いします)?[。!！]*|(?:はい|お願いします)[。!！]*)$/.test(nfkc(rc0).trim())) continue;
+      var mTs =/合計(?:行)?と(平均|最大値?|最小値?)(?:の?行)?/.exec(rc0);
       if (mTs && /一番下|表の下|下に|行を?(?:足|追加|入れ)|足して|追加して|入れて/.test(rc0) && !/ごと|別に|別シート|小計/.test(rc0)) {
         cl.push(rc0.replace(mTs[0], "合計行"));
         cl.push(rc0.replace(mTs[0], mTs[1] + "の行"));
@@ -3972,9 +3993,14 @@ var ComboPlanner = (function () {
           }
         }
       }
-      var mCellSet = /(?<![A-Za-z0-9_])([A-Z]{1,3}[0-9]+)\s*を\s*([^\s、。]+?)\s*に(?:して|変えて|書き換えて|直して)/.exec(nfkc(c));
-      if (mCellSet && kind !== "doc") {
-        var cA1 = mCellSet[1], cVal = mCellSet[2];
+      // 「C5を「試験 花子」にして」＝かぎかっこの中は空白ごと値（かっこは書かない）。書式語・色名は書く値にしない（Python と同じ・12/3）
+      var mCellSet = /(?<![A-Za-z0-9_:])([A-Z]{1,3}[0-9]+)\s*を\s*(?:[「『"]([^」』"]+)[」』"]|([^\s、。「『]+?))\s*に(?:して|変えて|書き換えて|直して|上書きして|変更して|入れ替えて)/.exec(nfkc(c));
+      var cValQ = mCellSet ? (mCellSet[2] !== undefined ? mCellSet[2] : mCellSet[3]) : "";
+      var cFmtOrColor = !!mCellSet && mCellSet[2] === undefined && (
+        (_colorHits(cValQ) || []).length > 0
+        || /^(?:(?:中央|左|右)(?:揃え|寄せ)?|太字|斜体|赤字|折り返し|結合|解除|削除|消去|クリア)$/.test(cValQ));
+      if (mCellSet && kind !== "doc" && !cFmtOrColor) {
+        var cA1 = mCellSet[1], cVal = cValQ;
         var wOp = { shelf: "write", cells: {} };
         wOp.cells[cA1] = /^-?[0-9]+$/.test(cVal) ? parseInt(cVal, 10) : cVal;
         if (curSheet) wOp.sheet = curSheet;
@@ -4146,6 +4172,8 @@ var ComboPlanner = (function () {
           ensureBoost("dedupe");
         } else if (hasRowDelCond) {
           ensureBoost("filter.delete");
+        } else if (_rowsOf(c).length && /消(?!費)|削除|取り除/.test(nfkc(c)) && !/色|書式|罫線|フィルタ|フィルター|メモ|コメント|リンク|プルダウン|入力規則|重複|ダブ|空行|空白行/.test(_maskColNamesJs(c, table)) && _byName["rows.delete"]) {
+          ensureBoost("rows.delete");     // 「3行目を削除して」（Python と同じ・12/3）
         } else if (hasColsDelCue) {
           ensureBoost("cols.delete");
         } else if ((/(?:なら|であれば).*(?:そうでなければ|そうでなく|それ以外|さもなくば|そうでない場合|でなければ).*(?:列|欄)/.test(c) || /IF文|条件分岐|判定列/i.test(c)) && _byName["calc.if"]) {
@@ -4156,6 +4184,11 @@ var ComboPlanner = (function () {
           ensureBoost("date.parts");
         } else if (hasRowCfCue) {
           ensureBoost("cf.add");
+        } else if (/マイナス|負の(?:値|数)/.test(c) && /赤字|赤く|赤色/.test(c) && !/の行|行を|行全体/.test(c) && _byName["format.negred"]) {
+          ensureBoost("format.negred");
+        } else if (/消費税|税込|税抜|税額|税率\s*[0-9]+/.test(nfkc(c)) && /列|欄|足[しす]|追加|作[っる]|計算|出し/.test(nfkc(c)) &&
+                   !/消(?!費)|削除|別シート|ごと|別に|グラフ|ソート|並べ|[0-9.]+\s*倍|[×*]/.test(nfkc(c)) && _byName["calc.tax"]) {
+          ensureBoost("calc.tax");        // 「税込の列を足して」（Python と同じ・12/3）。「1.1倍の税込単価」は式の列（calc.col）
         } else if (hasChartCue) {
           ensureBoost("chart.new");
         } else if (hasFilterWhereCue) {

@@ -1085,7 +1085,10 @@ def _resolve_active_sheet_id(wait_ext_sec=2.0):
 
                 def _origin_ok(self):
                     o = str(self.headers.get("Origin") or "").strip()
-                    return (not o) or o == f"chrome-extension://{EXT_FIXED_ID}" or o == "https://docs.google.com"
+                    if o:
+                        return o == f"chrome-extension://{EXT_FIXED_ID}" or o == "https://docs.google.com"
+                    # Origin なしでもブラウザ発（<img src=…> 等）は Sec-Fetch-Site で見分けて断る（新しい受け手と同じ・12/3）
+                    return str(self.headers.get("Sec-Fetch-Site") or "").strip().lower() in ("", "none")
 
                 def do_OPTIONS(self):
                     if not self._origin_ok():

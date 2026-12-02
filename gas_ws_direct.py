@@ -1589,7 +1589,8 @@ class DirectRunner:
         return out
 
     # ------------------------------------------------------------ 式の映し（FILTER・ARRAYFORMULA など）
-    _SPILL_FN_RE = re.compile(r"^=\s*(?:IFERROR\s*\(\s*)?(?:\{|ARRAYFORMULA|FILTER|QUERY|SORT|SORTN|UNIQUE|IMPORTRANGE|SEQUENCE|FLATTEN|SPLIT|TRANSPOSE|MMULT|VSTACK|HSTACK|CHOOSECOLS|CHOOSEROWS|TOCOL|TOROW|MAP|BYROW|BYCOL|MAKEARRAY)", re.I)
+    # 式のどこかに配列を返す関数・{} があれば映す式の候補（=IF(…,FILTER(…))・=IFNA(FILTER(…))・LET で包んだ式も拾う・12/3）
+    _SPILL_FN_RE = re.compile(r"^=.*?(?:\{|\b(?:ARRAYFORMULA|FILTER|QUERY|SORT|SORTN|UNIQUE|IMPORTRANGE|SEQUENCE|FLATTEN|SPLIT|TRANSPOSE|MMULT|VSTACK|HSTACK|CHOOSECOLS|CHOOSEROWS|TOCOL|TOROW|MAP|BYROW|BYCOL|MAKEARRAY|IMPORTDATA|IMPORTHTML|IMPORTXML|GOOGLEFINANCE)\s*\()", re.I | re.S)
 
     @staticmethod
     def _spill_rect(cells, ar, ac, max_r=None, max_c=None):
@@ -1618,47 +1619,69 @@ class DirectRunner:
 
     def _spill_hits(self, ops, sheet, before, more=None):
         """値を書くセルが、ほかのセルの式が映している範囲（自分の中身が無いのに値が見えるセル）なら、止める文を返す（12/3）。
-        書くと映しが崩れて、映していた表全体が #REF! になる"""
-        try:
-            ent = before.sheet(sheet)
-        except Exception:
-            return ""
-        cells = ent.get("cells") or {}
-        hits, empties = [], []
+        書くと映しが崩れて、映していた表全体が #REF! になる。別のシートを名指しした手も、そのシートで見る。
+        映している式のセルそのものへの上書き（映しの表ごと消える）は、承認（ok）が無ければ止める"""
+        self._spill_watch = []
+        targets = {}
         for o in ops:
-            if o.get("shelf") != "write" or o.get("_new") or (o.get("sheet") and o.get("sheet") != sheet):
+            if o.get("shelf") != "write" or o.get("_new"):
                 continue
+            sh_o = o.get("sheet") or sheet
             keys = list((o.get("cells") or {}).keys()) if isinstance(o.get("cells"), dict) else []
             if o.get("range") and o.get("tsv") is not None:
                 keys.append(str(o["range"]))
             for k in keys:
-                k = re.sub(r"^.*!", "", str(k)).replace("$", "")
+                mk = re.fullmatch(r"(?:'((?:[^']|'')+)'|([^!]+))!(.+)", str(k))
+                sh_k = (mk.group(1) or mk.group(2)).replace("''", "'") if mk else sh_o
+                k = (mk.group(3) if mk else str(k)).replace("$", "")
                 try:
                     r1, c1, r2, c2 = parse_a1(k)
                 except Exception:
                     continue
-                for r in range(r1, min(r2, r1 + 200) + 1):
-                    for c in range(c1, min(c2, c1 + 26) + 1):
-                        cv = cells.get((r, c)) or {}
-                        if cv.get("userEnteredValue"):
-                            continue
-                        shown = cv.get("formattedValue")
-                        if (shown not in (None, "")) or (cv.get("effectiveValue") or {}):
-                            hits.append((r, c))
-                        else:
-                            empties.append((r, c))     # 空に見えるセル＝本当の空か、空の文字の映し（API では見分けられない）
-        if not hits and not empties:
+                targets.setdefault(sh_k, []).append((r1, c1, min(r2, r1 + 5000), min(c2, c1 + 100), bool(o.get("ok"))))
+        for sh_t, rects in targets.items():
+            msg = self._spill_hits_sheet(sh_t, rects, before, more if sh_t == sheet else None, sheet_more=(sh_t != sheet))
+            if msg:
+                return msg
+        return ""
+
+    def _spill_hits_sheet(self, sh_t, rects, before, more=None, sheet_more=False):
+        is_f = lambda cv: bool(self._SPILL_FN_RE.search(str(((cv or {}).get("userEnteredValue") or {}).get("formulaValue") or "")))
+        try:
+            cells = before.sheet(sh_t).get("cells") or {}
+        except Exception:
+            cells = {}
+        hits, empties, anchor_over = [], [], []
+        for r1, c1, r2, c2, ok_op in rects:
+            for r in range(r1, r2 + 1):
+                for c in range(c1, c2 + 1):
+                    cv = cells.get((r, c)) or {}
+                    if cv.get("userEnteredValue"):
+                        if is_f(cv) and not (ok_op or getattr(self, "ok", False)):
+                            anchor_over.append((r, c))      # 映している式のセルそのものへの上書き
+                        continue
+                    shown = cv.get("formattedValue")
+                    if (shown not in (None, "")) or (cv.get("effectiveValue") or {}):
+                        hits.append((r, c))
+                    else:
+                        empties.append((r, c))     # 空に見えるセル＝本当の空か、空の文字の映し（API では見分けられない）
+        if not hits and not empties and not anchor_over:
             return ""
-        has_anchor = lambda cs: any(self._SPILL_FN_RE.search(str(((cv or {}).get("userEnteredValue") or {}).get("formulaValue") or "")) for cv in cs.values())
-        if more and not has_anchor(cells):
+        if (more or sheet_more) and not any(is_f(cv) for cv in cells.values()):
             try:      # 撃つ前の読みが書くセルだけのとき、映している式を探すために上を読み足す（同じ呼び出しで読んだ表があれば使い回す）
-                cells = dict(more().sheet(sheet).get("cells") or {})
+                snap = more() if more else self._get(self._st_cur, self._tgt_cur["id"], [f"{q(sh_t)}!A1:Z60"])
+                cells = dict(snap.sheet(sh_t).get("cells") or {})
             except Exception:
                 pass
         anchors = sorted(((r, c), str(((cv or {}).get("userEnteredValue") or {}).get("formulaValue") or ""))
-                         for (r, c), cv in cells.items()
-                         if self._SPILL_FN_RE.search(str(((cv or {}).get("userEnteredValue") or {}).get("formulaValue") or "")))
-        self._spill_watch = []
+                         for (r, c), cv in cells.items() if is_f(cv))
+        if anchor_over:
+            (ar, ac) = anchor_over[0]
+            fv = next((f for (rr, cc), f in anchors if (rr, cc) == (ar, ac)), "")
+            er, ec = self._spill_rect(cells, ar, ac)
+            span = a1(ar, ac, er, ec)
+            return (f"{q(sh_t)}!{a1(ar, ac, ar, ac)} は映している式のセルです（{fv[:40]}{'…' if len(fv) > 40 else ''}）。"
+                    f"上書きすると、映していた {span} の表ごと消えます。消してよいなら、その承認の言葉（「上書きしてよい」）を添えて ok=True で撃ち直してください")
         if empties and anchors:
             # 空の文字の映し（合計の行の空き欄など）は、映している式の広がりの中かで見る
             for (ar, ac), fv in anchors:
@@ -1669,8 +1692,8 @@ class DirectRunner:
                     elif (ac <= c <= ec and r > er) or (ar <= r <= er and c > ec):
                         # 見えている広がりのすぐ外（最後の行・列が空の文字の映しかもしれない）＝書いた後に式が #REF! に変わらないかを見る
                         was = bool(((cells.get((ar, ac)) or {}).get("effectiveValue") or {}).get("errorValue"))
-                        if (ar, ac, fv) not in [(w[0], w[1], w[3]) for w in self._spill_watch]:
-                            self._spill_watch.append((ar, ac, was, fv))
+                        if not any(w[:3] == (sh_t, ar, ac) for w in self._spill_watch):
+                            self._spill_watch.append((sh_t, ar, ac, was, fv))
         if not hits:
             return ""
         hits = sorted(set(hits))
@@ -1681,7 +1704,7 @@ class DirectRunner:
                 if anchor is None or (r, c) > anchor[0]:
                     anchor = ((r, c), fv)
         where = "・".join(a1(r, c, r, c) for r, c in hits[:5]) + (f" ほか {len(hits) - 5} セル" if len(hits) > 5 else "")
-        return self._spill_text(where, anchor)
+        return self._spill_text(where if sh_t == getattr(self, "_sheet_cur", sh_t) else f"{q(sh_t)}!{where}", anchor)
 
     @staticmethod
     def _spill_text(where, anchor):
@@ -1743,12 +1766,14 @@ class DirectRunner:
                 if lf_s and lf_s[0] == tgt.get("id") and lf_s[1] == sheet:
                     return lf_s[2]["snap"]
                 return self._get(st, tgt["id"], [f"{q(sheet)}!A1:Z60"])
+            self._st_cur, self._tgt_cur, self._sheet_cur = st, tgt, sheet
             spill = self._spill_hits(ops, sheet, before, more=_more_spill)
             if spill:
                 out_t = {k: tgt[k] for k in ("id", "name", "kind", "url") if tgt.get(k)}
                 out_t["sheet"] = sheet
-                return {"ok": False, "blocked": True, "spill": True, "target": out_t, "changed": [], "backup": 0, "direct": True,
-                        "error": spill}
+                # 映している式のセルそのものへの上書きは、承認があれば撃てる普通の止め。映しの中へは ok=True でも撃たない
+                return {"ok": False, "blocked": True, "spill": "映している式のセルです" not in spill, "needs_ok": "映している式のセルです" in spill,
+                        "target": out_t, "changed": [], "backup": 0, "direct": True, "error": spill}
             req, undo, changed, touched = self._build(ops, sheet, tb, before)
             already = getattr(self, "_last_already", []) or []
             vals = [r["_values"] for r in req if "_values" in r]
@@ -1807,14 +1832,13 @@ class DirectRunner:
             _lc = max([col_num(tb["last_col"])] + [c2 for s, r1, c1, r2, c2 in touched if r1 and s == sheet])
             after_ranges = sorted(set(after_ranges) | {f"{q(sheet)}!A1:{col_letter(_lc)}{_end}"})
         writes = any(o.get("shelf") in ("write", "clear.values", "clear.all", "sort", "rows.insert", "cols.insert", "checkbox.toggle") for o in ops)
-        watch = [w for w in (getattr(self, "_spill_watch", None) or []) if not w[2]]
+        watch = [w for w in (getattr(self, "_spill_watch", None) or []) if not w[3]]
         self._spill_watch = []
         if watch and writes:
             # 見えている映しのすぐ外に書いた → 映している式が #REF!（映しを広げられない）に変わっていたら、すぐ戻して止める（12/3）
             try:
-                chk = self._get(st, tgt["id"], [f"{q(sheet)}!{a1(w[0], w[1], w[0], w[1])}" for w in watch])
-                ent_c = chk.sheet(sheet).get("cells") or {}
-                broke = [w for w in watch if ((ent_c.get((w[0], w[1])) or {}).get("effectiveValue") or {}).get("errorValue")]
+                chk = self._get(st, tgt["id"], [f"{q(w[0])}!{a1(w[1], w[2], w[1], w[2])}" for w in watch])
+                broke = [w for w in watch if (((chk.sheet(w[0]).get("cells") or {}).get((w[1], w[2])) or {}).get("effectiveValue") or {}).get("errorValue")]
             except Exception:
                 broke = []
             if broke:
@@ -1823,7 +1847,7 @@ class DirectRunner:
                 out_t["sheet"] = sheet
                 where = "・".join(sorted({a1(r1, c1, r2, c2) for s_, r1, c1, r2, c2 in touched if r1 and s_ == sheet}))[:60] or "書いた所"
                 return {"ok": False, "blocked": True, "spill": True, "target": out_t, "changed": [], "backup": 0, "direct": True,
-                        "error": self._spill_text(where, ((broke[0][0], broke[0][1]), broke[0][3])) + "（書いた直後に式が #REF! になったので、すぐ元に戻しました）"}
+                        "error": self._spill_text(where, ((broke[0][1], broke[0][2]), broke[0][4])) + "（書いた直後に式が #REF! になったので、すぐ元に戻しました）"}
         after, fp = None, None
         if writes:     # 値を書いたときは、新しいエラーを返事に入れるので、ここで読み直す
             try:
@@ -1842,7 +1866,7 @@ class DirectRunner:
         news = [f"{k} {v}" for k, v in e1.items() if k not in e0]
         if news:
             notes.append("新しいエラー: " + "・".join(news[:5]) + (f" ほか {len(news) - 5} 件" if len(news) > 5 else ""))
-        led.append({"n": n, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "id": tgt["id"], "name": tgt.get("name", ""),
+        led.append({"n": n, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ts": time.time(), "id": tgt["id"], "name": tgt.get("name", ""),
                     "sheet": sheet, "what": " ／ ".join(changed)[:120], "undo": undo, "touched": touched,
                     "fp": fp, "ranges": after_ranges, "shape": any(o.get("shelf") in ("write", "clear.values", "clear.all", "sort", "rows.insert", "cols.insert", "sheet.rename") for o in ops)})
         del led[:-LEDGER_KEEP]

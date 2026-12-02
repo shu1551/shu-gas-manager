@@ -39,6 +39,78 @@ CATALOG = gas_ws_catalog.load(SHELF_DIR)
 SHELVES = CATALOG.specs()
 
 
+_STATE_TLOCK = threading.RLock()
+
+
+class _state_file_lock:
+    """別プロセス（受け手・MCP サーバー）と状態ファイルを同時に書かないためのロックのファイル。10 秒より古いロックは捨てる"""
+
+    def __init__(self, path):
+        self.lock = Path(str(path) + ".lock")
+        self.fd = None
+
+    def __enter__(self):
+        t0 = time.time()
+        while True:
+            try:
+                self.fd = os.open(str(self.lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - self.lock.stat().st_mtime > 10:
+                        self.lock.unlink()
+                        continue
+                except OSError:
+                    pass
+                if time.time() - t0 > 5:
+                    return self          # 待ちすぎたら掛けずに書く（止まらない方を取る）
+                time.sleep(0.02)
+            except OSError:
+                return self
+
+    def __exit__(self, *a):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+                self.lock.unlink()
+            except OSError:
+                pass
+        return False
+
+
+def _merge_state(st, disk):
+    """書く直前のファイル（disk）にあって手元（st）に無い、直の道の控えと健診を混ぜる（後から書いた方が控えを消さない）"""
+    try:
+        mine = st.get("direct_ledger")
+        theirs = disk.get("direct_ledger") or []
+        if isinstance(mine, list) and theirs:
+            by_n = {x.get("n"): x for x in mine if isinstance(x, dict)}
+            floor = min(by_n) if by_n else 0
+            for x in theirs:
+                n = x.get("n") if isinstance(x, dict) else None
+                if n is None:
+                    continue
+                if n in by_n:
+                    if x.get("undone"):
+                        by_n[n]["undone"] = True
+                elif n > floor or not by_n:
+                    by_n[n] = x
+            st["direct_ledger"] = [by_n[k] for k in sorted(by_n)]
+        elif mine is None and theirs:
+            st["direct_ledger"] = theirs
+        bd_m, bd_d = st.get("book_diagnosis"), disk.get("book_diagnosis") or {}
+        if isinstance(bd_d, dict) and bd_d:
+            if not isinstance(bd_m, dict):
+                st["book_diagnosis"] = dict(bd_d)
+            else:
+                for sid, ent in bd_d.items():
+                    cur = bd_m.get(sid)
+                    if cur is None or (isinstance(ent, dict) and isinstance(cur, dict) and (ent.get("ts") or 0) > (cur.get("ts") or 0) and not cur.get("stale")):
+                        bd_m[sid] = ent
+    except Exception:
+        pass
+
+
 class WorkspaceError(Exception):
     """利用者（AI）に日本語でそのまま返す種類のエラー"""
 
@@ -207,15 +279,32 @@ class WorkspaceManager:
         return {}
 
     def _save(self, st):
-        raw = json.dumps(st, ensure_ascii=False, separators=(",", ":"))
-        tmp = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
-        tmp.write_text(raw, encoding="utf-8")
-        tmp.replace(self.state_path)
-        try:
-            st_stat = self.state_path.stat()
-            self._state_cache = ((st_stat.st_mtime_ns, st_stat.st_size), raw)
-        except Exception:
-            self._state_cache = None
+        """状態を書く。裏の健診スレッド・受け手（別プロセス）と同時に書いても、直の道の控え（#D）と健診を消さない（12/3）:
+        書く間はロック（同じプロセスはスレッドのロック・別プロセスはロックのファイル）、書く直前に今のファイルを読み直して混ぜる、
+        一時ファイルはプロセス・スレッドごとに別の名前"""
+        with _STATE_TLOCK, _state_file_lock(self.state_path):
+            try:
+                disk = json.loads(self.state_path.read_text(encoding="utf-8"))
+            except Exception:
+                disk = None
+            if isinstance(disk, dict):
+                _merge_state(st, disk)
+            raw = json.dumps(st, ensure_ascii=False, separators=(",", ":"))
+            tmp = self.state_path.with_name(f"{self.state_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(raw, encoding="utf-8")
+            for i in range(20):
+                try:
+                    tmp.replace(self.state_path)
+                    break
+                except PermissionError:      # Windows で読み手が掴んでいる間は置き換えられない
+                    if i == 19:
+                        raise
+                    time.sleep(0.05)
+            try:
+                st_stat = self.state_path.stat()
+                self._state_cache = ((st_stat.st_mtime_ns, st_stat.st_size), raw)
+            except Exception:
+                self._state_cache = None
 
     # ------------------------------------------------------------ エンジン
     def engine_version(self):
@@ -1915,7 +2004,9 @@ class WorkspaceManager:
                                                       light_of=_light_of, ok=bool(ok))
                 except Exception:
                     lowered = None
-            dres = gas_ws_direct.DirectRunner(self).try_do(st, dt, lowered[0] if lowered else remote_ops, tim)
+            _dr = gas_ws_direct.DirectRunner(self)
+            _dr.ok = bool(ok)      # 映している式のセルへの上書きは承認（ok）で通す
+            dres = _dr.try_do(st, dt, lowered[0] if lowered else remote_ops, tim)
             if dres is not None and lowered and lowered[1]:
                 dres["changed"] = lowered[1]
                 dres["notes"] = list(dres.get("notes") or []) + list(getattr(gas_ws_direct.lower_ops, "last_notes", []) or [])
@@ -1972,6 +2063,7 @@ class WorkspaceManager:
             tid = (res.get("created") or res.get("target") or {}).get("id")
             if tid:
                 st.setdefault("engine_last", {})[tid] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                st.setdefault("engine_last_ts", {})[tid] = time.time()   # 同じ秒の直しも前後が分かるように（12/3）
         return st, res, key
 
     def _finish_do(self, st, res, key):
@@ -2308,7 +2400,7 @@ class WorkspaceManager:
     def format_look(res):
         t = res["target"]
         lines = [WorkspaceManager._title(t), "URL: " + t.get("url", "")]
-        if t["kind"] == "sheet":
+        if t.get("kind", "sheet" if res.get("sheets") is not None else "") == "sheet":
             lines.append("シート: " + "、".join(f"{s['name']}（{s['rows']}行×{s['cols']}列）" for s in res.get("sheets", [])))
             tb = res.get("table")
             if tb:
@@ -2367,7 +2459,8 @@ class WorkspaceManager:
                 return f"戻せませんでした: #{to_s} はもう戻してあります"
         elif not to_s and tid:
             item = dr.latest(st, tid)
-            if item and (st.get("engine_last") or {}).get(tid, "") > item["time"]:
+            e_ts = (st.get("engine_last_ts") or {}).get(tid)
+            if item and ((e_ts > item["ts"]) if (e_ts and item.get("ts")) else ((st.get("engine_last") or {}).get(tid, "") > item["time"])):
                 item = None          # エンジンの道の直しの方が新しい → そちらを戻す
         if item:
             res = dr.undo(st, item, ok=bool(ok))
@@ -2392,6 +2485,13 @@ class WorkspaceManager:
         t = res.get("target") or {}
         if res.get("ok"):
             sid_u = t.get("id") or tid
+            if sid_u and "next_time" in res:     # 戻した後に残るエンジンの控えの時刻で覚え直す（次の引数なしの undo が直の道の控えを飛ばさない・12/3）
+                st.setdefault("engine_last", {})[sid_u] = res.get("next_time") or ""
+                (st.get("engine_last_ts") or {}).pop(sid_u, None)
+                self._save(st)
+            if (st.get("table_cache") or {}).get("id") == sid_u:
+                st.pop("table_cache", None)      # 戻したので表の形が変わっているかもしれない。次の頼みで見直す（12/3）
+                self._save(st)
             if (st.get("book_diagnosis") or {}).get(sid_u):
                 st["book_diagnosis"][sid_u]["stale"] = True   # 戻した後に古い気づき（消えた集計シートの参照など）を出し続けない（12/3）
                 self._save(st)

@@ -1961,8 +1961,9 @@ def build_op(shelf, text, table=None, sheets=None, cur_sheet=""):
                 pass
             elif shelf["name"] == "calc.col" and k == "at":
                 pass
-            elif shelf["name"] == "seiri" and not re.search(r"列|欄", nfkc(text)):
-                pass
+            elif shelf["name"] == "seiri" and not re.search(r"列|欄", nfkc(text)) and not (
+                    col_pool and re.match(re.escape(nfkc(str(col_pool[0]))) + r"の", nfkc(text).strip())):
+                pass     # 「備考の前後の空白を取って」のように列名＋「の」で始まるときは、その列だけ（12/3）
             elif col_pool and not (k in shelf["any"] and any(op.get(x) not in (None, "", []) for x in shelf["any"])):
                 v = col_pool.pop(0)
         elif t == "列[]":
@@ -3217,7 +3218,7 @@ def _early_calc_col(t, table):
         c5 = m5.group(1).strip()
         c5 = c5 if c5 in cols else next((c for c in cols if c and (c in c5 or c5 in c)), None)
         if c5:
-            return {"shelf": "seiri", "col": c5, "halfwidth": True, "trim": False, "numbers": False, "dates": False, "tidy": False}
+            return {"shelf": "seiri", "col": c5, "halfwidth": True, "trim": False, "numbers": False, "dates": False, "tidy": False, "ok": True}
     # ⑥「予算の消化率の列を足して」＝実績÷予算（予算の列が無ければ年計・合計）
     if re.search(r"消化率|達成率|執行率", t) and re.search(r"列|足して|追加|作って|出して", t):
         act = next((c for c in cols if re.search(r"実績", c)), None)
@@ -3244,7 +3245,10 @@ def _early_calc_col(t, table):
 
 NO_SUCH_IN_SHEETS_RE = (r"均等割|均等に割り?付|均等配置|均等揃え"
                         r"|セルの文字を均等に|文字の表示を?均等|文字を均等に(?:配置|並べ|揃え|そろえ|割)")   # 「選択しているセルの文字を均等に分割」も均等割付の聞き違い（列を分ける「B列を均等に分割」は残す・12/3）
-PULLDOWN_SAY_RE = r"で選択(?:して[^、。,]{0,6}?)?できるように(?:して|する)?"   # 「顧客名で選択して表示できるようにして」＝その列のプルダウン（12/3）
+APPROVAL_ONLY_RE = (r"(?:(?:上書き|消|削除|置き換え|変更|書き換え)(?:して|しても|するのは|で)?)?"
+                    r"(?:OK|ok|オーケー|よい|良い|いい|構いません|かまいません|大丈夫|問題ありません|問題ない)(?:です|だよ|ですよ|でお願いします)?[。!！]*"
+                    r"|(?:はい|お願いします)[。!！]*")
+PULLDOWN_SAY_RE =r"で選択(?:して[^、。,]{0,6}?)?できるように(?:して|する)?"   # 「顧客名で選択して表示できるようにして」＝その列のプルダウン（12/3）
 NO_SUCH_IN_SHEETS_MSG = ("スプレッドシートには均等割付がありません（横の揃えは左・中央・右だけ）。"
                          "近い形にするなら「中央揃えにして」と頼んでください。")
 
@@ -3272,6 +3276,8 @@ def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope
     raw_cl = clauses(ask) or [nfkc(ask)]
     cl = []
     for _c in raw_cl:
+        if len(raw_cl) > 1 and re.fullmatch(APPROVAL_ONLY_RE, nfkc(_c).strip()):
+            continue     # 「上書きしてOKです」のような承認だけの節は手にしない（承認は道具が頼みの文から読む・12/3）
         # 「〜が合っているか見て、違っていたら直して」の前半確認節は次の節と1つにまとめる
         if cl and re.search(r"(?:合って|正しい|問題ない|おかしく|ずれて).*?(?:見て|確かめて|確認して|チェックして)$", cl[-1]) and re.search(r"^(?:違っ|ずれて|おかしかっ|間違っ|合ってい?なかっ)", _c):
             cl[-1] = cl[-1] + " " + _c
@@ -3343,10 +3349,11 @@ def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope
                 continue
         # セル番地を明示した値変更（例:「社員のD2を2022/04/01にして」）は drive.rename ではなく write へ
         # 範囲の末尾(:C8)への誤マッチおよび書式語・色名への誤変換を防ぐ
-        m_cell_set = re.search(r"(?<![A-Za-z0-9_:])([A-Z]{1,3}[0-9]+)\s*を\s*([^\s、。]+?)\s*に(?:して|変えて|書き換えて|直して)", nfkc(c))
+        # 「C5を「試験 花子」にして」＝かぎかっこの中は空白ごと値（かっこは書かない）。かっこが無ければ空白までを値（12/3）
+        m_cell_set = re.search(r"(?<![A-Za-z0-9_:])([A-Z]{1,3}[0-9]+)\s*を\s*(?:[「『\"]([^」』\"]+)[」』\"]|([^\s、。「『]+?))\s*に(?:して|変えて|書き換えて|直して|上書きして|変更して|入れ替えて)", nfkc(c))
         if m_cell_set and kind != "doc":
-            c_a1, c_val = m_cell_set.group(1), m_cell_set.group(2)
-            _fmt_or_color = bool(
+            c_a1, c_val = m_cell_set.group(1), (m_cell_set.group(2) if m_cell_set.group(2) is not None else m_cell_set.group(3))
+            _fmt_or_color = m_cell_set.group(2) is None and bool(
                 _color_hits(c_val)
                 or re.fullmatch(r"(?:中央|左|右)(?:揃え|寄せ)?|太字|斜体|赤字|折り返し|結合|解除|削除|消去|クリア", c_val)
             )
@@ -3390,7 +3397,7 @@ def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope
             has_calc_tax_cue = bool(
                 re.search(r"消費税|税込|税抜|税額|税率\s*[0-9]+", nfkc(c))
                 and re.search(r"列|欄|足[しす]|追加|作[っる]|計算|出し", nfkc(c))
-                and not re.search(r"消(?!費)|削除|別シート|ごと|別に|グラフ|ソート|並べ", nfkc(c))
+                and not re.search(r"消(?!費)|削除|別シート|ごと|別に|グラフ|ソート|並べ|[0-9.]+\s*倍|[×*]", nfkc(c))   # 「単価の1.1倍の税込単価の列」は式の列（calc.col・12/3）
             )
             has_stat_row_cue = bool(
                 re.search(r"平均|最大|最小", c)

@@ -25,13 +25,14 @@ SHELF = "api"          # 棚の名前（ws_shelves/api.gs の札）
 # 型 → 触る物（戻ると確かめられた項目）／ danger＝消す型（ok が要る）／ deny＝この欄を含む指定は断る（戻らない物）
 TYPES = {
     # 値・書式
-    "repeatCell":                 {"touch": ["値", "書式"]},
-    "updateCells":                {"touch": ["値", "書式"]},
+    # dangerIf＝この形なら消す型（ok が要る）: fields に値（または *）を含む＝値を空で上書きできる／empty＝その欄が空なら消す（12/3）
+    "repeatCell":                 {"touch": ["値", "書式"], "dangerIf": [{"fields": ["userEnteredValue", "*"]}]},
+    "updateCells":                {"touch": ["値", "書式"], "dangerIf": [{"fields": ["userEnteredValue", "*"]}]},
     "updateBorders":              {"touch": ["書式"]},
     "mergeCells":                 {"touch": ["書式"]},
     "unmergeCells":               {"touch": ["書式"]},
     "sortRange":                  {"touch": ["値"]},
-    "findReplace":                {"touch": ["値"]},
+    "findReplace":                {"touch": ["値"], "dangerIf": [{"when": {"allSheets": True}}, {"empty": "replacement"}]},
     "copyPaste":                  {"touch": ["値", "書式"]},
     # 消す（ok が要る）
     "deleteRange":                {"touch": ["値", "書式"], "danger": True},
@@ -95,7 +96,7 @@ def check_requests(requests):
         fields = str(body.get("fields", ""))
         for d in spec.get("deny", []):
             when = d.get("when", {})
-            if all(_dig(body, k) == v for k, v in when.items()) and any(tok in fields for tok in d["fields"]):
+            if all(_dig(body, k) == v for k, v in when.items()) and ("*" in fields or any(tok in fields for tok in d["fields"])):   # 「*」は断る欄を全部含む（12/3）
                 p.append(f"{i} 番目の「{name}」の fields「{fields}」は、ws_undo で戻らない物（{'・'.join(d['fields'])}）を含むので断ります")
     return p
 
@@ -111,7 +112,7 @@ gas_ws_catalog.EXTRA_CHECKS[SHELF] = check_op
 
 def build_types_gs():
     """エンジンに入れる ApiTypes。共通部は api の中身を知らず、棚（ws_shelves/api.gs）がこれを読む"""
-    obj = {k: {"touch": v["touch"], "danger": bool(v.get("danger")), "deny": v.get("deny", [])} for k, v in sorted(TYPES.items())}
+    obj = {k: {"touch": v["touch"], "danger": bool(v.get("danger")), "deny": v.get("deny", []), "dangerIf": v.get("dangerIf", [])} for k, v in sorted(TYPES.items())}
     return "// ApiTypes.gs - 道具（gas_ws_api.py の型の表）が作る。手で直さない\nvar API_TYPES = " + json.dumps(obj, ensure_ascii=False) + ";\n"
 
 
