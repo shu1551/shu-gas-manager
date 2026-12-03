@@ -141,12 +141,28 @@ _VOICE_NORM_PAIRS = (
 )
 
 
+# 音声入力で色がひらがな・カタカナになる（「タイトルをくろ」「合計行をみどりにして」）。助詞の後ろで、色の言い方が続く所だけ漢字に（12/3）
+_VOICE_COLOR = {"くろ": "黒", "あか": "赤", "あお": "青", "しろ": "白", "きいろ": "黄色", "みどり": "緑",
+                "ちゃいろ": "茶色", "むらさき": "紫", "はいいろ": "灰色"}
+_VOICE_COLOR_RE = re.compile(
+    r"(?<=[をはのでにも])(" + "|".join(sorted(list(_VOICE_COLOR) + [unicodedata.normalize("NFKC", "".join(chr(ord(c) + 0x60) for c in k)) for k in _VOICE_COLOR], key=len, reverse=True))
+    + r")(?:いろ|色)?(?:う(?=[。、!！]?$))?(?=に|く(?:して|する|なる|$)|で|っぽ|系|[。、!！]|して|$)")
+
+
+def _voice_color_kanji(m):
+    k = m.group(1)
+    k = "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in k)
+    return _VOICE_COLOR.get(k, m.group(0))
+
+
 def _normalize_voice_typos(s):
     """誤爆しない確定的な音声誤認識・平仮名表記ゆれを正規化する。"""
     out = nfkc(s)
     for src_w, dst_w in _VOICE_NORM_PAIRS:
         if src_w in out:
             out = out.replace(src_w, dst_w)
+    if _VOICE_COLOR_RE.search(out):
+        out = _VOICE_COLOR_RE.sub(_voice_color_kanji, out)
     return out
 
 
@@ -3319,6 +3335,22 @@ def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope
                         p.ops.append({"shelf": "calc.col", "name": g_nm + suf_g, "expr": "+".join(hg_map[g_nm])})
                     last_incomplete = None
                     continue
+        # 「合計行を緑にして」「合計行の文字を赤に」＝合計行の色。合計行を作る棚（total）に当てない（12/3）
+        if (kind != "doc" and table and table.get("total_row") and re.search(r"合計(?:の)?行", c)
+                and not re.search(r"足|追加|作|入れ|付け|出し|直|計算|式|消|削除", c)):
+            c_hits = _color_hits(c)
+            f_op = {}
+            if len(c_hits) == 1:
+                f_op["color" if re.search(r"文字|字の?色|フォント", c) else "bg"] = c_hits[0][2]
+            if re.search(r"太字|太く|ボールド", c):
+                f_op["bold"] = True
+            if re.search(r"斜体|イタリック", c):
+                f_op["italic"] = True
+            if f_op and len(c_hits) <= 1:
+                tr_n = int(table["total_row"])
+                p.ops.append(dict({"shelf": "format", "range": f"{table['first_col']}{tr_n}:{table['last_col']}{tr_n}"}, **f_op))
+                last_incomplete = None
+                continue
         scored = finder.score_all(c, kind)
         # 前の節が不足ありで、この節単体では別の棚に強く当たらない場合は前の文と合流して補完を試みる
         if last_incomplete is not None and (

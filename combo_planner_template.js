@@ -3933,6 +3933,11 @@ var ComboPlanner = (function () {
     }
     // 音声の「青」の化け（「タイトルを合おにして」）と、「顧客名で選択して表示できるようにして」＝その列のプルダウン（Python と同じ・12/3）
     askText = askText.replace(/を合おう?/g, "を青");
+    // 音声入力で色がひらがな・カタカナになる（「タイトルをくろ」「合計行をみどりにして」）。助詞の後ろで色の言い方が続く所だけ漢字に（Python と同じ・12/3）
+    askText = nfkc(askText).replace(/(?<=[をはのでにも])(ちゃいろ|チャイロ|むらさき|ムラサキ|はいいろ|ハイイロ|きいろ|キイロ|みどり|ミドリ|くろ|クロ|あか|アカ|あお|アオ|しろ|シロ)(?:いろ|色)?(?:う(?=[。、!！]?$))?(?=に|く(?:して|する|なる|$)|で|っぽ|系|[。、!！]|して|$)/g, function (m0, k) {
+      var hira = k.replace(/[ァ-ヶ]/g, function (ch) { return String.fromCharCode(ch.charCodeAt(0) - 0x60); });
+      return { "くろ": "黒", "あか": "赤", "あお": "青", "しろ": "白", "きいろ": "黄色", "みどり": "緑", "ちゃいろ": "茶色", "むらさき": "紫", "はいいろ": "灰色" }[hira] || m0;
+    });
     if (kind === "" || kind === "sheet") askText = askText.replace(/で選択(?:して[^、。,]{0,6}?)?できるように(?:して|する)?/g, "のプルダウンにして");
     if ((kind === "" || kind === "sheet") && /均等割|均等に割り?付|均等配置|均等揃え|セルの文字を均等に|文字の表示を?均等|文字を均等に(?:配置|並べ|揃え|そろえ|割)/.test(nfkc(askText))) {
       // Google スプレッドシートに無い揃え。split.col や format に化けさせず、無いと答える（12/2・Python と同じ）
@@ -4008,6 +4013,22 @@ var ComboPlanner = (function () {
         if (curSheet) wOp.sheet = curSheet;
         p.ops.push(wOp);
         continue;
+      }
+      // 「合計行を緑にして」「合計行の文字を赤に」＝合計行の色。合計行を作る棚（total）に当てない（Python と同じ・12/3）
+      if (kind !== "doc" && table && table.total_row && /合計(?:の)?行/.test(c) && !/足|追加|作|入れ|付け|出し|直|計算|式|消|削除/.test(c)) {
+        var tHits = _colorHits(c) || [];
+        var tOp = {};
+        if (tHits.length === 1) tOp[/文字|字の?色|フォント/.test(c) ? "color" : "bg"] = tHits[0][2];
+        if (/太字|太く|ボールド/.test(c)) tOp.bold = true;
+        if (/斜体|イタリック/.test(c)) tOp.italic = true;
+        if (Object.keys(tOp).length && tHits.length <= 1) {
+          var trN = parseInt(table.total_row, 10);
+          var tFmt = { shelf: "format", range: table.first_col + trN + ":" + table.last_col + trN };
+          Object.keys(tOp).forEach(function (k) { tFmt[k] = tOp[k]; });
+          p.ops.push(tFmt);
+          lastIncomplete = null;
+          continue;
+        }
       }
       var scored = scoreAll(c, kind);
 

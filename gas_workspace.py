@@ -363,7 +363,21 @@ class WorkspaceManager:
         st["engine_sid"] = sid
         st["engine_ver"] = self.engine_version()
         self._save(st)
+        self._wait_engine_live(st["engine_url"])
         return st
+
+    def _wait_engine_live(self, url, tries=10):
+        """入れ直した直後は、数秒だけ古い版が返事をする（その間に撃つと古い棚で動く）。新しい版が返事をするまで待つ"""
+        want = self.engine_version()
+        for i in range(tries):
+            try:
+                r = self.client.call_webapp(url, body={"action": "ping"}, method="POST", use_auth=True, timeout=15)
+                ver = (r.get("data") or {}).get("version") if isinstance(r, dict) and isinstance(r.get("data"), dict) else None
+            except Exception:
+                return
+            if not ver or ver == want:
+                return
+            time.sleep(1.5)
 
     def _ensure_engine(self):
         st = self._load()
@@ -398,8 +412,12 @@ class WorkspaceManager:
         if isinstance(data, dict):
             ver = data.get("version")
             if ver and ver != self.engine_version() and not body.get("_retried"):
-                # 版が違う（誰かがエンジンを書き換えた）→ 差し替えて 1 回だけ撃ち直す
+                # 版が違う（誰かがエンジンを書き換えた・入れ直した直後で古い版がまだ返事をした）→ 差し替える。
+                # 撃ち直すのは、古い版が何もしなかったときだけ。書く頼み（do・undo 等）を古い版が済ませていたら、
+                # その結果を返す（戻しを撃ち直すと 1 つ前の手まで戻してしまう・12/3）
                 self.install_engine(self._load())
+                if data.get("ok") is not False and str(body.get("action") or "") not in ("look", "list", "find", "ping", "render", "props"):
+                    return data
                 return self._post(dict(body, _retried=True), timeout)
             err_msg = str(data.get("error") or "")
             if data.get("ok") is False and ("呼び出す権限がありません" in err_msg or "You do not have permission to call" in err_msg or "Required permissions:" in err_msg):
@@ -1823,6 +1841,8 @@ class WorkspaceManager:
                         if not keeps_shape:
                             b_map = self._load_sheet_vals(st2, sid_out, sh_for_ins)
                             bnd = self._sheet_vals_bounds(st2, sid_out, sh_for_ins)
+                            if res.get("cols_shifted"):
+                                b_map = None      # 列を差し込んだ後は番地がずれる。前→後とエラーの比べは直の道が今の形で済ませた
                             if b_map and res.get("changed"):
                                 # 撃った後に新しく出たエラー（エンジンのブック全体の数えを省いた分を、ここで今の表について見る）
                                 _err = lambda v: isinstance(v, str) and v.strip().upper() in ("#VALUE!", "#REF!", "#DIV/0!", "#N/A", "#NAME?", "#NUM!", "#NULL!", "#ERROR!") or (isinstance(v, str) and v.startswith("#VALUE"))

@@ -121,6 +121,24 @@ SHELF['calc.col'] = function (ctx, op) {
       }
     }
   }
+  // 2 段見出しの親の結合の中を at で指した＝その組の子の列として入れる（上の段の結合を 1 列広げ、下の段に名前）
+  if (op.at && !insertInGroup && (t.headerRows || 1) >= 2 && atCol > t.firstCol && atCol <= t.lastCol) {
+    var hdCell = sh.getRange(t.headerRow, atCol - 1);
+    var hdMr = (hdCell && typeof hdCell.getMergedRanges === 'function') ? hdCell.getMergedRanges() : [];
+    for (var hm = 0; hm < hdMr.length; hm++) {
+      var mr = hdMr[hm];
+      if (mr.getRow() === t.headerRow && mr.getNumRows() === 1 && mr.getColumn() <= atCol - 1 && mr.getLastColumn() >= atCol) {
+        var pHdr = String(hdrs[mr.getColumn() - t.firstCol] || '');
+        if (pHdr.indexOf('・') > 0) {
+          groupParent = pHdr.slice(0, pHdr.indexOf('・'));
+          groupFirstCol = mr.getColumn();
+          groupLastCol = mr.getLastColumn();
+          insertInGroup = true;
+        }
+        break;
+      }
+    }
+  }
   var needInsertBefore = false;
   if (insertInGroup) {
     if (atCol <= t.lastCol) needInsertBefore = true;
@@ -160,7 +178,8 @@ SHELF['calc.col'] = function (ctx, op) {
     if (subName.indexOf(groupParent + '・') === 0) subName = subName.slice(groupParent.length + 1).trim();
     else if (subName.indexOf(groupParent) === 0 && subName.length > groupParent.length) subName = subName.slice(groupParent.length).trim();
     if (!subName) subName = String(op.name || '').trim();
-    var topSpan = sh.getRange(t.headerRow, groupFirstCol, 1, atCol - groupFirstCol + 1);
+    // 組の末尾の右隣へ足しても、組の中へ差し込んでも、親の結合は元の組より 1 列広がる
+    var topSpan = sh.getRange(t.headerRow, groupFirstCol, 1, groupLastCol + 1 - groupFirstCol + 1);
     if (typeof topSpan.breakApart === 'function') { try { topSpan.breakApart(); } catch (eBg) {} }
     try {
       sh.getRange(t.headerRow, groupFirstCol, 1, 1).copyTo(sh.getRange(t.headerRow, atCol, 1, 1), SpreadsheetApp.CopyPasteType.PASTE_FORMAT, false);
@@ -168,7 +187,7 @@ SHELF['calc.col'] = function (ctx, op) {
     sh.getRange(t.headerRow, groupFirstCol).setValue(groupParent).setHorizontalAlignment('center');
     if (typeof topSpan.merge === 'function') { try { topSpan.merge(); } catch (eMg) {} }
     try {
-      sh.getRange(t.headerRow + 1, groupLastCol, 1, 1).copyTo(sh.getRange(t.headerRow + 1, atCol, 1, 1), SpreadsheetApp.CopyPasteType.PASTE_FORMAT, false);
+      sh.getRange(t.headerRow + 1, atCol - 1, 1, 1).copyTo(sh.getRange(t.headerRow + 1, atCol, 1, 1), SpreadsheetApp.CopyPasteType.PASTE_FORMAT, false);
     } catch (eCp2) {}
     sh.getRange(t.headerRow + 1, atCol).setValue(subName).setHorizontalAlignment('center');
   } else {
@@ -214,7 +233,7 @@ SHELF['calc.col'] = function (ctx, op) {
       fmtSrcCol = sampleDateCols[0];
     }
   }
-  var tmplDataCol = fmtSrcCol || (insertInGroup ? groupLastCol : Math.max(t.firstCol, atCol - 1));
+  var tmplDataCol = fmtSrcCol || Math.max(t.firstCol, atCol - 1);
   if (numRows > 0) {
     if (tmplDataCol !== atCol) {
       try {

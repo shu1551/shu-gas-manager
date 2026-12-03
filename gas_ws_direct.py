@@ -1346,12 +1346,8 @@ class DirectRunner:
                 at_num = (self._col_of(tb, op["at"]) if tb else col_num(op["at"])) if is_col_ins else int(op["at"])
                 if at_num < 1:
                     raise Skip("挿入位置が不正")
-                if is_col_ins and any(
-                    isinstance((cv.get("userEnteredValue") or {}).get("formulaValue"), str)
-                    and (cv.get("userEnteredValue") or {}).get("formulaValue", "").startswith("=")
-                    for cv in (ent.get("cells") or {}).values()
-                ):
-                    raise Skip("既存の数式を保護するためエンジンの道へ")
+                # 式のあるシートも直の道で撃つ。空の列の差し込みは、エンジン（insertColsSafe_ の exclude=false）と同じく
+                # 式の範囲を外さない（Sheets が広げた範囲に、後で入れる値が入る）
                 dim = "COLUMNS" if is_col_ins else "ROWS"
                 req.append({"insertDimension": {
                     "range": {"sheetId": sid, "dimension": dim, "startIndex": at_num - 1, "endIndex": at_num - 1 + cnt},
@@ -1359,6 +1355,10 @@ class DirectRunner:
                 }})
                 undo.insert(0, {"deleteDimension": {"range": {"sheetId": sid, "dimension": dim, "startIndex": at_num - 1, "endIndex": at_num - 1 + cnt}}})
                 area(shn, 0, 0, 0, 0)
+                if tb and shn == sheet:      # 撃った後に表を読み直して、新しいエラー（式の参照のずれ）を見る
+                    f_r, l_r = self._table_rows(tb)
+                    area(shn, int(tb["header_row"]), col_num(tb["first_col"]), max(l_r, int(tb.get("total_row") or 0)) + (0 if is_col_ins else cnt),
+                         col_num(tb["last_col"]) + (cnt if is_col_ins else 0))
                 changed.append(f"{shn}!{op['at']}{'列' if is_col_ins else '行目'}の前に {cnt} {'列' if is_col_ins else '行'}挿入")
             elif s == "cf.clear":
                 rules = ent.get("cf_rules") or []
@@ -1718,8 +1718,49 @@ class DirectRunner:
         return f"{where} は{src}ここに書くと映しが崩れて、映していた表全体が #REF! になります"
 
     # ------------------------------------------------------------ 撃つ
+    def _fix_after_col_insert(self, st, tgt, specs):
+        """列を差し込んだ後、差し込んだ所をまたいで広がった式（ブックの全シート）から新しい列を外す（エンジンの fixFormulasAfterColInsert_ と同じ）。
+        戻り値 (戻しの命令[]＝外す前の式に書き戻す, 直した数)。戻しは列を消す前に撃つ（消すと Sheets が範囲を元へ縮める）"""
+        fields = "sheets(properties(sheetId,title),data(startRow,startColumn,rowData(values(userEnteredValue))))"
+        resp = self._call(st, "GET", SHEETS + tgt["id"], params=[("includeGridData", "true"), ("fields", fields)])
+        fixes, restores, n = [], [], 0
+        for sh in resp.get("sheets") or []:
+            p = sh.get("properties") or {}
+            title, sid = p.get("title"), p.get("sheetId")
+            for gd in sh.get("data") or []:
+                r0, c0 = int(gd.get("startRow") or 0), int(gd.get("startColumn") or 0)
+                rows = gd.get("rowData") or []
+                if len(rows) * max([len(r_.get("values") or []) for r_ in rows] or [0]) > 60000:
+                    continue      # エンジンと同じ: 大きすぎるシートは見ない
+                for ri, rd in enumerate(rows):
+                    for ci, cv in enumerate(rd.get("values") or []):
+                        f0 = ((cv or {}).get("userEnteredValue") or {}).get("formulaValue")
+                        if not f0 or ":" not in f0:
+                            continue
+                        r, c = r0 + ri + 1, c0 + ci + 1
+                        f1 = f0
+                        for sp in specs:
+                            same = title == sp["sheet"]
+                            if same and c in sp["new"]:
+                                f1 = None
+                                break
+                            if not same and sp["sheet"] not in f1:
+                                continue
+                            for at in sorted(sp["ins"], reverse=True):
+                                f1, _ = exclude_inserted_cols(f1, at, 1, sp["sheet"], same)
+                        if f1 is None or f1 == f0:
+                            continue
+                        g = grid(sid, r, c, r, c)
+                        fixes.append({"updateCells": {"range": g, "fields": "userEnteredValue", "rows": [{"values": [{"userEnteredValue": {"formulaValue": f1}}]}]}})
+                        restores.append({"updateCells": {"range": g, "fields": "userEnteredValue", "rows": [{"values": [{"userEnteredValue": {"formulaValue": f0}}]}]}})
+                        n += 1
+        if fixes:
+            self._call(st, "POST", SHEETS + tgt["id"] + ":batchUpdate", json={"requests": fixes})
+        return restores, n
+
     def try_do(self, st, tgt, ops, tim=None):
         """直接撃てたら res（エンジンの返事と同じ形）を返す。乗らなければ None（エンジンの道へ）"""
+        self._fix_note = ""
         if st.get("direct_off") or tgt.get("kind") != "sheet" or not tgt.get("id") or tgt.get("new"):
             return None
         if not ops or any(o.get("shelf") not in DIRECT_SHELVES for o in ops):
@@ -1796,6 +1837,16 @@ class DirectRunner:
             req = [r for r in req if not (vals and r in post)]
             if req:
                 self._call(st, "POST", SHEETS + tgt["id"] + ":batchUpdate", json={"requests": req})
+            fix_specs = [o["_fix_ins"] for o in ops if o.get("_fix_ins")]
+            if fix_specs:
+                try:
+                    restores, fixed_n = self._fix_after_col_insert(st, tgt, fix_specs)
+                except Exception as e_fx:
+                    restores, fixed_n = [], -1
+                    self._fix_note = f"差し込みで広がった式の範囲を直せませんでした（{type(e_fx).__name__}）。合計の式に新しい列が混ざっていないか確かめてください"
+                undo[0:0] = restores
+                if fixed_n > 0:
+                    self._fix_note = f"既存の数式 {fixed_n} 件に新しい列が混ざらないよう範囲を調整しました"
             for v in vals:
                 for shn, cells in v.items():
                     data = [{"range": f"{q(shn)}!{k}", "values": [[x]]} for k, x in cells.items()]
@@ -1831,7 +1882,11 @@ class DirectRunner:
             _end = max(_l, int(tb.get("total_row") or 0))
             _lc = max([col_num(tb["last_col"])] + [c2 for s, r1, c1, r2, c2 in touched if r1 and s == sheet])
             after_ranges = sorted(set(after_ranges) | {f"{q(sheet)}!A1:{col_letter(_lc)}{_end}"})
-        writes = any(o.get("shelf") in ("write", "clear.values", "clear.all", "sort", "rows.insert", "cols.insert", "checkbox.toggle") for o in ops)
+        shaped = any(o.get("_shape") or o.get("shelf") in ("rows.insert", "cols.insert") for o in ops)       # 行・列を差し込んだ（番地がずれた）
+        tb_now = next((o["_tb_after"] for o in ops if o.get("_tb_after")), tb)
+        if self._fix_note:
+            notes.append(self._fix_note)
+        writes = shaped or any(o.get("shelf") in ("write", "clear.values", "clear.all", "sort", "rows.insert", "cols.insert", "checkbox.toggle") for o in ops)
         watch = [w for w in (getattr(self, "_spill_watch", None) or []) if not w[3]]
         self._spill_watch = []
         if watch and writes:
@@ -1860,17 +1915,22 @@ class DirectRunner:
         else:          # 書式などは返事を先に返し、指紋は裏で取る（ws_undo は指紋が取れるのを待ってから比べる）
             fp = "pending"
             self._fp_later(n, st["direct_token"]["token"], tgt["id"], after_ranges, touched)
-        if after is not None and tb:
-            self.mgr._after_light = (tgt["id"], sheet, {"snap": after, "table": tb, "sheet": sheet})
+        if after is not None and tb_now and not (shaped and tb_now is tb):
+            self.mgr._after_light = (tgt["id"], sheet, {"snap": after, "table": tb_now, "sheet": sheet})
         e0, e1 = self._errors(before, touched), (self._errors(after, touched) if after else {})
         news = [f"{k} {v}" for k, v in e1.items() if k not in e0]
+        if shaped and news:
+            # 列を差し込むと元からあったエラーのセルも右へずれる。エラーの種類ごとの数が増えた分だけを新しいエラーとする
+            from collections import Counter
+            more = Counter(e1.values()) - Counter(e0.values())
+            news = [f"{k} {v}" for k, v in e1.items() if more.get(v, 0) > 0 and not more.subtract({v: 1})]
         if news:
             notes.append("新しいエラー: " + "・".join(news[:5]) + (f" ほか {len(news) - 5} 件" if len(news) > 5 else ""))
         led.append({"n": n, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ts": time.time(), "id": tgt["id"], "name": tgt.get("name", ""),
                     "sheet": sheet, "what": " ／ ".join(changed)[:120], "undo": undo, "touched": touched,
-                    "fp": fp, "ranges": after_ranges, "shape": any(o.get("shelf") in ("write", "clear.values", "clear.all", "sort", "rows.insert", "cols.insert", "sheet.rename") for o in ops)})
+                    "fp": fp, "ranges": after_ranges, "shape": shaped or any(o.get("shelf") in ("write", "clear.values", "clear.all", "sort", "rows.insert", "cols.insert", "sheet.rename") for o in ops)})
         del led[:-LEDGER_KEEP]
-        if any(o.get("shelf") in ("write", "clear.values", "clear.all", "sort", "rows.insert", "cols.insert", "sheet.rename") for o in ops):
+        if shaped or any(o.get("shelf") in ("write", "clear.values", "clear.all", "sort", "rows.insert", "cols.insert", "sheet.rename") for o in ops):
             st.pop("table_cache", None)      # 値やシート名が変わったので、次の頼みで表の形を見直す
         elif any(o.get("shelf") in ("sheet.add", "sheet.copy") for o in ops):
             tc_cur = st.get("table_cache")
@@ -1897,8 +1957,14 @@ class DirectRunner:
             try:
                 import gas_ws_insights
                 snap_ins = after or before
-                insights = gas_ws_insights.analyze_from_snapshot(snap_ins, out_t["sheet"], tb, ops=ops)
-                if after:
+                # 行・列を差し込んで今の形が分からないときは、ここでは見ない（呼んだ側が表を見直してから気づきを出す）
+                insights = None if (shaped and tb_now is tb) else gas_ws_insights.analyze_from_snapshot(snap_ins, out_t["sheet"], tb_now, ops=ops)
+                if after and shaped:
+                    # 列を差し込んだ後は前と後でセルの番地がずれるので、前→後の比べはせず、今の形が分かれば検算だけする
+                    if tb_now is not tb:
+                        v_grid, f_grid, _ = snapshot_to_grids(after, out_t["sheet"], tb_now)
+                        verify = gas_ws_insights.verify_after_do(tb_now, v_grid, f_grid, ops=ops)
+                elif after:
                     b_map = snapshot_cell_map(before, sheet)
                     a_map = snapshot_cell_map(after, out_t["sheet"])
                     # 前→後は触ったセルだけで比べる（読み直しは表全体、撃つ前の読みは触るセルだけなので）
@@ -1922,6 +1988,7 @@ class DirectRunner:
             "insights": insights,
             "diff_cells": diff_cells,
             "verify": verify,
+            **({"cols_shifted": True} if shaped else {}),
         }
 
     # ------------------------------------------------------------ 裏の指紋
@@ -2874,21 +2941,122 @@ def trace(mgr, st, sid, sheet, cell, depth=3, max_nodes=40):
 
 # ---------------------------------------------------------------- 値を書く棚の組み替え（直の道に乗せる）
 # エンジン（workspace_engine.gs ＋ ws_shelves）の棚と同じ結果になる「普通の場合」だけを write（値と式）＋ format ＋ fmt.copy に組み替える。
-# 日付・2 段見出し・列の差し込み・人の判断が要る物は組み替えず None を返す（エンジンの道へ）。
+# 日付・人の判断が要る物は組み替えず None を返す（エンジンの道へ）。計算列の差し込み（2 段見出しの組の中・at の位置）は
+# _lower_col_inserts が差し込みごと 1 つの _raw にまとめる（ほかの手と混ざった頼みはエンジンの道へ）。
 # 棚の振る舞いを変えたら、ここも同じに直す（sheet_filter.gs の seiri・sheet_range.gs の phone.fix・sheet_formula.gs の calc.tax/calc.col・sheet_make.gs の total）
 # 写した時の、エンジンの棚の本体の指紋（sha1 の頭 12 字）。エンジンの棚を書き換えると指紋が変わり、
 # その棚は組み替えず（直の道に乗せず）エンジンの道で撃つ＝2 か所の食い違いで結果が変わることはない。
 # ws-check がずれを知らせる。ここの写しを同じに直したら、gas('ws-check') が出す新しい指紋に書き換える
-LOWER_PINS = {"seiri": "ae95f8b5af9a", "phone.fix": "3c0eeebff844", "calc.tax": "47d88fc63fa5",
-              "calc.col": "2a5fb1eec63c", "total": "8f6db18212fd", "cf.add": "18a2eabb5f69",
-              "sort": "741d5c81681c", "filter.extract": "1ffd5f88061c", "summary": "422d47d5ed6a", "chart.new": "b2a2fd2707d1"}
+# 指紋は棚の本体＋その棚が呼ぶ共通部品（呼び先の呼び先まで）から取る（_shelf_pin）
+LOWER_PINS = {"seiri": "cc7fb121294b", "phone.fix": "8cc4bcdf8ab9", "calc.tax": "64256feeb0cc",
+              "calc.col": "0a776c455cdd", "total": "8e36f5d1eb37", "cf.add": "8d85bbfaf4d8",
+              "sort": "efb17dc05600", "filter.extract": "4b8ad75c7a4a", "summary": "5c560bb6eed7", "chart.new": "29ed15d1aedc"}
+
+
+# 指紋に入れない共通部品（返事の文を足すだけで、セルの結果を変えない）
+_PIN_SKIP_FUNCS = {"chg_", "note_"}
+_FUNC_INDEX = {}
+
+
+def _js_func_spans(text):
+    """JS の本文から、先頭の段の function 名前(…) { … } を {名前: 本文} で返す（文字列・注釈・正規表現の中の括弧は数えない）"""
+    out = {}
+    for m in re.finditer(r"(?m)^function\s+([A-Za-z_$][\w$]*)\s*\(", text):
+        i = text.find("{", m.end())
+        if i < 0:
+            continue
+        depth, j, n = 0, i, len(text)
+        prev_sig = "("
+        while j < n:
+            ch = text[j]
+            if ch in "\"'`":
+                k = j + 1
+                while k < n and text[k] != ch:
+                    k += 2 if text[k] == "\\" else 1
+                j = k + 1
+                prev_sig = "a"
+                continue
+            if ch == "/" and j + 1 < n and text[j + 1] == "/":
+                j = text.find("\n", j)
+                j = n if j < 0 else j
+                continue
+            if ch == "/" and j + 1 < n and text[j + 1] == "*":
+                k = text.find("*/", j + 2)
+                j = n if k < 0 else k + 2
+                continue
+            if ch == "/" and prev_sig in "(,=:[!&|?{};+-*%<>~^":
+                k, in_cls = j + 1, False      # 正規表現のかたまり
+                while k < n and text[k] != "\n":
+                    c2 = text[k]
+                    if c2 == "\\":
+                        k += 2
+                        continue
+                    if c2 == "[":
+                        in_cls = True
+                    elif c2 == "]":
+                        in_cls = False
+                    elif c2 == "/" and not in_cls:
+                        break
+                    k += 1
+                j = k + 1
+                prev_sig = "a"
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    out[m.group(1)] = text[m.start():j + 1]
+                    break
+            if not ch.isspace():
+                prev_sig = ch if not (ch.isalnum() or ch in "_$") else "a"
+            j += 1
+    return out
+
+
+def _func_index():
+    """エンジンの全ファイル（共通部＋棚）の共通部品の本文。ファイルが変わったら作り直す"""
+    import gas_workspace
+    texts, fhash, _ = gas_workspace._engine_bundle()
+    if _FUNC_INDEX.get("hash") != fhash:
+        idx = {}
+        for nm, text in texts:
+            if nm in ("Catalog", "ApiTypes"):
+                continue
+            idx.update(_js_func_spans(text))
+        _FUNC_INDEX.clear()
+        _FUNC_INDEX.update({"hash": fhash, "idx": idx})
+    return _FUNC_INDEX["idx"]
 
 
 def _shelf_pin(name):
+    """棚の本体と、その棚が呼ぶ共通部品（tidyRange_・parseDateText_ など。呼び先の呼び先も・別の棚を呼ぶならその棚も）の指紋。
+    共通部品だけを書き換えても指紋が変わる＝直の道の写しが古くなったことを見落とさない（12/3）"""
     import hashlib
     import gas_workspace
-    body = (gas_workspace.CATALOG.by_name.get(name) or {}).get("body") or ""
-    return hashlib.sha1(body.encode("utf-8")).hexdigest()[:12]
+    cat = gas_workspace.CATALOG.by_name
+    body = (cat.get(name) or {}).get("body") or ""
+    idx = _func_index()
+    memo = _FUNC_INDEX.setdefault("pins", {})
+    if name in memo:
+        return memo[name]
+    seen_f, seen_s, parts = set(), {name}, [body]
+    todo = [body]
+    while todo:
+        src = todo.pop()
+        for sn in re.findall(r"SHELF\[\s*'([^']+)'\s*\]", src):
+            if sn not in seen_s and sn in cat:
+                seen_s.add(sn)
+                parts.append("SHELF:" + sn + "\n" + cat[sn]["body"])
+                todo.append(cat[sn]["body"])
+        for fn in re.findall(r"(?<![\w$.])([A-Za-z][\w$]*_)\s*\(", src):
+            if fn in seen_f or fn in _PIN_SKIP_FUNCS or fn not in idx:
+                continue
+            seen_f.add(fn)
+            todo.append(idx[fn])
+    parts += [idx[fn] for fn in sorted(seen_f)]
+    memo[name] = hashlib.sha1("\n\u0000".join(parts).encode("utf-8")).hexdigest()[:12]
+    return memo[name]
 
 
 def lower_pin_ok(name):
@@ -2904,7 +3072,7 @@ def lower_pin_problems():
     for n, pin in LOWER_PINS.items():
         now = _shelf_pin(n)
         if now != pin:
-            out.append(f"直の道の写し（gas_ws_direct.lower_ops / cf.add）の対の棚「{n}」が書き換わっています（指紋 {pin} → {now}）。"
+            out.append(f"直の道の写し（gas_ws_direct.lower_ops / cf.add）の対の棚「{n}」か、その棚が呼ぶ共通部品が書き換わっています（指紋 {pin} → {now}）。"
                        f"今は {n} をエンジンの道で撃っています。写しを同じに直してから LOWER_PINS を {now} に")
     return out
 
@@ -3034,10 +3202,331 @@ def _low_match(cv, is_date_num, when, target, fy):
     return None      # eq などのほかの型はこの写しでは決めない（呼んだ側がエンジンの道へ）
 
 
+# ---------------------------------------------------------------- 列の差し込み（計算列を表の中へ入れる）
+# エンジンの excludeInsertedColsFromFormula_（workspace_engine.gs）の写し。列を差し込むと Sheets は
+# 差し込んだ所をまたぐ範囲（=SUM(B5:H5) など）を広げるので、新しい列を範囲から外す（=SUM(B5:D5,F5:H5)）
+_SPLIT_AGG = {"SUM", "AVERAGE", "AVERAGEA", "COUNT", "COUNTA", "MIN", "MINA", "MAX", "MAXA", "MEDIAN", "PRODUCT",
+              "STDEV", "STDEV.S", "STDEV.P", "STDEVA", "STDEVP", "STDEVPA", "VAR", "VAR.S", "VAR.P", "VARA", "VARP", "VARPA",
+              "SUMSQ", "SUBTOTAL"}
+_INS_RANGE_RE = re.compile(r"((?:'(?:[^']|'')+'|[A-Za-z0-9_\u0080-￿]+)!)?(\$?)([A-Za-z]{1,3})(\$?)(\d*):(\$?)([A-Za-z]{1,3})(\$?)(\d*)(?![A-Za-z0-9_!($])")
+
+
+def _unquote_prefix(pref):
+    s = pref[:-1]
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    return s
+
+
+def exclude_inserted_cols(formula, at, count, target_sheet, same_sheet):
+    """列 at から count 列を差し込んだ後の式から、新しい列を外す。戻り値 (式, 変えたか)"""
+    f = str(formula or "")
+    if not f.startswith("=") or ":" not in f:
+        return f, False
+    ins_s, ins_e = at, at + (count or 1) - 1
+    stack, out, changed = [], [], False
+    i, n = 0, len(f)
+    while i < n:
+        ch = f[i]
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if f[j] == '"':
+                    if j + 1 < n and f[j + 1] == '"':
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(f[i:j])
+            i = j
+            continue
+        prev = f[i - 1] if i > 0 else ""
+        if (not prev or not re.match(r"[A-Za-z0-9_$'!]", prev)) and (ch in "'$" or re.match(r"[A-Za-z0-9_\u0080-￿]", ch)):
+            m = _INS_RANGE_RE.match(f, i)
+            if m and bool(m.group(5)) == bool(m.group(9)):
+                pref = m.group(1) or ""
+                same = (_unquote_prefix(pref) == str(target_sheet or "")) if pref else bool(same_sheet)
+                if same:
+                    c1, c2 = col_num(m.group(3)), col_num(m.group(7))
+                    lo, hi = min(c1, c2), max(c1, c2)
+                    if lo <= ins_e and hi >= ins_s:
+                        top = stack[-1] if stack else None
+                        can_fn = bool(top and top[0] in _SPLIT_AGG and (top[0] != "SUBTOTAL" or top[1] >= 1))
+                        prev_nw = f[:i].rstrip()[-1:]
+                        next_nw = f[m.end():].lstrip()[:1]
+                        if can_fn and prev_nw in ("(", ",") and next_nw in (",", ")"):
+                            d1, dr1, r1, d2, dr2, r2 = m.group(2), m.group(4), m.group(5), m.group(6), m.group(8), m.group(9)
+
+                            def seg(a, b):
+                                if r1 and r1 == r2 and a == b:
+                                    return pref + d1 + col_letter(a) + dr1 + r1
+                                return pref + d1 + col_letter(a) + dr1 + r1 + ":" + d2 + col_letter(b) + dr2 + r2
+                            segs = ([seg(lo, ins_s - 1)] if lo < ins_s else []) + ([seg(ins_e + 1, hi)] if hi > ins_e else [])
+                            if segs:
+                                out.append(",".join(segs))
+                                changed = True
+                                i = m.end()
+                                continue
+                out.append(m.group(0))
+                i = m.end()
+                continue
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if f[j] == "'":
+                    if j + 1 < n and f[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(f[i:j])
+            i = j
+            continue
+        if ch == "(":
+            fm = re.search(r"([A-Za-z_][A-Za-z0-9_.]*)$", f[:i].rstrip())
+            stack.append([fm.group(1).upper() if fm else "", 0])
+        elif ch == ")":
+            if stack:
+                stack.pop()
+        elif ch == "," and stack:
+            stack[-1][1] += 1
+        out.append(ch)
+        i += 1
+    return "".join(out), changed
+
+
+_NO_INS = object()
+_LOW_DATE_HEAD = re.compile(r"日付|日$|時刻|時間|開始|終了|出勤|退勤|納期|期限")
+
+
+def _lower_col_inserts(ops, light, sheet):
+    """列の差し込みが要る計算列（2 段見出しの組の中へ入れる小計・at で表の中の位置を指した列）を、
+    差し込み（insertDimension）＋見出し＋式を 1 つの _raw にまとめて直の道に乗せる（エンジンの calc.col と同じ結果）。
+    差し込みが要る手が無ければ _NO_INS、乗せられなければ None、乗せたら (ops, said)"""
+    tb = light["table"]
+    hrs = int(tb.get("header_rows") or 1)
+    m = re.fullmatch(r"(\d+)-(\d+)", str(tb.get("data") or ""))
+    if not m:
+        return _NO_INS
+    r_a, r_b = int(m.group(1)), int(m.group(2))
+    hr = int(tb["header_row"])
+    hb = hr + hrs - 1
+    tot = int(tb.get("total_row") or 0)
+    end_r = max(r_b, tot)
+    name2c = {str(c.get("name") or "").strip(): col_num(c["col"]) for c in tb.get("columns") or [] if c.get("col")}
+    first_c, last_c = col_num(tb["first_col"]), col_num(tb["last_col"])
+
+    def norm(op):
+        nm = str(op.get("name") or "").strip()
+        ex = str(op.get("expr") or "").strip().replace("×", "*").replace("÷", "/").replace("＋", "+")
+        return nm, re.sub(r"[ー−]", "-", ex)
+
+    def names_in(expr, n2c):
+        refs, rest = [], expr
+        for h in sorted([h for h in n2c if h], key=len, reverse=True):
+            if h in rest:
+                refs.append(h)
+                rest = rest.replace(h, " ")
+        return refs, rest
+
+    def place(op, n2c, lc):
+        """差し込む所。要らなければ None"""
+        if not isinstance(op, dict) or op.get("shelf") != "calc.col":
+            return None
+        nm, ex = norm(op)
+        if not nm or not ex:
+            return None
+        if op.get("at"):
+            at_s = str(op["at"]).strip()
+            atc = n2c.get(at_s) or (col_num(re.sub(r"列$", "", at_s)) if re.fullmatch(r"[A-Za-z]{1,3}列?", at_s) else 0)
+            if not atc or atc > lc:
+                return None
+            if next((h for h, c in n2c.items() if c == atc), None) == nm:
+                return None      # 同じ名前の列を式にそろえる（差し込まない）
+            if hrs >= 2:
+                # 2 段見出しの親の結合の中を指した＝その組の子の列として入れる（上の段の結合を広げ、下の段に名前）
+                for m_ in merges:
+                    if m_[0] == hr and m_[2] == hr and m_[1] <= atc - 1 and m_[3] >= atc:
+                        p = next((h.split("・", 1)[0] for h, c in n2c.items() if c == m_[1] and "・" in h), "")
+                        if not p:
+                            return None
+                        return {"kind": "group", "parent": p, "gf": m_[1], "gl": m_[3], "at": atc}
+            return {"kind": "at", "at": atc}
+        if hrs >= 2:
+            refs, _ = names_in(ex, n2c)
+            if len(refs) >= 2 and all("・" in h for h in refs) and len({h.split("・", 1)[0] for h in refs}) == 1:
+                p = refs[0].split("・", 1)[0]
+                gcs = [c for h, c in n2c.items() if h.startswith(p + "・")]
+                if gcs:
+                    return {"kind": "group", "parent": p, "gf": min(gcs), "gl": max(gcs), "at": max(gcs) + 1}
+        return None
+
+    try:
+        ent = light["snap"].sheet(sheet)
+    except Exception:
+        return _NO_INS
+    cells = ent.get("cells") or {}
+    sid = ent["props"]["sheetId"]
+    merges = [[mg["startRowIndex"] + 1, mg["startColumnIndex"] + 1, mg["endRowIndex"], mg["endColumnIndex"]] for mg in ent.get("merges") or []]
+    first = [place(o, name2c, last_c) for o in ops]
+    if not any(first):
+        return _NO_INS
+    if not all(first) or hrs > 2 or not lower_pin_ok("calc.col"):
+        return None
+    if end_r >= 60 or last_c + len(ops) > 26:
+        return None      # 先撃ちの読み（A1:Z60）に表が収まっていない＝エンジンの道で
+    hist = []           # 差し込んだ列（その時の座標）
+
+    def orig_of(c):
+        for p in reversed(hist):
+            if c == p:
+                return None
+            if c > p:
+                c -= 1
+        return c
+
+    def ocell(r, c):
+        oc = orig_of(c)
+        return (cells.get((r, oc)) or {}) if oc else {}
+
+    def restore_rows(r1, r2, c1, c2):
+        return {"updateCells": {"range": grid(sid, r1, c1, r2, c2), "fields": "userEnteredValue,userEnteredFormat",
+                                "rows": [{"values": [{k: v for k, v in (("userEnteredValue", ocell(r, c).get("userEnteredValue")),
+                                                                         ("userEnteredFormat", clean_format(ocell(r, c).get("userEnteredFormat")))) if v}
+                                                     for c in range(c1, c2 + 1)]} for r in range(r1, r2 + 1)]}}
+
+    def paste_fmt(r1, c1, r2, c2, tr1, tc1, tr2, tc2):
+        return {"copyPaste": {"source": grid(sid, r1, c1, r2, c2), "destination": grid(sid, tr1, tc1, tr2, tc2),
+                              "pasteType": "PASTE_FORMAT", "pasteOrientation": "NORMAL"}}
+
+    def put_text(r, c, text):
+        return {"updateCells": {"range": grid(sid, r, c, r, c), "fields": "userEnteredValue,userEnteredFormat.horizontalAlignment",
+                                "rows": [{"values": [{"userEnteredValue": {"stringValue": text}, "userEnteredFormat": {"horizontalAlignment": "CENTER"}}]}]}}
+
+    reqs, undo_parts, said_at, new_cols, tb_cols = [], [], [], [], [dict(c) for c in tb.get("columns") or []]
+    for op in ops:
+        nm, ex = norm(op)
+        pl = place(op, name2c, last_c)
+        if not pl:
+            return None
+        refs, rest = names_in(ex, name2c)
+        if not refs or not re.fullmatch(r"[\s\d.+\-*/()]*", rest):
+            return None      # 関数・列記号・文字のある式はエンジンの道で
+        for h in refs:       # 日付・時刻の列を使う式はエンジンの道で
+            nf = (((ocell(r_a, name2c[h]).get("effectiveFormat") or {}).get("numberFormat")) or {}).get("type")
+            if nf in ("DATE", "TIME", "DATE_TIME") or _LOW_DATE_HEAD.search(h):
+                return None
+        a = pl["at"]
+        grp = pl["kind"] == "group"
+        do_ins = a <= last_c
+        if grp:
+            gf, gl, parent = pl["gf"], pl["gl"], pl["parent"]
+            # 親の上の段の結合が、組の外へはみ出していない（はみ出していれば形が分からないのでエンジンの道で）
+            if any(m_[0] <= hr <= m_[2] and m_[1] <= gl and m_[3] >= gf and (m_[1] < gf or m_[3] > gl or m_[2] > hr) for m_ in merges):
+                return None
+            if not do_ins and any(m_[0] <= end_r and m_[2] >= hr and m_[1] <= a <= m_[3] for m_ in merges):
+                return None
+            u_head = [{"unmergeCells": {"range": grid(sid, hr, gf, hr, gl)}}, restore_rows(hr, hr, gf, gl)]
+            u_head += [{"mergeCells": {"range": grid(sid, m_[0], m_[1], m_[2], m_[3]), "mergeType": "MERGE_ALL"}}
+                       for m_ in merges if m_[0] == hr and m_[2] == hr and gf <= m_[1] and m_[3] <= gl and m_[3] > m_[1]]
+        else:
+            if a <= first_c or any(m_[0] <= hb and m_[2] >= hr and m_[1] <= a - 1 and m_[3] >= a for m_ in merges):
+                return None      # 先頭への差し込み・見出しの結合の中への差し込みはエンジンの道で
+            u_head = []
+        if do_ins:
+            u = [{"deleteDimension": {"range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": a - 1, "endIndex": a}}}] + u_head
+            reqs.append({"insertDimension": {"range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": a - 1, "endIndex": a},
+                                             "inheritFromBefore": True}})
+            hist.append(a)
+            name2c = {h: (c + 1 if c >= a else c) for h, c in name2c.items()}
+            for m_ in merges:
+                if m_[1] >= a:
+                    m_[1] += 1
+                    m_[3] += 1
+                elif m_[3] >= a:
+                    m_[3] += 1
+            new_cols = [c + 1 if c >= a else c for c in new_cols]
+            for c_ in tb_cols:
+                if col_num(c_["col"]) >= a:
+                    c_["col"] = col_letter(col_num(c_["col"]) + 1)
+        else:
+            u = [{"unmergeCells": {"range": grid(sid, hr, gf, hr, a)}}, restore_rows(hr, end_r, a, a)] + u_head
+        undo_parts.append(u)
+        last_c += 1
+        L = col_letter(a)
+        # 見出し
+        if grp:
+            sub = nm[len(parent) + 1:].strip() if nm.startswith(parent + "・") else (nm[len(parent):].strip() if nm.startswith(parent) and len(nm) > len(parent) else nm)
+            sub = sub or nm
+            span_e = gl + 1      # 組の末尾の右隣へ足しても、組の中へ差し込んでも、親の結合は 1 列広がる
+            reqs += [{"unmergeCells": {"range": grid(sid, hr, gf, hr, span_e)}},
+                     paste_fmt(hr, gf, hr, gf, hr, a, hr, a),
+                     put_text(hr, gf, parent),
+                     {"mergeCells": {"range": grid(sid, hr, gf, hr, span_e), "mergeType": "MERGE_ALL"}},
+                     paste_fmt(hr + 1, a - 1, hr + 1, a - 1, hr + 1, a, hr + 1, a),
+                     put_text(hr + 1, a, sub)]
+            col_name, tmpl = parent + "・" + sub, a - 1
+            name2c[col_name] = a
+        else:
+            reqs += [paste_fmt(hr, first_c, hb, first_c, hr, a, hb, a),
+                     {"unmergeCells": {"range": grid(sid, hr, a, hb, a)}},
+                     put_text(hr, a, nm)]
+            if hrs > 1:
+                reqs.append({"mergeCells": {"range": grid(sid, hr, a, hb, a), "mergeType": "MERGE_ALL"}})
+            col_name, tmpl = nm, a - 1
+            name2c[nm] = a
+        # 明細の式（書式は組の末尾／左隣から）
+        hs = sorted([h for h in refs], key=len, reverse=True)
+
+        def mk(r, ex=ex, hs=hs, n2c=dict(name2c)):
+            f = ex
+            for h in hs:
+                f = f.replace(h, f"{col_letter(n2c[h])}{r}")
+            return "=" + f
+        reqs.append(paste_fmt(r_a, tmpl, r_b, tmpl, r_a, a, r_b, a))
+        reqs.append({"updateCells": {"range": grid(sid, r_a, a, r_b, a), "fields": "userEnteredValue",
+                                     "rows": [{"values": [{"userEnteredValue": {"formulaValue": mk(r)}}]} for r in range(r_a, r_b + 1)]}})
+        pct = bool(re.search(r"率|割合|％|%", nm))
+        pct_fmt = {"repeatCell": {"cell": {"userEnteredFormat": {"numberFormat": {"type": "PERCENT", "pattern": "0.0%"}}}, "fields": "userEnteredFormat.numberFormat"}}
+        if pct:
+            reqs.append(dict(pct_fmt, repeatCell=dict(pct_fmt["repeatCell"], range=grid(sid, r_a, a, r_b, a))))
+        if tot:
+            reqs.append(paste_fmt(tot, tmpl, tot, tmpl, tot, a, tot, a))
+            rate_e = pct or re.search(r"比|単価|平均", nm) or re.search(r"/\s*[A-Z]{1,3}(?![0-9.])", mk(r_a))
+            tf = mk(tot) if rate_e else f"=SUM({L}{r_a}:{L}{r_b})"
+            reqs.append({"updateCells": {"range": grid(sid, tot, a, tot, a), "fields": "userEnteredValue",
+                                         "rows": [{"values": [{"userEnteredValue": {"formulaValue": tf}}]}]}})
+            if pct:
+                reqs.append(dict(pct_fmt, repeatCell=dict(pct_fmt["repeatCell"], range=grid(sid, tot, a, tot, a))))
+        new_cols.append(a)
+        said_at.append(nm)
+        tb_cols.append({"col": L, "name": col_name, "number": True})
+    # 差し込んだ列の最後の座標（後の差し込みで右へずれた分も）
+    fin = []
+    for k, p in enumerate(hist):
+        for p2 in hist[k + 1:]:
+            if p2 <= p:
+                p += 1
+        fin.append(p)
+    undo = [x for u in reversed(undo_parts) for x in u]
+    tb_after = dict(tb, last_col=col_letter(last_c), columns=sorted(tb_cols, key=lambda c_: col_num(c_["col"])))
+    said = [f"{sheet}!{col_letter(c)}列 計算列「{nm}」を追加" for c, nm in zip(new_cols, said_at)]
+    raw = {"shelf": "_raw", "requests": reqs, "undo": undo, "touch": [(sheet, hr, first_c, end_r, last_c)],
+           "said": " ／ ".join(said), "_shape": True, "_tb_after": tb_after,
+           "_fix_ins": {"sheet": sheet, "ins": fin, "new": list(new_cols)}}
+    return [raw], said
+
+
 def lower_ops(ops, light, sheet, sheet_names=None, light_of=None, ok=False):
     """ops を直の道で撃てる形に組み替える。戻り値 (新しい ops, 直した所の文[]) か None（組み替えない）"""
     if not light or not light.get("table") or not ops:
         return None
+    ins = _lower_col_inserts(ops, light, sheet)
+    if ins is not _NO_INS:
+        lower_ops.last_notes = []
+        return ins
     tb = light["table"]
     hrs = int(tb.get("header_rows") or 1)       # 2 段見出しは、新しい列の見出しを 2 段ぶん縦に結合する（エンジンの copyHeaderStyle_ と同じ）
     m = re.fullmatch(r"(\d+)-(\d+)", str(tb.get("data") or ""))

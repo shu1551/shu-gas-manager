@@ -218,6 +218,9 @@ def analyze_table_insights(
                     ]
                     if len(valid_rows) < 2 or len(valid_rows) != len(val_rows):
                         continue
+                    # 片方がこの列から計算した式の列（=B5-E5 の「差」など）なら、逆算になるだけなので言わない
+                    if any(re.search(rf"(?<![A-Z])\$?{tc_key}\$?{r}(?!\d)", col_forms[k][r] or "") for k in (k1, k2) for r in valid_rows):
+                        continue
                     # 非自明チェック（定数0・1ばかりでないこと）
                     distinct_pairs = {(col_nums[k1][r], col_nums[k2][r]) for r in valid_rows}
                     if len(distinct_pairs) < 2:
