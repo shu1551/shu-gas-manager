@@ -2330,7 +2330,32 @@
         }
       });
     };
-    if (initKind !== "doc" && typeof requestLiveSelection === "function") {
+    // 窓を開いたときにサーバーが済ませた初期化の答え（あれば、もう一度聞きに行かない）
+    var embeddedInit = null;
+    try { embeddedInit = window.__comboInitData || null; window.__comboInitData = null; } catch (_eEmb) {}
+    if (!(embeddedInit && embeddedInit.ok && embeddedInit.target)) {
+      window.addEventListener("load", function() {
+        var why = "";
+        try { why = window.__comboInitWhy || ""; } catch (_eW) {}
+        if (why) appendLog(els.traceLog, "is-info", "[開く] 初期化を窓に入れられず、聞きに行きました", String(why));
+      });
+    }
+    if (embeddedInit && embeddedInit.ok && embeddedInit.target) {
+      appendLog(els.traceLog, "is-info", "[開く] 初期化は窓に入れて受け取りました", "サーバー " + (embeddedInit.gasMs || 0) + "ms");
+      if (embeddedInit.quick) applyQuickListRes(embeddedInit.quick);
+      else loadQuickList();
+      if (!embeddedInit.learned) loadLearned();
+      if (!embeddedInit.config) callGas("comboGetConfig", undefined, function(cfg) { applyConfig(cfg); });
+      applyServerState(embeddedInit, true, "");
+      if (initKind !== "doc" && typeof requestLiveSelection === "function") {
+        requestLiveSelection(function(live) {
+          var ls = live && live.sheet ? live.sheet : "";
+          if (!ls) return;
+          applyExtSheet(ls);
+          if (ls !== String((embeddedInit.target && embeddedInit.target.sheet) || "")) onLook(ls, { silentSuccess: true, fast: true });
+        });
+      }
+    } else if (initKind !== "doc" && typeof requestLiveSelection === "function") {
       requestLiveSelection(function(live) {
         startInit(live && live.sheet ? live.sheet : "");
       });

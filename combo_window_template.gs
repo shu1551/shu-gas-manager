@@ -29,6 +29,28 @@ function doGet(e) {
   // 別窓も Chrome のサイドパネルも等倍（z=1）で同じ見た目にする
   var z = Number((e && e.parameter && e.parameter.z) || 1) || 1;
   var out = {lib_symbol}.createComboSidebarHtml();
+  // 初期化の答えを窓の中に入れて返す（開いた後にもう一度サーバーへ聞きに行く往復を省く）。失敗したら入れず、画面が自分で聞きに行く
+  if (id) {
+    var initWhy = '';
+    try {
+      var initRes = {lib_symbol}.comboInit(comboAddonReq_({
+        targetId: id, kind: kind || '', sheet: '', assumeActive: true,
+        includeQuick: true, wantCodes: true, includeLearned: true, clientStamp: ''
+      }));
+      if (!initRes || !initRes.ok) initWhy = String((initRes && initRes.error) || '答えが空');
+      if (initRes && initRes.ok) {
+        var initJson = JSON.stringify(initRes).replace(/</g, '\\u003c').split(String.fromCharCode(0x2028)).join('\\u2028').split(String.fromCharCode(0x2029)).join('\\u2029');
+        var html = out.getContent();
+        var at = html.indexOf('<head>');
+        if (at >= 0) {
+          html = html.slice(0, at + 6) + '<script>window.__comboInitData=' + initJson + ';<' + '/script>' + html.slice(at + 6);
+          out = HtmlService.createHtmlOutput(html);
+        } else initWhy = 'head が無い';
+      }
+    } catch (eInit) { initWhy = String((eInit && eInit.message) || eInit); }
+    // 入れられなかった理由を画面の経過に出す（画面は自分で聞きに行く）
+    if (initWhy) out.append('<script>window.__comboInitWhy=' + JSON.stringify(initWhy.slice(0, 200)).replace(/</g, '\\u003c') + ';<' + '/script>');
+  }
   if (z !== 1) out.append('<style>html{zoom:' + z + '}</style>');
   // 拡張機能を使えない環境向け：操作窓に「右寄せ・縦長」で開き直すボタンを追加する
   if (!(e && e.parameter && String(e.parameter.z || '') === '1')) {
