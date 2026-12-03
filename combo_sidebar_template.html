@@ -5216,22 +5216,25 @@
     var cc = state.quick && state.quick.codeCache;
     return !!(cc && typeof cc.src === "string" && cc.src);
   }
+  // 捨てるたびに番号を上げ、読み始めたときの番号が今と違う先読みは使わない（実行中や書く前に読み始めた物を確実に外す）
+  var macroPreGen = 0;
   function macroPreUsable(p, sheetName) {
-    return !!(p && !p.blind && p.key === macroPreKey(sheetName) && p.at > macroPreLeftAt && Date.now() - p.at < MACRO_PRE_TTL);
+    return !!(p && !p.blind && p.gen === macroPreGen && p.key === macroPreKey(sheetName) && p.at > macroPreLeftAt && Date.now() - p.at < MACRO_PRE_TTL);
   }
-  function dropMacroPre() { macroPre = null; }
+  function dropMacroPre() { macroPre = null; macroPreGen++; }
   function prefetchMacroSheet(sheetName) {
+    if (state.busy) return;
     if (!macroPreWanted() || !sheetName || !state.oauthToken || !state.target.id || state.target.kind !== "sheet" || typeof fetch !== "function") return;
     if (macroPre && macroPre.key === macroPreKey(sheetName) && macroPreUsable(macroPre, sheetName)) return;
     var focused = false;
     try { focused = typeof document !== "undefined" && document.hasFocus && document.hasFocus(); } catch (eF) {}
     if (!macroPreFields) macroPreFields = comboMacroRunnerCore().FIELDS;
-    var me = { key: macroPreKey(sheetName), at: Date.now(), json: null, pending: true, waits: [], blind: !focused };
+    var me = { key: macroPreKey(sheetName), at: Date.now(), gen: macroPreGen, json: null, pending: true, waits: [], blind: !focused };
     macroPre = me;
     var url = "https://sheets.googleapis.com/v4/spreadsheets/" + encodeURIComponent(state.target.id) +
       "?ranges=" + encodeURIComponent("'" + String(sheetName).replace(/'/g, "''") + "'") +
       "&fields=" + encodeURIComponent(macroPreFields);
-    fetch(url, { method: "GET", headers: { "Authorization": "Bearer " + state.oauthToken } })
+    fetch(url, { method: "GET", cache: "no-store", headers: { "Authorization": "Bearer " + state.oauthToken } })
       .then(function (r) { return r.ok ? r.json() : null; })
       .catch(function () { return null; })
       .then(function (js) {
@@ -5379,6 +5382,7 @@
         if (!res.ok) { toGas("書き込みが通りませんでした（HTTP " + res.status + "・何も書いていません）"); return; }
         var wallMs = performance.now() - t0;
         traceTimes(out, performance.now());
+        dropMacroPre();
         setBusy(false);
         state.directUndoStack.push(undoItem);
         names.forEach(function (nm) {
