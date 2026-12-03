@@ -3340,6 +3340,7 @@
   }
 
   function onRunAsk(runOpts) {
+    state.aiChangedLast = false;
     // forceAi: AI ボタン＝棚に当てず、そのまま AI に頼む
     var forceAi = !!(runOpts && runOpts.forceAi);
     var txt = (els.askInput.value || "").trim();
@@ -3532,7 +3533,13 @@
           if (d.ok && d.action === "reply") {
             switchTab("chat");
             var head = "💬 " + txt + (typeof d.aiMs === "number" ? ("（直結 " + (d.aiMs / 1000).toFixed(1) + "秒）") : "");
-            appendLog(els.chatLog, "is-info", head, String(d.message || d.text || ""));
+            var replyTxt = String(d.message || d.text || "");
+            // PC の AI がシートを自分で直した（控え #D…）ときは、画面の古い戻しを撃たない（12/4）
+            if (/変わった所|控え[:：]\s*#D/.test(replyTxt)) {
+              state.aiChangedLast = true;
+              state.directUndoStack = [];
+            }
+            appendLog(els.chatLog, "is-info", head, replyTxt);
             return;
           }
           switchTab("chat");
@@ -3597,6 +3604,7 @@
   }
 
   function onRunOps(ops, customLabel, opts) {
+    state.aiChangedLast = false;
     if (!(opts && opts._afterLiveSync) && (!state.target || state.target.kind !== "doc") && typeof requestLiveSelection === "function") {
       requestLiveSelection(function(live) {
         if (live && live.sheet) applyExtSheet(live.sheet);
@@ -3658,6 +3666,12 @@
   }
 
   function onUndo() {
+    if (state.aiChangedLast) {
+      switchTab("chat");
+      appendLog(els.chatLog, "is-info", "↩ 直前の変更は PC の AI が直しました",
+        "画面の取り消しでは戻せません（一つ前の別の変更を戻してしまうため止めました）。入力欄に「直前の変更を戻して」と書いて実行すると、AI が控えから戻します。");
+      return;
+    }
     var undoViaGas = function() {
       runServerAction({
         fnName: "comboUndo",

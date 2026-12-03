@@ -1898,6 +1898,7 @@ def _handle_combo_command(args_list: list, client: GasClient) -> str:
             "backup": backup_flag,
             "aiAuto": not no_ai,
         }
+        req = gas_ws_combo.plan_ask_here(req, client, sid)
         res = gas_ws_combo._unwrap_run_result(client.run_function(sid, "comboRunAsk", [req]))
         text = res.get("text") or json.dumps(res, ensure_ascii=False, indent=2)
         if isinstance(res, dict) and res.get("gasMs") is not None:

@@ -58,6 +58,7 @@ var ComboPlanner = (function () {
     ["薄い赤色", "薄赤"], ["薄い赤", "薄赤"], ["薄い緑色", "薄緑"], ["薄い緑", "薄緑"],
     ["薄い黄色", "薄黄"], ["薄い黄", "薄黄"], ["薄いオレンジ色", "薄橙"], ["薄いオレンジ", "薄橙"],
     ["薄い紫色", "薄紫"], ["薄い紫", "薄紫"],
+    ["ライトブルー", "薄青"], ["スカイブルー", "水色"], ["ライトグレー", "薄灰"], ["ダークグレー", "濃灰"], ["ブルー", "青"], ["レッド", "赤"], ["グリーン", "緑"], ["イエロー", "黄"], ["パープル", "紫"], ["ブラック", "黒"], ["ホワイト", "白"], ["ブラウン", "茶"], ["グレイ", "灰"],
     ["灰色", "灰"], ["グレー", "灰"], ["オレンジ色", "橙"], ["オレンジ", "橙"], ["ピンク色", "桃"], ["ピンク", "桃"],
     ["ネイビー", "紺"], ["紺色", "紺"], ["紺", "紺"], ["茶色", "茶"],
     ["赤色", "赤"], ["青色", "青"], ["緑色", "緑"], ["黄色", "黄"], ["紫色", "紫"], ["黒色", "黒"], ["白色", "白"],
@@ -2479,10 +2480,11 @@ var ComboPlanner = (function () {
     // 伏せ字: 先頭・末尾に残す字数（言わなければ先頭 1 字。Python と同じ）
     if (shelf.name === "text.mask") {
       var tTm = nfkc(text);
-      var mKh = /(?:先頭|最初|頭)\s*([0-9]+)\s*(?:文字|字)/.exec(tTm);
-      var mKt = /(?:末尾|後ろ|最後)\s*([0-9]+)\s*(?:文字|字)/.exec(tTm);
+      var mKh = /(?:先頭|最初|頭|上)\s*([0-9]+)\s*(?:文字|字|桁)/.exec(tTm);
+      var mKt = /(?:末尾|後ろ|最後|下)\s*([0-9]+)\s*(?:文字|字|桁)/.exec(tTm);
       if (mKh) op.keep_head = parseInt(mKh[1], 10);
       if (mKt) op.keep_tail = parseInt(mKt[1], 10);
+      if (mKt && !mKh) op.keep_head = 0;
       if (op.keep_head === undefined && op.keep_tail === undefined && /伏せ字|マスキング|一部を隠/.test(tTm)) op.keep_head = 1;
     }
     if (_CMP_VALUE_SHELVES_JS[shelf.name] && op.when !== "formula") {
@@ -2952,6 +2954,15 @@ var ComboPlanner = (function () {
         if (mEqExpr) op.expr = mEqExpr[1];
       }
       if (op.expr) op.expr = _normalizeCalcExprStrJs(op.expr, table);
+      if (op.expr) {
+        var cutE = Math.max(op.expr.lastIndexOf("を"), op.expr.lastIndexOf("に"));
+        if (cutE >= 0) {
+          var preE = op.expr.slice(0, cutE + 1).replace(/^(?:右端|左端|末尾|先頭|隣)に/, "");
+          op.expr = op.expr.slice(cutE + 1);
+          var mNmE = /([^\s、,。をにの]{1,20}?)(?:の列|列|の欄|欄)?を$/.exec(preE);
+          if (mNmE && !_hasOwn(op, "name")) op.name = mNmE[1];
+        }
+      }
       if (!_hasOwn(op, "name") && _hasOwn(op, "at")) op.name = op.at;
       if (!_hasOwn(op, "name") && op.expr) {
         // 「金額を数量×単価の式にして」＝頭の列が書き込み先（Python と同じ）
@@ -4006,7 +4017,7 @@ var ComboPlanner = (function () {
     // 誤爆しない確定的な音声の聞き違い・ひらがな書き（Python の _VOICE_NORM_PAIRS と同じ並び）
     askText = nfkc(askText);
     var _VOICE_PAIRS = [["プルタウン", "プルダウン"], ["ブルタウン", "プルダウン"], ["ブルダウン", "プルダウン"], ["プルダウンメニュー", "プルダウン"],
-      ["中央土台", "中央揃え"], ["中央ぞろえ", "中央揃え"], ["左ぞろえ", "左揃え"], ["右ぞろえ", "右揃え"], ["ふり直", "振り直"], ["ふりなおし", "振り直し"]];
+      ["中央土台", "中央揃え"], ["中央ぞろえ", "中央揃え"], ["左ぞろえ", "左揃え"], ["右ぞろえ", "右揃え"], ["ふり直", "振り直"], ["ふりなおし", "振り直し"], ["プルー", "ブルー"]];
     for (var vpi = 0; vpi < _VOICE_PAIRS.length; vpi++) askText = askText.split(_VOICE_PAIRS[vpi][0]).join(_VOICE_PAIRS[vpi][1]);
     // 音声入力で色がひらがな・カタカナになる（「タイトルをくろ」「合計行をみどりにして」）。助詞の後ろで色の言い方が続く所だけ漢字に（Python と同じ・12/3）
     askText = nfkc(askText).replace(/(?<=[をはのでにも])(ちゃいろ|チャイロ|むらさき|ムラサキ|はいいろ|ハイイロ|きいろ|キイロ|みどり|ミドリ|くろ|クロ|あか|アカ|あお|アオ|しろ|シロ)(?:いろ|色)?(?:う(?=[。、!！]?$))?(?=に|く(?:して|する|なる|$)|で|っぽ|系|[。、!！]|して|$)/g, function (m0, k) {
@@ -4205,7 +4216,7 @@ var ComboPlanner = (function () {
           /集計|合計|平均|件数/.test(c) &&
           !/ピボット|クロス|縦と横|小計|グラフ|並|ソート|抽出/.test(c);
         var hasCalcDiffCue = !!_calcDiffColsOfJs(nfkc(c), table) && !/シート|タブ|比較/.test(c);
-        var hasCalcCue = /(?:と|に|×|\*)[^\s、。をにが]{1,16}?(?:を)?(?:掛け|かけ|乗算)|(?:と|に|＋|\+)[^\s、。をにが]{1,16}?(?:を)?(?:足[しす]|た[しす]|加算)|(?:から|−|-)[^\s、。をにが]{1,16}?(?:を)?(?:引[いけく]|ひ[いけく]|差し引|減算)|(?:を|÷|\/)[^\s、。をにが]{1,16}?(?:で)?(?:割[っりる]|わ[っりる]|除算)|[^\s、。0-9:\/\-][^\s、。]{0,14}[×*＊÷＋][^\s、。]{1,14}(?:で|を|の)|[0-9]+(?:\.[0-9]+)?\s*倍|[0-9]+(?:\.[0-9]+)?\s*割(?:増|引)|(?:を|の)\s*半分/.test(nfkc(c)) &&
+        var hasCalcCue = (/(?:と|に|×|\*)[^\s、。をにが]{1,16}?(?:を)?(?:掛け|かけ|乗算)|(?:と|に|＋|\+)[^\s、。をにが]{1,16}?(?:を)?(?:足[しす]|た[しす]|加算)|(?:から|−|-)[^\s、。をにが]{1,16}?(?:を)?(?:引[いけく]|ひ[いけく]|差し引|減算)|(?:を|÷|\/)[^\s、。をにが]{1,16}?(?:で)?(?:割[っりる]|わ[っりる]|除算)|[^\s、。0-9:\/\-][^\s、。]{0,14}[×*＊÷＋][^\s、。]{1,14}(?:で|を|の)|[0-9]+(?:\.[0-9]+)?\s*倍|[0-9]+(?:\.[0-9]+)?\s*割(?:増|引)|(?:を|の)\s*半分/.test(nfkc(c)) || /(?:計算式|数式|式)に(?:そろえ|揃え|統一|直|戻)/.test(nfkc(c))) &&
           !/構成比|割合|消費税|累計|順位|平均|合計行|別シート|ごと|別に|小計|前月比|前年比|経過|罫線|空の?(?:列|行)|の間に|の下に|の上に/.test(c);
         var hasChartCue = /(?:グラフ|棒グラフ|折れ線|円グラフ|散布図|面グラフ)/.test(c) &&
           !/消|削除|なく|いらない/.test(c);
@@ -4326,6 +4337,8 @@ var ComboPlanner = (function () {
           ensureBoost("freeze");
         } else if (hasBlankDelCue && (candMap["blank.rows.delete"] || candMap["seiri"])) {
           ensureBoost("blank.rows.delete");
+        } else if (/伏せ字|伏字|伏せて|伏せる|マスキング|マスクして|アスタリスクで/.test(c) && _byName["text.mask"]) {
+          ensureBoost("text.mask");
         } else if (hasPhoneFixCue) {
           ensureBoost("phone.fix");
         } else if (hasDateFixCue) {
@@ -4664,6 +4677,13 @@ var ComboPlanner = (function () {
       }
     }
     p.fire = (!fatalErr) && (!p.missing.length) && (p.ops.length > 0);
+    var mixedHead = false;
+    // 守り: 「見出しをかっこよくして、単価を桁区切りにして」＝読めない節の 見出し が次の節の範囲に混ざった書式は撃たない（12/4・Python と同じ）
+    if (p.fire && p.ops.some(function (o) { return o.shelf === "format" && (o.range || o.number_format) && (o.header || o.title); })) {
+      p.fire = false;
+      mixedHead = true;
+      p.reasons.push("読めない節の「見出し・タイトル」が次の節の範囲に混ざった（撃つと範囲でなく見出しに掛かる）");
+    }
     // 守り: 読むだけの問い（変更動詞なし・問いの形）で、シートを触る棚が当たったら撃たない（読む棚だけは撃てる）
     if (p.fire && _isReadOnlyAskJs(askText) && p.ops.some(function (o) { var sh0 = _byName[o.shelf]; return sh0 && sh0.touch && sh0.touch.length; })) {
       p.fire = false;
@@ -4684,7 +4704,7 @@ var ComboPlanner = (function () {
       p.missing = [];
       p.cards = [];
       p.suggest = null;
-    } else if (!p.fire && !hasGuideBlock && !vagueM) {
+    } else if (!p.fire && !hasGuideBlock && !vagueM && !mixedHead) {   // 混ざった書式は候補にも出さない
       p.suggest = _suggestOps(askText, kind, table, sheets, curSheet, p.cards);
     }
     p.previewText = _buildPreviewText(p);

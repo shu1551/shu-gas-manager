@@ -62,7 +62,8 @@ def _start():
     global _proc, _src_key
     src = _planner_source()
     p = subprocess.Popen(["node", "-e", _WORKER_JS], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, encoding="utf-8", bufsize=1)
+                         stderr=subprocess.DEVNULL, encoding="utf-8", bufsize=1,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))   # 黒い窓を出さない（12/4）
     p.stdin.write(json.dumps({"init": src}, ensure_ascii=False) + "\n")
     p.stdin.flush()
     r = json.loads(p.stdout.readline() or "{}")

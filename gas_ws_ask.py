@@ -136,6 +136,7 @@ _VOICE_NORM_PAIRS = (
     ("右ぞろえ", "右揃え"),
     ("ふり直", "振り直"),
     ("ふりなおし", "振り直し"),
+    ("プルー", "ブルー"),      # 音声の「ブルー」の化け（12/4）
     ("を合おう", "を青"),      # 「タイトルを合おにして」＝音声の「青」の化け（12/3）
     ("を合お", "を青"),
 )
@@ -2129,12 +2130,14 @@ def build_op(shelf, text, table=None, sheets=None, cur_sheet=""):
             named = True
     if shelf["name"] == "text.mask":
         t_tm = nfkc(text)
-        m_kh = re.search(r"(?:先頭|最初|頭)\s*([0-9]+)\s*(?:文字|字)", t_tm)
-        m_kt = re.search(r"(?:末尾|後ろ|最後)\s*([0-9]+)\s*(?:文字|字)", t_tm)
+        m_kh = re.search(r"(?:先頭|最初|頭|上)\s*([0-9]+)\s*(?:文字|字|桁)", t_tm)
+        m_kt = re.search(r"(?:末尾|後ろ|最後|下)\s*([0-9]+)\s*(?:文字|字|桁)", t_tm)
         if m_kh:
             op["keep_head"] = int(m_kh.group(1))
         if m_kt:
             op["keep_tail"] = int(m_kt.group(1))
+            if not m_kh:
+                op["keep_head"] = 0
         if "keep_head" not in op and "keep_tail" not in op and re.search(r"伏せ字|マスキング|一部を隠", t_tm):
             op["keep_head"] = 1
     if shelf["name"] in _CMP_VALUE_SHELVES and op.get("when") != "formula":
@@ -2493,6 +2496,14 @@ def build_op(shelf, text, table=None, sheets=None, cur_sheet=""):
                 op["expr"] = m_eq_expr.group(1)
         if op.get("expr"):
             op["expr"] = _normalize_calc_expr_str(op["expr"], table)
+        if op.get("expr"):
+            cut_e = max(op["expr"].rfind("を"), op["expr"].rfind("に"))
+            if cut_e >= 0:
+                pre_e = re.sub(r"^(?:右端|左端|末尾|先頭|隣)に", "", op["expr"][:cut_e + 1])
+                op["expr"] = op["expr"][cut_e + 1:]
+                m_nm_e = re.search(r"([^\s、,。をにの]{1,20}?)(?:の列|列|の欄|欄)?を$", pre_e)
+                if m_nm_e and "name" not in op:
+                    op["name"] = m_nm_e.group(1)
         if "name" not in op and "at" in op:
             op["name"] = op["at"]
         if "name" not in op and op.get("expr"):
@@ -3700,6 +3711,8 @@ def _plan_py(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_s
                 _ensure_boost("freeze")
             elif has_blank_del_cue and ("blank.rows.delete" in cand_names or "seiri" in cand_names):
                 _ensure_boost("blank.rows.delete")
+            elif re.search(r"伏せ字|伏字|伏せて|伏せる|マスキング|マスクして|アスタリスクで", c) and "text.mask" in finder.cat.by_name:
+                _ensure_boost("text.mask")
             elif has_phone_fix_cue:
                 _ensure_boost("phone.fix")
             elif has_date_fix_cue:
@@ -3924,6 +3937,10 @@ def _plan_py(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_s
             if isinstance(eq_v, str) and isinstance(col_v, str) and eq_v and col_v and (col_v + eq_v) in ask_nfkc:
                 o_fw["equals"] = col_v + eq_v
     p.fire = (not fatal_err) and (not p.missing) and bool(p.ops)
+    # 守り: 「見出しをかっこよくして、単価を桁区切りにして」＝読めない節の 見出し が次の節の範囲に混ざった書式は撃たない（12/4・JS と同じ）
+    if p.fire and any(o.get("shelf") == "format" and (o.get("range") or o.get("number_format")) and (o.get("header") or o.get("title")) for o in p.ops):
+        p.fire = False
+        p.reasons.append("読めない節の「見出し・タイトル」が次の節の範囲に混ざった（撃つと範囲でなく見出しに掛かる）")
     # 守り: 読むだけの問い（変更動詞なし・問いの形）で、シートを触る棚が当たったら撃たない（読む棚だけは撃てる）
     if p.fire and _is_read_only_ask(ask) and any(finder.cat.by_name[o["shelf"]].get("touch") for o in p.ops):
         p.fire = False

@@ -589,6 +589,7 @@ def test_install_combo_and_mcp_routing(tmp_path):
     client._put_content = MagicMock()
     client.run_function = MagicMock(side_effect=[
         {"ok": True, "result": {"ok": True, "targetId": "SS_MOCK_1"}},  # comboSetTestTarget
+        {"ok": True, "result": {"ok": True, "target": {"kind": "sheet", "sheet": "Sheet1"}, "sheets": ["Sheet1"], "table": None}},  # comboLook（12/4〜 combo ask は手元の JS で読んでから撃つ）
         {"ok": True, "result": {"ok": True, "text": "[棚ヒット] format(title=true, color=\"赤\")", "gasMs": 240}},
         {"ok": True, "result": {"ok": True, "text": "戻した: A1 を取り消しました", "gasMs": 190}},
         {"ok": True, "result": {"ok": True, "text": "対象: テスト › Sheet1", "gasMs": 210}},
@@ -607,6 +608,7 @@ def test_install_combo_and_mcp_routing(tmp_path):
 
         out_ask = gas_mcp_server.gas("combo ask SID_MOCK_999 タイトルの文字の色を赤に変えてください。")
         assert "棚ヒット" in out_ask and "240ms" in out_ask
+        assert client.run_function.call_args_list[2][0][1] == "comboRunAsk" and client.run_function.call_args_list[2][0][2][0].get("ops")
 
         out_undo = gas_mcp_server.gas("combo undo SID_MOCK_999")
         assert "戻した" in out_undo

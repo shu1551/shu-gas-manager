@@ -465,7 +465,7 @@ def _planner_eval_many(asks, table=None):
           "return {ask:a,fire:!!p.fire,ops:p.ops,suggest:p.suggest||null,reasons:p.reasons};}"
           "catch(e){return {ask:a,error:(e&&e.message)?String(e.message):String(e)};}})));")
     r = subprocess.run(["node", "-e", js], input=json.dumps({"pj": planner, "asks": list(asks), "t": tbl}, ensure_ascii=False).encode("utf-8"),
-                       capture_output=True, timeout=60)
+                       capture_output=True, timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if r.returncode != 0:
         raise RuntimeError("棚当ての実行に失敗しました: " + r.stderr.decode("utf-8", "replace")[:400])
     items = json.loads(r.stdout.decode("utf-8"))
@@ -501,7 +501,7 @@ def _planner_eval(ask, table=None):
           "const p=P.plan(d.ask,'sheet',d.t,['表'],'表',null);"
           "process.stdout.write(JSON.stringify({key:P.learnKey(d.ask),fire:!!p.fire,ops:p.ops,suggest:p.suggest||null,reasons:p.reasons}));")
     r = subprocess.run(["node", "-e", js], input=json.dumps({"pj": planner, "ask": ask, "t": tbl}, ensure_ascii=False).encode("utf-8"),
-                       capture_output=True, timeout=60)
+                       capture_output=True, timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if r.returncode != 0:
         raise RuntimeError("棚当ての実行に失敗しました: " + r.stderr.decode("utf-8", "replace")[:400])
     return json.loads(r.stdout.decode("utf-8"))
@@ -952,6 +952,25 @@ def _auth_needed_message(client=None, sid=""):
         + "2. 「権限を確認」→ アカウントを選び、「詳細」→「（安全ではないページ）に移動」→「許可」を押してください。\n"
         + "3. 許可後、もう一度実行してください。"
     )
+
+
+def plan_ask_here(req, client, sid):
+    """combo ask（CLI・MCP）の頼みを、画面と同じ JS の棚当てで手元で読み、当たれば ops を付けて渡す（12/4）。
+    大元は棚当てを持たない軽い作りなので、文だけ送るとどの頼みも当たらない。文書・読めないときは文のまま送る。"""
+    if req.get("ops") or req.get("kind") == "doc":
+        return req
+    try:
+        look = _unwrap_run_result(client.run_function(sid, "comboLook", [{"targetId": req.get("targetId") or "", "sheet": req.get("sheet") or ""}]), client=client, sid=sid)
+        if (look.get("target") or {}).get("kind", "sheet") != "sheet":
+            return req
+        import gas_ws_ask, gas_ws_find
+        cur = (look.get("target") or {}).get("sheet") or ""
+        p = gas_ws_ask.plan(req.get("ask") or "", gas_ws_find.Finder(), "sheet", look.get("table"), look.get("sheets") or [], cur, look.get("scope"))
+        if p.fire and p.ops:
+            req = dict(req, ops=p.ops, table=look.get("table"), sheets=look.get("sheets"), sheet=req.get("sheet") or cur)
+    except Exception:
+        pass
+    return req
 
 
 def _unwrap_run_result(resp, client=None, sid=""):
@@ -2335,6 +2354,7 @@ def _run_cli(argv=None):
             "backup": args.backup,
             "aiAuto": not args.no_ai,
         }
+        req = plan_ask_here(req, client, args.script_id)
         res = _unwrap_run_result(client.run_function(args.script_id, "comboRunAsk", [req]), client=client, sid=args.script_id)
         print(res.get("text") or json.dumps(res, ensure_ascii=False, indent=2))
         if isinstance(res, dict) and res.get("gasMs") is not None:
