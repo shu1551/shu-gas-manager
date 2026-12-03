@@ -193,9 +193,13 @@
       if (onErr) onErr(new Error("google.script.run が利用できません（GAS サイドバー外でのプレビュー表示中）"));
       return;
     }
+    // サーバーで書き換えるかもしれない呼び出しの間は、マイマクロの先読みを捨てて終わってから読み直す
+    var mayWrite = !/^combo(QuickList|GetConfig|GetLearned|ReadSnippet|QuickGetFn)$/.test(String(fnName));
+    if (mayWrite && typeof macroPreOnBusy === "function") macroPreOnBusy(true);
+    var after = function() { if (mayWrite && typeof macroPreOnBusy === "function") macroPreOnBusy(false); };
     var runner = google.script.run
-      .withSuccessHandler(function(res) { if (onOk) onOk(res); })
-      .withFailureHandler(function(err) { if (onErr) onErr(err); });
+      .withSuccessHandler(function(res) { if (onOk) onOk(res); after(); })
+      .withFailureHandler(function(err) { if (onErr) onErr(err); after(); });
     if (typeof runner[fnName] !== "function") {
       if (onErr) onErr(new Error("サーバー関数が見つかりません: " + fnName));
       return;
@@ -243,6 +247,7 @@
 
   function setBusy(busy, statusText) {
     state.busy = !!busy;
+    if (typeof macroPreOnBusy === "function") macroPreOnBusy(state.busy);
     els.btnRun.disabled = state.busy;
     if (state.busy) {
       setStatus(statusText || "実行中…", true);
@@ -949,6 +954,7 @@
 
   function prefetchSheetSnapshot(sheetName) {
     if (!state.oauthToken || !state.target.id || !sheetName || typeof fetch !== "function") return;
+    if (typeof prefetchMacroSheet === "function") prefetchMacroSheet(sheetName);
     var dim = getSnapshotDims(sheetName);
     var qName = "'" + String(sheetName).replace(/'/g, "''") + "'!" + dim.rangeA1;
     var url = "https://sheets.googleapis.com/v4/spreadsheets/" + encodeURIComponent(state.target.id) +

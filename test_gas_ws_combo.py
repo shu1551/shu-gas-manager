@@ -2593,6 +2593,10 @@ for (const [k, sel] of [['タイトルの色を黒赤青',''],['選んだ所の�
   out[k] = { kind: r.kind, reason: r.reason || '', text: r.text || '', changed: r.changed || [], requests: r.requests || [], undo: r.undo || [], logs: r.logs || [] };
 }
 out.gets = gets;
+// 先読みを渡したら、今のシートは読みに行かない（読む往復が 0 回）
+const g0 = gets;
+const rp = dt.comboMacroRunnerCore().run({ src: input.src, name: '選んだ所の色を消す', ssId: 'SS', sheetName: '試し', selection: 'b9:d9, Q5', pre: JSON.parse(JSON.stringify(input.sheet)) }, io);
+out.pre = { kind: rp.kind, loads: rp.loads, gets: gets - g0, changed: rp.changed };
 // 入口: 控えが ON・元が届いていないときは GAS の道（false）
 dt.state.oauthToken = 'tok';
 dt.state.target = { id: 'SS', kind: 'sheet', name: 'ブック', sheet: '試し' };
@@ -2633,6 +2637,7 @@ console.log(JSON.stringify(out));
         assert res[k]["kind"] == "fallback", (k, res[k])
         assert res[k]["requests"] == []
     assert res["noSrc"] is False and res["backupOn"] is False
+    assert res["pre"] == {"kind": "done", "loads": 0, "gets": 0, "changed": ["B9:D9", "Q5"]}
     assert res["stampNoSrc"] == "" and res["stampWithSrc"] == "S1"
 
 

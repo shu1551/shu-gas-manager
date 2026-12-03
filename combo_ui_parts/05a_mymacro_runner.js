@@ -93,6 +93,7 @@
       var props = null, models = {}, reqs = [], undos = [], changed = [], touched = {}, toasts = [], logs = [];
       var valuesDirty = false, loads = 0;
       var activeName = String(job.sheetName || "");
+      var preJson = job.pre || null;   // 実行の前に読んでおいた今のシートの中身（読む往復を省く）
 
       function getJson(url) {
         var r;
@@ -105,7 +106,9 @@
       function load(S) {
         if (S.loaded) return S;
         var q = "'" + S.name.replace(/'/g, "''") + "'";
-        var js = getJson(base + "?ranges=" + encodeURIComponent(q) + "&fields=" + encodeURIComponent(FIELDS));
+        var js;
+        if (preJson && S.name === activeName) { js = preJson; preJson = null; }
+        else js = getJson(base + "?ranges=" + encodeURIComponent(q) + "&fields=" + encodeURIComponent(FIELDS));
         if (js.properties) props = js.properties;
         var sh = js.sheets && js.sheets[0];
         if (!sh || !sh.properties || sh.properties.title !== S.name) fail("シート「" + S.name + "」を読めません");
@@ -953,7 +956,7 @@
         ret: test ? ret : undefined
       };
     }
-    return { run: run };
+    return { run: run, FIELDS: FIELDS };
   }
 
   // Worker の中の入口。読む所は同期の XHR（Worker の中なので画面は止まらない）
@@ -987,6 +990,68 @@
       macroWorkerUrl = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
     }
     return macroWorkerUrl;
+  }
+
+  // ---- 先読み: 今のシートの中身を実行の前に読んでおき、実行のときの読む往復を省く ----
+  // 使ってよいのは「この窓に焦点があるうちに読み始め、その後この窓の外に出ていない・何も書いていない」ものだけ。
+  // 窓の外（シートの画面や別のタブ）に出たら、そこで書き換えられたかもしれないので捨てる。
+  var MACRO_PRE_TTL = 60000;
+  var macroPre = null;          // { key, at, json, pending, waits, blind }
+  var macroPreLeftAt = 0;
+  var macroPreFields = "";
+  function macroPreKey(sheetName) { return String(state.target.id || "") + "\n" + String(sheetName || ""); }
+  function macroPreWanted() {
+    var cc = state.quick && state.quick.codeCache;
+    return !!(cc && typeof cc.src === "string" && cc.src);
+  }
+  function macroPreUsable(p, sheetName) {
+    return !!(p && !p.blind && p.key === macroPreKey(sheetName) && p.at > macroPreLeftAt && Date.now() - p.at < MACRO_PRE_TTL);
+  }
+  function dropMacroPre() { macroPre = null; }
+  function prefetchMacroSheet(sheetName) {
+    if (!macroPreWanted() || !sheetName || !state.oauthToken || !state.target.id || state.target.kind !== "sheet" || typeof fetch !== "function") return;
+    if (macroPre && macroPre.key === macroPreKey(sheetName) && macroPreUsable(macroPre, sheetName)) return;
+    var focused = false;
+    try { focused = typeof document !== "undefined" && document.hasFocus && document.hasFocus(); } catch (eF) {}
+    if (!macroPreFields) macroPreFields = comboMacroRunnerCore().FIELDS;
+    var me = { key: macroPreKey(sheetName), at: Date.now(), json: null, pending: true, waits: [], blind: !focused };
+    macroPre = me;
+    var url = "https://sheets.googleapis.com/v4/spreadsheets/" + encodeURIComponent(state.target.id) +
+      "?ranges=" + encodeURIComponent("'" + String(sheetName).replace(/'/g, "''") + "'") +
+      "&fields=" + encodeURIComponent(macroPreFields);
+    fetch(url, { method: "GET", headers: { "Authorization": "Bearer " + state.oauthToken } })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .catch(function () { return null; })
+      .then(function (js) {
+        me.pending = false;
+        me.json = js || null;
+        var ws = me.waits; me.waits = [];
+        ws.forEach(function (f) { f(); });
+      });
+  }
+  // 使える先読みを引き取る（読み途中なら届くまで待つ）。使えなければ null
+  function grabMacroPre(sheetName) {
+    var p = macroPre;
+    if (!macroPreUsable(p, sheetName)) return null;
+    macroPre = null;
+    return function (cb) {
+      if (!p.pending) { cb(p.json); return; }
+      p.waits.push(function () { cb(p.json); });
+    };
+  }
+  // 何かを始めたら捨て、終わったら読み直す（setBusy・callGas から呼ぶ）
+  function macroPreOnBusy(busy) {
+    if (busy) { dropMacroPre(); return; }
+    setTimeout(function () { if (!state.busy) prefetchMacroSheet(state.curSheet || ""); }, 0);
+  }
+  if (typeof window !== "undefined" && window.addEventListener) {
+    window.addEventListener("blur", function () { macroPreLeftAt = Date.now(); dropMacroPre(); });
+    window.addEventListener("focus", function () { if (!state.busy) prefetchMacroSheet(state.curSheet || ""); });
+    if (typeof document !== "undefined" && document.addEventListener) {
+      document.addEventListener("visibilitychange", function () {
+        if (document.hidden) { macroPreLeftAt = Date.now(); dropMacroPre(); }
+      });
+    }
   }
 
   // 画面の中で走らせられないときの理由（空なら走らせる）
@@ -1033,6 +1098,14 @@
     var label = "マイマクロ " + item.name;
     var t0 = performance.now();
     var done = false;
+    var pre = grabMacroPre(sheetName);
+    var tSent = 0, tBack = 0, usedPre = false;
+    var traceTimes = function (out, tEnd) {
+      var ms = function (a, b) { return Math.max(0, Math.round(b - a)) + "ms"; };
+      appendLog(els.traceLog, "is-info", "[画面の中] " + item.name,
+        "読み: " + (usedPre ? "先読みを使用" : "その場で読む") + (out && out.loads ? "（読み " + out.loads + " 回）" : "") +
+        " ／ 待ち " + ms(t0, tSent) + " ／ 走り " + ms(tSent, tBack) + (tEnd ? " ／ 書き " + ms(tBack, tEnd) : ""));
+    };
     var toGas = function (reason) {
       setBusy(false);
       appendLog(els.traceLog, "is-info", "[画面の中 → GAS の道] " + item.name, String(reason || ""));
@@ -1060,6 +1133,7 @@
       done = true;
       clearTimeout(timer);
       try { w.terminate(); } catch (e) {}
+      tBack = performance.now();
       var out = (ev && ev.data) || {};
       if (out.kind !== "done") { toGas(out.reason); return; }
       var reqs = out.requests || [];
@@ -1070,6 +1144,7 @@
         if (els.quickNote) els.quickNote.textContent = "⚡ " + out.text + "（" + (Math.max(0, wallMs / 1000)).toFixed(2) + "s・直結）";
       };
       if (!reqs.length) {
+        traceTimes(out, 0);
         setBusy(false);
         report([out.text, head, "書いた所はありません（画面の中で実行）"], performance.now() - t0);
         return;
@@ -1091,6 +1166,7 @@
       }).then(function (res) {
         if (!res.ok) { toGas("書き込みが通りませんでした（HTTP " + res.status + "・何も書いていません）"); return; }
         var wallMs = performance.now() - t0;
+        traceTimes(out, performance.now());
         setBusy(false);
         state.directUndoStack.push(undoItem);
         names.forEach(function (nm) {
@@ -1114,14 +1190,22 @@
         if (els.quickNote) els.quickNote.textContent = "⚠ " + item.name + ": 届いたか分かりません（シートを確かめてください）";
       });
     };
-    w.postMessage({
+    var job = {
       src: state.quick.codeCache.src,
       name: item.name,
       ssId: state.target.id,
       sheetName: sheetName,
       selection: els.chkSync && els.chkSync.checked ? (state.selection || "") : "",
       token: state.oauthToken
-    });
+    };
+    var send = function (preJson) {
+      if (done) return;
+      usedPre = !!preJson;
+      job.pre = preJson || null;
+      tSent = performance.now();
+      w.postMessage(job);
+    };
+    if (pre) pre(send); else send(null);
     return true;
   }
 
