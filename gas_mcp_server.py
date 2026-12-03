@@ -35,18 +35,16 @@ GAS_MANAGER_INSTRUCTIONS = (
     "相手は target（ID・URL・名前）、シートは sheet で毎回名指しする（ws_look で別のシートを読んだ後も、撃つシートを外さない）。\n"
     "表を見る・答えるだけ → ws_look(target, sheet, range='A1:Z60')（中身とブック全体の健診＝気づき）。答えるときは根拠の番地と内訳・割合を添え、"
     "キャンセル・否認・表記ゆれ・前に見つけたずれが効くときは、それを反映した別の値もあわせて出す。前の手の後の数は ws_look で読み直してから答える。\n"
-    "表を直す・作る・整える・集計する頼みは、自分で手を組む前に「棚」を使う（Excel マネージャーの seiri の先撃ちと同じ）:"
-    " 1. ws_do(ask='使う人の頼みの文そのまま', target, sheet) を 1 回（先撃ち）。棚当てが確かに撃てる所は道具が 1 回で撃ち、"
-    "表の汚れ（数の列の文字の数・前後の空白）も同じ呼び出しで直し、直した所・前→後・検算と、「残り」「次の手」を返す。撃てない頼みは撃たずに、表の中身と組みかけの ops を返す。"
-    " 2. 返事の「次の手」に従う。「なし」ならそれで仕上がり＝道具をこれ以上撃たずに報告する。"
-    "残りがあるときだけ、表の実物（列にある値そのもの・範囲）から ops を組み、ws_do(ops=[{\"shelf\":…,引数}], sheet) で撃つ"
-    "（札は ws_find・棚に無い設定は shelf='api'＝Sheets API の batchUpdate の requests・"
-    "棚にも api にも無い手は shelf='script'＝Apps Script の本文。ss と sheet が使え、触るシートを控えてから撃つので ws_undo で戻る。ほかのシートも触るなら sheets に並べる）。人の判断が要る物（どちらを残す・消す）は撃たずに番地で聞く。"
-    " 3. 撃った後は検算・前→後を読む。合わない・頼みと違うなら、言い訳せず ws_undo で戻して組み直す。"
-    " 4. 報告は要点だけ 3〜5 行（何をどこに直したかを番地で・検算の数・その手に効く気づき）。経過・秒数・長い説明は書かない。"
-    "「直して」「出し直して」「整えて」「きれいに」は直す頼み＝頼みの中の崩れ（文字の数・和暦・全角・まちまちな書き方）は直して前→後を返す。"
+    "表を直す・作る・整える・集計する頼みは、頭（呼んでいる AI）が表の実物（ws_look の列にある値そのもの・範囲）から ops を組み、"
+    "ws_do(ops=[{\"shelf\":…,引数}], sheet) で撃つ。札は ws_find・棚に無い設定は shelf='api'（Sheets API の batchUpdate の requests）・"
+    "棚にも api にも無い手は shelf='script'（Apps Script の本文。ss と sheet が使え、触るシートを控えてから撃つので ws_undo で戻る。ほかのシートも触るなら sheets に並べる）。"
+    "汚れの掃除・一括の整形・まとめ棚のように頼みの文がそのまま棚に決まるときは、ws_do(ask='頼みの文そのまま', sheet) 1 回で済ませてもよい（撃てない所は撃たずに組みかけの ops を返す）。"
+    "人の判断が要る物（どちらを残す・消す）は撃たずに番地で聞く。"
+    "撃った後は検算・前→後を読み、合わない・頼みと違うなら ws_undo で戻して組み直す。"
+    "報告は要点だけ 3〜5 行（何をどこに直したかを番地で・検算の数・その手に効く気づき）。"
+    "「直して」「整えて」は頼みの中の崩れ（文字の数・和暦・全角・まちまちな書き方）も直して前→後を返す。"
     "値を消さない手は聞き返さず即撃つ。消す・上書きの ok=True は、場所が名指しで 1 つに決まるか、見せた後に「消してよい」と言われたときだけ。"
-    "頭は呼んでいる AI 自身。道具の中で別の AI を呼ぶ手は無い（ws_do が Python で一発で決め、AI は次の手だけを組む）。"
+    "頭は呼んでいる AI 自身。道具の中で別の AI を呼ぶ手は無い。"
     "GASコンボのマイマクロは shelf([{shelf:'...'}, ...]) で既存棚を束ねる「まとめ棚」として作成でき、gas('combo quick <id> list|run <名前>') で MCP からも一覧・実行できる。"
     "棚の健全性検査は gas('ws-check')、外れ・API逃げ集計は gas('ws-misses') を使う。\n"
     "GASコードを直す1手目は gas_shelf(project=プロジェクト名, query=頼み文そのまま) のみ"
@@ -56,10 +54,10 @@ GAS_MANAGER_INSTRUCTIONS = (
     "構文検査・裏送り・デプロイ未実施の補足は書かない。「複数」時は filename/func_name で絞り、「無し」の時だけ patch_function（HTML関数外・トップレベルは func_name=''）へ。"
     "GASクイックの「マイマクロ」（どのシートでも一覧に出る自分のマクロ）を作る・直す頼みは、project='マイマクロ'（Drive の単体スクリプト「GASクイック マイマクロ」）で gas_shelf → patch_function。新しいマクロは頭の手引きのすぐ下（先頭）に function 名前() で足し、すぐ上に「// 説明」「// 棚: 言い方, 言い方」。末尾 _ の関数は部品で一覧に出ない。"
     "GASコンボで頼みが棚に当たらない（撃っていません）と言われたら、コードを探さず gas('combo phrase \"頼みの文\" [ops_json]') を 1 回。棚当て・サイドバー等の元を直したら gas('combo push --ask \"変わる頼み\" ...') を 1 回（棚当ての結果を並べ・点検し・大元とアドオンへ同時に送る）。試験は回さない。"
-    "「GASコンボを入れて」「アドオンを使いたい」と言われたら、gas('setup --open') → ready になったら gas('combo addon') を 1 回撃つ。"
+    "「GASコンボを入れて」と言われたら、gas('setup --open') → ready になったら gas('combo window') を 1 回撃つ（操作窓＝Chrome 拡張のサイドパネルが開く窓と、PC の受け手を入れる。Workspace アドオンは 12/4 にやめた）。"
     "setup が needs_login なら gas('login') を撃ち（clasp も Node.js も要らない）、ブラウザに出る Google の許可だけ人に押してもらう。"
     "needs_api_enable なら開いた設定画面で「Google Apps Script API」をオンにしてもらう。"
-    "combo addon の後は、返事の install_guide を上から 1 段ずつ人に案内する（1 段言ったら押せたかを聞いて次へ・詰まったら if_stuck を言う・全部を一度に並べない）。入れ終わったら、拡張を入れていない人には chrome_extension.install_guide を同じく 1 段ずつ手ほどきする（入れ済みなら要らない）。それで終える。"
+    "combo window の後、拡張を入れていない人には返事の chrome_extension.install_guide を上から 1 段ずつ手ほどきする（1 段言ったら押せたかを聞いて次へ・詰まったら if_stuck を言う・全部を一度に並べない。入れ済みなら要らない）。それで終える。"
     "「GASコンボのテンプレートを作って」「シートをコピーするだけで使いたい」「人に配りたい」ときは gas('combo template') を 1 回撃ち、返事の install_guide（コピーを作成 → メニューの ⚡ GASコンボ → 初回の許可）を同じく 1 段ずつ手ほどきする。"
 )
 
@@ -1808,10 +1806,10 @@ def _handle_combo_command(args_list: list, client: GasClient) -> str:
     if not args_list or args_list[0].lower() in ("help", "-h", "--help"):
         return (
             "=== gas combo 使い方 ===\n"
-            "  combo push [--ask <頼み> ...]  元（combo_*_template）を直したら 1 回＝頼みを棚当てに通して並べ・公開前の点検・大元とアドオンへ同時に送る（版は上げない）\n"
-            "  combo phrase <頼みの文> [ops_json] [--no-deploy]  当たらなかった言い方を表に足して大元とアドオンへ送る\n"
+            "  combo push [--ask <頼み> ...]  元（combo_*_template）を直したら 1 回＝頼みを棚当てに通して並べ・公開前の点検・大元と操作窓へ同時に送る（版は上げない）\n"
+            "  combo phrase <頼みの文> [ops_json] [--no-deploy]  当たらなかった言い方を表に足して大元と操作窓へ送る\n"
             "  combo template [--title <name>] [--new] [--force]  テンプレート版（コピーを作成だけで使える）\n"
-            "  combo addon [--id <script_id>] [--force]   アドオン版（1 回入れれば全部のシートで使える）\n"
+            "  combo window [--id <script_id>] [--force]  操作窓（Chrome 拡張のサイドパネルが開く /exec）と PC の受け手を入れる\n"
             "  combo connect <script_id> [--lib <lib_id>] [--ver <ver>]\n"
             "  combo install <script_id> [--ss <ss_id>] [--preserve]\n"
             "  combo look <script_id> [--ss <ss_id>] [--sheet <sheet>] [--range <range>]\n"
@@ -1853,7 +1851,7 @@ def _handle_combo_command(args_list: list, client: GasClient) -> str:
             ensure_ascii=False,
             indent=2,
         )
-    if action == "addon":
+    if action in ("window", "addon"):
         aid = ""
         if len(args_list) >= 3 and args_list[1] == "--id":
             aid = args_list[2]
@@ -1974,7 +1972,7 @@ def _handle_combo_command(args_list: list, client: GasClient) -> str:
         return res.get("text") or json.dumps(res, ensure_ascii=False, indent=2)
 
     if action == "watch":
-        return "MCP からは受け手を起こせません。`py gas.py combo watch <script_id> --autostart` を 1 回撃つと、ログオンのたびに窓を出さずに自分で起きます（combo addon でも入ります）。"
+        return "MCP からは受け手を起こせません。`py gas.py combo watch <script_id> --autostart` を 1 回撃つと、ログオンのたびに窓を出さずに自分で起きます（combo window でも入ります）。"
 
     if action == "quick":
         q_act = (pos[0].lower() if pos else "list")
@@ -2094,7 +2092,7 @@ def _gas_dispatch(command: str) -> str:
             "  inspect-ui <p_or_url> [f] [--all] - Webアプリ実機画面撮影＆コントラスト監査（screenshot）\n"
             "  dock <project> [filename]         - GASドック（総合診断・100点満点・処方箋）\n"
             "  recipe [p] [--id Rxx] [--ask 文]  - 高速化レシピ棚（全12レシピ検出・自動変換）\n"
-            "  combo <template|addon|connect|install|quick|...> - GASコンボ配備・実行・マイマクロ\n"
+            "  combo <template|window|connect|install|quick|...> - GASコンボ配備・実行・マイマクロ\n"
             "  ws-check                          - Workspace棚（ws_shelves）の札・ガード整合性検査\n"
             "  ws-misses [limit]                 - Workspace棚の外れ(.ws_misses.tsv)とapi逃げ(.ws_api_uses.tsv)集計\n"
             "  ws-active [--recent]              - ブラウザ連動・今開いているスプレッドシート/文書の検知状態確認\n"
@@ -3101,7 +3099,7 @@ def _ws_run(fn, **kw):
 @safe_tool
 def ws_look(target: str = "", sheet: str = "", range: str = "", image: bool = False, ask: str = "", trace: str = "") -> str:
     """表を見る・答える（Excel マネージャーの materials に当たる）: スプレッドシート・文書の中身（値・式）と、ブック全体の健診（気づき＝ほかのシートのずれ・文字の数・表記ゆれ・状態の列・期間の欠け 等）を返す。
-    読むだけの問いは range="A1:Z60" で 1 回読んで、根拠の番地つきで答える。直す・作る頼みは先に ws_do(ask=頼みの文) の先撃ち。
+    読むだけの問いは range="A1:Z60" で 1 回読んで、根拠の番地つきで答える。直す・作る頼みは、ここで読んだ実物から ops を組んで ws_do で撃つ。
     target=URL・ID・名前・"browser"・"recent"・空（今の相手）。sheet で読むシートを名指しする（読んだシートが今の相手になるので、撃つときは ws_do に sheet を書く）。
     脇の情報に、入力規則・条件付き書式（範囲・条件・色）・固定・フィルタと表示中の行・グラフ（種類・題・横軸と系列の元の範囲・置き場所）も出る＝撃った後の確かめはこれで値として読む。
     trace="予算!I5" は式の木（Excel マネージャーの trace と同じ）: そのセルの式がどこから来ているかを、シートをまたいで深さ 3 まで返す（範囲は大きさ・数の和・文字の数を添える）。読むだけで今の相手は替えない。image=True は見た目の確認を頼まれたときだけ。"""
@@ -3117,8 +3115,8 @@ def ws_find(ask: str = "", kind: str = "") -> str:
 @mcp.tool()
 @safe_tool
 def ws_do(ask: str = "", ops: str = "", target: str = "", ok: bool = False, sheet: str = "") -> str:
-    """スプレッドシート・文書を作る・直す。1 手目は ask="使う人の頼みの文そのまま"（先撃ち＝Excel マネージャーの seiri と同じ）: 棚当てが確かに撃てる所を道具が 1 回で撃ち、直した所・前→後・検算と「残り」「次の手」を返す。撃てない頼みは撃たずに表の中身と組みかけの ops を返す。
-    次の手が「なし」なら仕上がり（これ以上撃たない）。残りだけ、表の実物（列にある値そのもの・範囲）から ops=[{"shelf":"棚",…引数}] を組んで撃つ（札は ws_find・棚に無い設定は shelf="api"＝batchUpdate の requests）。
+    """スプレッドシート・文書を作る・直す。ops=[{"shelf":"棚",…引数}] を、表の実物（ws_look の列にある値そのもの・範囲）から組んで撃つ（札は ws_find・棚に無い設定は shelf="api"＝batchUpdate の requests・それでも無い手は shelf="script"）。
+    ask="頼みの文そのまま" は、汚れの掃除・一括の整形・まとめ棚のように頼みがそのまま棚に決まるときの近道: 道具が棚当てで 1 回で撃ち、撃てない所は撃たずに組みかけの ops を返す。
     sheet=撃つシートを毎回名指しする（ws_look で別のシートを読んだ後も外さない）。target=URL・ID・名前・"new:名前"（空なら今の相手）。
     撃った後は検算・前→後を読み、合わない・頼みと違うなら ws_undo で戻して組み直す。
     値を消さない手（作成・書式・集計・整える等）は聞き返さず ok なしで即撃つ。消す・上書きの ok=True は、場所が名指しで 1 つに決まるか、見せた後に「消してよい」と言われたときだけ。止まったら消える物を見せて聞く。"""

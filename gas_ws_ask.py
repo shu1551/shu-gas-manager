@@ -3273,6 +3273,18 @@ NO_SUCH_IN_SHEETS_MSG = ("スプレッドシートには均等割付がありま
 
 
 def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope=None):
+    """頼み読みの入口。正本は JS（gas_ws_jsplan）。node が無い・落ちたときだけ、下の Python の写しで判定する（12/4）。"""
+    import gas_ws_jsplan
+    if gas_ws_jsplan.enabled():
+        try:
+            return gas_ws_jsplan.plan_js(ask, finder, kind, table, sheets, cur_sheet, last_scope)
+        except Exception:
+            gas_ws_jsplan.mark_dead()
+    return _plan_py(ask, finder, kind, table, sheets, cur_sheet, last_scope)
+
+
+def _plan_py(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope=None):
+    """Python の写し（node の無い所と試験のため）。直すときは JS の正本を先に直し、ここは揃えるだけ。"""
     cur_sheet = cur_sheet or (sheets[0] if sheets else "")
     p = Plan()
     ask = (ask or "").strip()

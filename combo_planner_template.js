@@ -520,6 +520,7 @@ var ComboPlanner = (function () {
   }
 
   // ------------------------------------------------------------------ 読み取りヘルパー
+  var _COMPOUND_TE_SPLIT_RE_JS = /(?:(?<=並べて)|(?<=そろえて)|(?<=揃えて)|(?<=消して)|(?<=削除して))(?=(?:見出し|タイトル|ヘッダ|表|全列|全体|合計|集計|グラフ|連番|番号|[A-Z]{1,3}[0-9]*列))/;
   function _clauses(askText) {
     var src = nfkc(askText);
     var saved = [];
@@ -540,10 +541,14 @@ var ComboPlanner = (function () {
       var restored = parts[i].replace(/\uE010(\d+)\uE011/g, function (_, idx) {
         return saved[parseInt(idx, 10)] || "";
       });
-      var p = restored.trim();
-      if (p.length < 2) continue;
-      if (out.length && PLACE_ONLY_RE.test(out[out.length - 1])) out[out.length - 1] = out[out.length - 1] + " " + p;
-      else out.push(p);
+      // 「重複消して連番ふり直して」＝て形の続きで次の手が始まる所でも分ける（Python の _COMPOUND_TE_SPLIT_RE と同じ）
+      var subs = restored.split(_COMPOUND_TE_SPLIT_RE_JS);
+      for (var si = 0; si < subs.length; si++) {
+        var p = subs[si].trim();
+        if (p.length < 2) continue;
+        if (out.length && PLACE_ONLY_RE.test(out[out.length - 1])) out[out.length - 1] = out[out.length - 1] + " " + p;
+        else out.push(p);
+      }
     }
     return out;
   }
@@ -2458,6 +2463,28 @@ var ComboPlanner = (function () {
       opObj.equals = eqS;
     }
 
+    // 「プルダウンを全部削除」＝範囲が無ければ表の広さ＋余白を範囲にする（Python と同じ）
+    if (shelf.name === "validation.clear" && !op.range && /全部|すべて|全て|全体|一括/.test(nfkc(text))) {
+      if (table && table.last_col) {
+        var maxCVc = Math.max(16, _colNum(table.last_col) + 4);
+        var spVc = _dataSpan(table);
+        var lastRVc = spVc ? spVc[1] : parseInt(table.total_row || ((table.header_row || 1) + 20), 10);
+        var maxRVc = Math.max(lastRVc + 10, Math.min(100, Math.floor(2000 / maxCVc)));
+        op.range = "A1:" + _colLetter(maxCVc) + maxRVc;
+      } else {
+        op.range = "A1:T100";
+      }
+      named = true;
+    }
+    // 伏せ字: 先頭・末尾に残す字数（言わなければ先頭 1 字。Python と同じ）
+    if (shelf.name === "text.mask") {
+      var tTm = nfkc(text);
+      var mKh = /(?:先頭|最初|頭)\s*([0-9]+)\s*(?:文字|字)/.exec(tTm);
+      var mKt = /(?:末尾|後ろ|最後)\s*([0-9]+)\s*(?:文字|字)/.exec(tTm);
+      if (mKh) op.keep_head = parseInt(mKh[1], 10);
+      if (mKt) op.keep_tail = parseInt(mKt[1], 10);
+      if (op.keep_head === undefined && op.keep_tail === undefined && /伏せ字|マスキング|一部を隠/.test(tTm)) op.keep_head = 1;
+    }
     if (_CMP_VALUE_SHELVES_JS[shelf.name] && op.when !== "formula") {
       _resolveCmpValueJs(op, text);
     }
@@ -2736,6 +2763,11 @@ var ComboPlanner = (function () {
         if (/^-?[0-9]+(?:\.[0-9]+)?$/.test(s)) return s;
         var res = _resolveColRefJs(s, tbl);
         if (res) return res;
+        // 「売上の単価」＝最後の「の」の後ろが列（Python と同じ）
+        if (s.indexOf("の") >= 0) {
+          var res2 = _resolveColRefJs(s.slice(s.lastIndexOf("の") + 1).trim(), tbl);
+          if (res2) return res2;
+        }
         return (tbl && Array.isArray(tbl.columns) && tbl.columns.length) ? null : s;
       }
       var pats = [
@@ -2914,13 +2946,51 @@ var ComboPlanner = (function () {
         var extExpr = _extractCalcExprJs(text, table);
         if (extExpr) op.expr = extExpr;
       }
+      if (!_hasOwn(op, "expr")) {
+        // 「数量×単価の式」＝式の字面そのもの（Python と同じ）
+        var mEqExpr = /([^\s、,。をの]{1,16}[×*÷\/＋+\-−][^\s、,。をの]{1,16}(?:[×*÷\/＋+\-−][^\s、,。をの]{1,16})*)の?(?:計算)?式/.exec(tNfkcAt);
+        if (mEqExpr) op.expr = mEqExpr[1];
+      }
       if (op.expr) op.expr = _normalizeCalcExprStrJs(op.expr, table);
       if (!_hasOwn(op, "name") && _hasOwn(op, "at")) op.name = op.at;
+      if (!_hasOwn(op, "name") && op.expr) {
+        // 「金額を数量×単価の式にして」＝頭の列が書き込み先（Python と同じ）
+        var mHeadDest = /^\s*([^\s、,。をの]{1,20}?)(?:の列|列|の欄|欄)?を\s*/.exec(tNfkcAt);
+        if (mHeadDest) {
+          var resHd = _resolveColRefJs(mHeadDest[1].trim(), table);
+          if (resHd) {
+            op.name = resHd;
+            if (!_hasOwn(op, "at") && tblColsSorted.indexOf(resHd) >= 0) op.at = resHd;
+          }
+        }
+      }
+      // 「金額の列を全部計算式にそろえて」＝既にある列を 数量×単価 の式で上書きしてそろえる（Python と同じ）
+      if (!_hasOwn(op, "expr") && table && Array.isArray(table.columns) && table.columns.length && /(?:計算式|数式|式)に(?:そろえ|揃え|統一|直|戻)/.test(tNfkcAt)) {
+        var calcNames = _colNames(text, table);
+        var targetC = op.at || (calcNames.length === 1 ? calcNames[0] : null);
+        if (!targetC) {
+          var amtCs = table.columns.filter(function (c) { return c && c.number && /金額|売上|小計|合計/.test(String(c.name || "")); });
+          if (amtCs.length === 1) targetC = amtCs[0].name;
+        }
+        if (targetC) {
+          var resTc = _resolveColRefJs(targetC, table) || targetC;
+          var colNms = table.columns.map(function (c) { return String((c && c.name) || ""); });
+          var qCol = null, pCol = null;
+          for (var qi = 0; qi < colNms.length; qi++) { if (/数量|個数|件数|人数|時間/.test(colNms[qi])) { qCol = colNms[qi]; break; } }
+          for (var pi2 = 0; pi2 < colNms.length; pi2++) { if (/単価|価格|時給/.test(colNms[pi2])) { pCol = colNms[pi2]; break; } }
+          if (qCol && pCol && resTc !== qCol && resTc !== pCol) {
+            op.at = resTc;
+            op.name = resTc;
+            op.expr = qCol + "*" + pCol;
+            named = true;
+          }
+        }
+      }
       if (!_hasOwn(op, "name") && op.expr) {
         var mAfter = /(?:(?:掛け|かけ|足[しす]|た[しす]|引[いけく]|ひ[いけく]|割[っりる]|わ[っりる]|乗算|加算|減算|除算)(?:て|た|算)?|[×*＊÷\/／＋+−\-][^\s、,。をの]{1,20}?で)\s*(.+)$/.exec(tNfkcAt);
         if (mAfter) {
           var afterOp = mAfter[1];
-          var mDest = /([^\s、,。をの]{1,20}?)(?:の列|列|の欄|欄)?(?:を(?:出し|求め|計算|足し|追加|作|入れ)|に(?:出し|入れ|して))/.exec(afterOp);
+          var mDest = /([^\s、,。をの]{1,20}?)(?:の列|列|の欄|欄)?(?:を(?:右端に|左端に|末尾に|先に|隣に)?(?:出し|求め|計算|足し|追加|作|入れ)|に(?:出し|入れ|して))/.exec(afterOp);
           var candNm = mDest ? mDest[1].trim() : "";
           if (candNm === "数式" || candNm === "式" || candNm === "計算式" || candNm === "計算結果" || candNm === "結果" || candNm === "値") {
             var afterCols = _colNames(afterOp, table);
@@ -3678,7 +3748,7 @@ var ComboPlanner = (function () {
   }
 
   var _READ_ONLY_MUTATE_RE_JS = /並べて|並べ替|ソート|絞り込|フィルタ|抽出|消して|消す|削除|取り除|捨て|外して|外す|解除|塗|色[をに]?付|色[をに]?つ|色[をに]?変|色にして|太字|斜体|罫線|固定|フリーズ|非表示|隠して|再表示|追加|足して|作って|作成|入れて|入力|書[きくい]|書き換|置換|直して|そろえて|揃えて|整えて|変換|グラフ|ピボット|集計表|別シート|コピー|複製|移動|変更|保護|結合|幅を|高さを|広げて|狭めて|大きくして|小さくして|プルダウン|リストを作|ハイライト|目立たせ|だけ(?:出し|見せ|表示|残し|絞)|のみ(?:出し|見せ|表示)|にして(?:くれ|もらえ|くださ|いただ)?[?？]?$|(?<!教え)(?<!見せ)(?:てくれ|てもらえ|ていただ)|てほしい|て欲しい|お願い/;
-  var _READ_ONLY_QUERY_RE_JS = /[?？]|どこ|どれ|だれ|誰|どんな|何が|何を|何が入|いくつ|何件|何人|何行|何列|何個|何社|何名|いくら|何円|何%|ありますか|あるか|いるか|ですか|ますか|でしょうか|どうなって|教えて|知りたい|確認したい|構成を|概要を|中身を|一覧を|おかしな|おかしい|異常|エラー|不備|ミス|間違|崩れ/;
+  var _READ_ONLY_QUERY_RE_JS = /[?？]|どこ|どれ|だれ|誰|どんな|何が|何を|何が入|いくつ|何件|何人|何行|何列|何個|何社|何名|いくら|何円|何%|ありますか|あるか|いるか|ですか|ますか|でしょうか|どうなって|教えて|知りたい|確認したい|構成を|概要を|中身を|一覧を|おかしな|おかしい|異常|エラー|不備|ミス|間違|崩れ|(?:重複して|入って|合って|ずれて|漏れて|抜けて)?(?:いないか|いるか|あるか)|(?:見て|確かめて|チェックして|点検して|診断して)(?!.*ボックス)|洗い出し|洗い出す|ピックアップ|挙げて|リストアップ/;
 
   function _chartSummaryOpsJs(op, clause, table) {
     if (!table || !Array.isArray(table.columns) || !table.columns.length || op.edit || op.transpose) return null;
@@ -3747,7 +3817,7 @@ var ComboPlanner = (function () {
     }
     if (!valCols.length) return null;
     if (!func && valCols.length >= 2 && !/集計|合計|平均/.test(cN)) return null;
-    if (!func && !/集計|合計|平均/.test(cN) && /並べて|並べた|と[^、。]{1,12}を/.test(cN)) {
+    if (!func && !/集計|合計|平均/.test(cN) && /並べて|並べた|([^\s、。をにのがは]{1,12})と([^\s、。をにのがは]{1,12})を/.test(cN)) {
       var numCntJs = 0;
       for (var nci = 0; nci < table.columns.length; nci++) {
         var ncObj = table.columns[nci];
@@ -3933,6 +4003,11 @@ var ComboPlanner = (function () {
     }
     // 音声の「青」の化け（「タイトルを合おにして」）と、「顧客名で選択して表示できるようにして」＝その列のプルダウン（Python と同じ・12/3）
     askText = askText.replace(/を合おう?/g, "を青");
+    // 誤爆しない確定的な音声の聞き違い・ひらがな書き（Python の _VOICE_NORM_PAIRS と同じ並び）
+    askText = nfkc(askText);
+    var _VOICE_PAIRS = [["プルタウン", "プルダウン"], ["ブルタウン", "プルダウン"], ["ブルダウン", "プルダウン"], ["プルダウンメニュー", "プルダウン"],
+      ["中央土台", "中央揃え"], ["中央ぞろえ", "中央揃え"], ["左ぞろえ", "左揃え"], ["右ぞろえ", "右揃え"], ["ふり直", "振り直"], ["ふりなおし", "振り直し"]];
+    for (var vpi = 0; vpi < _VOICE_PAIRS.length; vpi++) askText = askText.split(_VOICE_PAIRS[vpi][0]).join(_VOICE_PAIRS[vpi][1]);
     // 音声入力で色がひらがな・カタカナになる（「タイトルをくろ」「合計行をみどりにして」）。助詞の後ろで色の言い方が続く所だけ漢字に（Python と同じ・12/3）
     askText = nfkc(askText).replace(/(?<=[をはのでにも])(ちゃいろ|チャイロ|むらさき|ムラサキ|はいいろ|ハイイロ|きいろ|キイロ|みどり|ミドリ|くろ|クロ|あか|アカ|あお|アオ|しろ|シロ)(?:いろ|色)?(?:う(?=[。、!！]?$))?(?=に|く(?:して|する|なる|$)|で|っぽ|系|[。、!！]|して|$)/g, function (m0, k) {
       var hira = k.replace(/[ァ-ヶ]/g, function (ch) { return String.fromCharCode(ch.charCodeAt(0) - 0x60); });
@@ -4229,6 +4304,18 @@ var ComboPlanner = (function () {
           ensureBoost("calc.col");
         } else if (/重複|ダブ/.test(c) && /調べ|確認|チェック|ないか|探し|見つけ|色|目立|ハイライト/.test(c) && !hasRemoveAct && _byName["cf.dup"]) {
           ensureBoost("cf.dup");
+        } else if (/連番|振り直|通し番号|番号を[振付]/.test(c) && !/消|削除|挿入|別シート|日付/.test(c) && _byName["renumber"]) {
+          ensureBoost("renumber");
+        } else if (/(?:新しい|空の)?(?:シート|タブ)を?(?:追加|作成|作|足|増や)/.test(c.replace(QUOTE_RE_G, " ")) && !/消|削除|複製|コピー|移動|並べ|名前を?変|目次|インデックス/.test(c.replace(QUOTE_RE_G, " ")) && _byName["sheet.add"]) {
+          ensureBoost("sheet.add");
+        } else if (/(?:シート|タブ).*(?:隠|非表示)/.test(c.replace(QUOTE_RE_G, " ")) && !/列|行|グリッド|枠線/.test(c.replace(QUOTE_RE_G, " ")) && _byName["sheet.hide"]) {
+          ensureBoost("sheet.hide");
+        } else if (/(?:シート|タブ).*(?:再表示|表示して|戻して|見せ)/.test(c.replace(QUOTE_RE_G, " ")) && !/列|行|フィルタ|だけ|のみ|グリッド|枠線/.test(c.replace(QUOTE_RE_G, " ")) && _byName["sheet.show"]) {
+          ensureBoost("sheet.show");
+        } else if (/(?:すべて|全て|全部)?(?:空欄|空白|空っぽ|ブランク)(?:に|へ)(?:変え|直|し)/.test(c.replace(QUOTE_RE_G, " ")) && !/背景|色|条件|埋め|埋める|削除|行を|列を/.test(c) && _byName["clear.values"]) {
+          ensureBoost("clear.values");
+        } else if (/提出前.*チェック|表を?チェック|エラーが?ないか|問題が?ないか|壊れていないか/.test(c) && !/ボックス|box/i.test(c) && _byName["audit.check"]) {
+          ensureBoost("audit.check");
         } else if (hasCalcDiffCue) {
           ensureBoost("calc.diff");
         } else if (hasCalcCue) {
@@ -4425,6 +4512,20 @@ var ComboPlanner = (function () {
       var op = bRes.op;
       var missing = bRes.missing;
       var named = bRes.named;
+      // 「C列の重複消して連番ふり直して」＝連番の列は前の手の列を引き継ぐ（Python と同じ）
+      if (top.name === "renumber" && !op.col && p.ops.length) {
+        var prevOpR = p.ops[p.ops.length - 1];
+        var prevColR = prevOpR.col || (Array.isArray(prevOpR.cols) ? prevOpR.cols[0] : null);
+        if (!prevColR && prevOpR.range) {
+          var mPcR = /^([A-Z]{1,3})[0-9]+/.exec(String(prevOpR.range));
+          if (mPcR) prevColR = mPcR[1];
+        }
+        if (prevColR) {
+          op.col = prevColR;
+          named = true;
+          missing = missing.filter(function (mm) { return mm !== "col"; });
+        }
+      }
 
       if (p.ops.length && p.ops[p.ops.length - 1].shelf === top.name) {
         var prev = p.ops[p.ops.length - 1];

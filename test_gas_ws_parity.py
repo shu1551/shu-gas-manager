@@ -164,7 +164,7 @@ def test_planner_parity_between_python_and_js():
         py_top = py_picks[0]["name"] if py_picks else ""
         assert js_r["top"] == py_top, f"[{item['ask']}] 1位棚不一致: py={py_top} vs js={js_r['top']}"
 
-        py_plan = A.plan(item["ask"], finder, item["kind"], item["table"], item["sheets"], item["curSheet"])
+        py_plan = A._plan_py(item["ask"], finder, item["kind"], item["table"], item["sheets"], item["curSheet"])
         py_op_shelves = [o.get("shelf") for o in py_plan.ops]
         assert js_r["opShelves"] == py_op_shelves, (
             f"[{item['ask']}] ops棚不一致: py={py_op_shelves} vs js={js_r['opShelves']}"

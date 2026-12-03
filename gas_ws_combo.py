@@ -32,8 +32,8 @@ PLANNER_TEMPLATE = HERE / "combo_planner_template.js"
 PHRASES_PATH = HERE / "combo_phrases.json"   # 言い方の表（頼み→ops。combo phrase で足す。全員に配る覚え）
 SERVER_TEMPLATE = HERE / "combo_server_template.gs"
 SIDEBAR_TEMPLATE = HERE / "combo_sidebar_template.html"
-ADDON_TEMPLATE = HERE / "combo_addon_template.gs"
-DEFAULT_ADDON_TITLE = "GASコンボ（アドオン）"
+ADDON_TEMPLATE = HERE / "combo_window_template.gs"   # 操作窓（12/4 に Workspace アドオンのカードはやめた）
+DEFAULT_ADDON_TITLE = "GASコンボ（操作窓）"
 DEFAULT_COMBO_TEMPLATE_TITLE = "GASコンボ テンプレート"
 
 COMBO_FILE_NAMES = ("appsscript", "Engine", "ComboPlanner", "ComboServer", "ComboSidebar")
@@ -509,7 +509,7 @@ def _planner_eval(ask, table=None):
 
 def push_combo_dev(client=None, state_path=None, asks=None, dry_run=False):
     """元（combo_*_template と言い方の表）を直したら、これ 1 回で届く。
-    大元ライブラリとアドオンへ同時に送り、操作窓（/exec）の版だけ上げる。大元の版は上げない（アドオンは開発モードでつなぐ）。
+    大元ライブラリと操作窓へ同時に送り、操作窓（/exec）の版だけ上げる。大元の版は上げない（操作窓は開発モードでつなぐ）。
     テンプレート（人がコピーする物）は版でつなぐので、配る節目に combo template で上げる。"""
     import time as _time
     from concurrent.futures import ThreadPoolExecutor
@@ -565,11 +565,11 @@ def push_combo_dev(client=None, state_path=None, asks=None, dry_run=False):
             checks = list(checks or []) + [f"直結の合い言葉を操作窓へ渡せませんでした: {e_tok}"]
     return {"ok": True, "mode": "push", "checks": checks, "leak": leak_line, "engineLibId": lib_id, "addon": addon_sid, "window": webapp_url,
             "seconds": round(_time.time() - t0, 1),
-            "next": "アドオン（カード・操作窓）は次に開いたときから新しいコード。テンプレートは配る節目に combo template"}
+            "next": "操作窓（拡張のサイドパネル）は次に開いたときから新しいコード。テンプレートは配る節目に combo template"}
 
 
 def add_combo_phrase(ask, ops=None, deploy=True, client=None, path=None):
-    """当たらなかった頼みを言い方の表に足し、大元とアドオンへ送るまでを 1 回で。
+    """当たらなかった頼みを言い方の表に足し、大元と操作窓へ送るまでを 1 回で。
     ops を省くと棚当ての「近い候補」を使う。既に一発で当たる頼みは足さない。"""
     import subprocess
     import time as _time
@@ -776,8 +776,8 @@ def build_combo_connector_files(
 
 
 def build_combo_addon_files(engine_lib_id, engine_version, lib_symbol="shucomboengine", webapp_url="", development_mode=True):
-    """Google Workspace アドオン版 GASコンボのファイル（appsscript・コード・ComboPlanner）を組み立てる。
-    1 回インストールすれば全部のスプレッドシートに出る（シートごとのつなぎコードは要らない）。"""
+    """GASコンボの操作窓（ウェブアプリ /exec。Chrome 拡張のサイドパネルが開く）のファイル（appsscript・コード・ComboPlanner）を組み立てる。
+    12/4 に Workspace アドオン（シート右端のカード・テストデプロイ・未確認アプリの許可）はやめた。関数名と状態の鍵（addon_sid）は前のまま。"""
     if not str(engine_lib_id or "").strip():
         raise ValueError("つなぐ大元ライブラリが決まっていません（install_combo_addon が自分の Drive に作ります）")
     sym = str(lib_symbol or "shucomboengine").strip()
@@ -786,7 +786,7 @@ def build_combo_addon_files(engine_lib_id, engine_version, lib_symbol="shucomboe
         "runtimeVersion": "V8",
         "exceptionLogging": "STACKDRIVER",
         # Sheets の高度なサービスを入れると、このプロジェクトで Sheets API が有効になる（操作窓の直結の道＝画面から Sheets API を直接叩く 0.3 秒の道に要る。無いと 403）
-        # 大元は「いつも最新」（開発モード）でつなぐ＝元を直して大元へ送れば、版を上げずにアドオンに届く（アドオンは持ち主が使う物）
+        # 大元は「いつも最新」（開発モード）でつなぐ＝元を直して大元へ送れば、版を上げずに操作窓に届く（操作窓は持ち主が使う物）
         "dependencies": {"libraries": [{"userSymbol": sym, "libraryId": engine_lib_id, "version": str(engine_version or "1"), "developmentMode": bool(development_mode)}],
                          "enabledAdvancedServices": [{"userSymbol": "Sheets", "serviceId": "sheets", "version": "v4"}]},
         "oauthScopes": [
@@ -798,15 +798,7 @@ def build_combo_addon_files(engine_lib_id, engine_version, lib_symbol="shucomboe
             "https://www.googleapis.com/auth/script.external_request",
             "https://www.googleapis.com/auth/script.locale",
         ],
-        "addOns": {
-            "common": {"name": "GASコンボ", "logoUrl": "https://www.gstatic.com/images/icons/material/system/1x/bolt_black_48dp.png"},
-            "sheets": {"homepageTrigger": {"runFunction": "onHome"}, "onFileScopeGrantedTrigger": {"runFunction": "onFileScopeGranted"}},
-            "docs": {"homepageTrigger": {"runFunction": "onHome"}, "onFileScopeGrantedTrigger": {"runFunction": "onFileScopeGranted"}},
-        },
         "webapp": {"executeAs": "USER_ACCESSING", "access": "MYSELF"},   # 操作窓（前のサイドバーの HTML）を別の窓で開く
-        # Workspace アドオンを正式にデプロイするには、外へ通信する先の一覧が要る（AI の API 鍵の道・Sheets API・書き出し）
-        "urlFetchWhitelist": ["https://generativelanguage.googleapis.com/", "https://api.anthropic.com/",
-                              "https://sheets.googleapis.com/", "https://www.googleapis.com/", "https://docs.google.com/"],
     }
     code = ADDON_TEMPLATE.read_text(encoding="utf-8").replace("{lib_symbol}", sym).replace("{webapp_url}", str(webapp_url or ""))
     planner = next(f for f in build_combo_files() if f["name"] == "ComboPlanner")
@@ -818,8 +810,7 @@ def build_combo_addon_files(engine_lib_id, engine_version, lib_symbol="shucomboe
 
 
 def install_combo_addon(addon_id="", force_engine_update=False, client=None, state_path=None, window_json=None):
-    """アドオン版を作る・入れ直す。大元ライブラリを最新にし、アドオンのプロジェクトへ push する。
-    テスト デプロイ（Test latest code）は最新のコードで動くので、2 回目からはこれだけで全部のシートに効く。"""
+    """操作窓を作る・入れ直す。大元ライブラリを最新にし、操作窓のプロジェクトへ push して /exec のデプロイを上げる。"""
     is_real_client = client is None
     if client is None:
         from gas_client import GasClient
@@ -866,7 +857,7 @@ def install_combo_addon(addon_id="", force_engine_update=False, client=None, sta
             deliver_bridge_token(client, sid, st, spath)
         except Exception:
             pass
-    res = {"ok": True, "mode": "addon", "scriptId": sid, "engineLibId": lib_id, "engineVersion": ver, "window": webapp_url,
+    res = {"ok": True, "mode": "window", "scriptId": sid, "engineLibId": lib_id, "engineVersion": ver, "window": webapp_url,
            "editor": f"https://script.google.com/home/projects/{sid}/edit"}
     # PC の AI 受け手（Chrome 拡張からの直結）を、ログオンのたびに自分で起きるようにして今も起こす（テスト用の偽クライアント時は本番スタートアップを触らない）
     if is_real_client:
@@ -876,13 +867,8 @@ def install_combo_addon(addon_id="", force_engine_update=False, client=None, sta
             res["watcher"] = f"受け手を起こせませんでした: {e}"
     else:
         res["watcher"] = "テスト実行のためスキップ"
-    if created:
-        res["next"] = ("初回だけ、人がアドオンを入れる（AI は install_guide を上から 1 段ずつ読み上げ、"
-                       "押せたかを聞いてから次の段へ進む。全部を一度に並べない）")
-    else:
-        res["next"] = ("入れ直し済み（次に右の枠を開いたときから新しいコードで動きます）。"
-                       "シートの右端に ⚡ GASコンボが無い人＝まだ入れていない人には install_guide で案内する")
-    res["install_guide"] = _addon_install_guide(res["editor"])
+    res["next"] = ("操作窓を入れ直しました。使うのは Chrome 拡張のサイドパネル（Alt+G）です。"
+                   "拡張を入れていない人には chrome_extension.install_guide を上から 1 段ずつ案内する")
     ext_dir = str(HERE / "ws_browser_ext")
     res["chrome_extension"] = {
         "folder": ext_dir,
@@ -897,28 +883,10 @@ def install_combo_addon(addon_id="", force_engine_update=False, client=None, sta
              "if_stuck": "一覧に「GASコンボ ブラウザ連動」がもうあるなら入れ済みです。次へ"},
             {"step": 4, "say": "右上のパズルの形のアイコン（拡張機能）を押し、「GASコンボ ブラウザ連動」の横のピンを押して、ツールバーに留めてください"},
             {"step": 5, "say": "スプレッドシートを開いて、留めた拡張のアイコン（または Alt+G）を押すと、右のサイドパネルに GASコンボが開きます。タブを替えると相手のシートも替わります",
-             "if_stuck": "Alt+G が効かないときは chrome://extensions/shortcuts で「GASコンボをサイドパネルに開く」のキーを確かめる。パネルに「番地がまだありません」と出たら combo addon を撃ってからパネルを開き直す"},
+             "if_stuck": "Alt+G が効かないときは chrome://extensions/shortcuts で「GASコンボをサイドパネルに開く」のキーを確かめる。パネルに「番地がまだありません」と出たら combo window を撃ってからパネルを開き直す"},
         ],
     }
     return res
-
-
-def _addon_install_guide(editor_url):
-    """アドオンを人が入れるときの手ほどき（画面の名前は 2026-11 の Apps Script・スプレッドシートの表示のまま）。
-    AI が 1 段ずつ読み上げ、押せたかを聞いてから次へ進むための台本。"""
-    return [
-        {"step": 1, "say": f"この番地を開いてください: {editor_url}（Apps Script の編集画面が開きます。AI がブラウザを開けるなら AI が開く）"},
-        {"step": 2, "say": "右上の青い「デプロイ」ボタンを押し、出てきた一覧の「デプロイをテスト」を押してください"},
-        {"step": 3, "say": "「デプロイをテスト」の窓が開きます。窓の右側を下へ送ると「Google Workspace アドオン」の段があります"
-                           "（デプロイ: Test latest code、Application(s): Sheets）。その段の「インストール」を押し、最後に右下の「完了」を押してください",
-         "if_stuck": "「インストール」ではなく「アンインストール」と出ているなら、もう入っています。「完了」を押して次へ"},
-        {"step": 4, "say": "使いたいスプレッドシートを開いてください（開いていたら再読み込み F5）。画面の右端の縦に並んだアイコンに ⚡（GASコンボ）があるので押してください",
-         "if_stuck": "見えないときは右端のアイコン列の下の「…」（その他のアドオン）の中にあります。それでも無ければシートを再読み込み"},
-        {"step": 5, "say": "初回だけ権限の画面が出ます。「アクセスを承認」→ ご自分のアカウントを選ぶ →「このアプリは Google で確認されていません」と出たら、"
-                           "ご自分の Drive に作ったアドオンなので「詳細」→「GASコンボ（アドオン）（安全ではないページ）に移動」→ 許可の一覧で「すべて選択」に印を付けて「続行」",
-         "if_stuck": "「続行」を押した後に右の枠が白いままなら、枠を閉じてもう一度 ⚡ を押す"},
-        {"step": 6, "say": "右の枠に GASコンボが出たら入れ終わりです。頼みを書いて「実行」で使えます（入れるのはこの 1 回だけで、ほかのスプレッドシートでも右端の ⚡ から使えます）"},
-    ]
 
 
 def install_combo_connector(
@@ -1290,7 +1258,7 @@ def create_combo_template(
             {"step": 4, "say": "初回だけ「承認が必要です」と出ます。「続行」→ ご自分のアカウントを選ぶ →「このアプリは Google で確認されていません」と出たら、"
                                "ご自分のコピーに付いたスクリプトなので「詳細」→「〜（安全ではないページ）に移動」→「すべて選択」に印を付けて「続行」",
              "if_stuck": "許可の後に何も開かなければ、もう一度「⚡ GASコンボ」→「操作窓（サイドバー）を開く」"},
-            {"step": 5, "say": "右にサイドバーが出たら使えます。頼みを書いて「実行」。このコピーの中だけで使えます（ほかのシートでも使いたいときはアドオン版）"},
+            {"step": 5, "say": "右にサイドバーが出たら使えます。頼みを書いて「実行」。このコピーの中だけで使えます（ほかのシートでも使いたいときは Chrome 拡張のサイドパネル）"},
         ],
     }
 
@@ -2449,7 +2417,7 @@ BRIDGE_TOKEN_PATH = HERE / ".combo_bridge_token"
 def ensure_bridge_token(window_json=None):
     """拡張の直結の合い言葉を用意し、拡張のフォルダ（combo_window.json）にも書く。
     操作窓は同じ合い言葉を人ごとの設定（UserProperties）から受け取り、拡張は合わない頼みを中継しない
-    ＝ほかの人のアドオンの窓から直結 AI を呼ばせない。合い言葉は手元にだけ置く（.gitignore 済み・公開しない）。"""
+    ＝ほかの人の操作窓から直結 AI を呼ばせない。合い言葉は手元にだけ置く（.gitignore 済み・公開しない）。"""
     import secrets
     tok = ""
     try:
@@ -2476,7 +2444,7 @@ def ensure_bridge_token(window_json=None):
 
 
 def deliver_bridge_token(client, addon_sid, st, spath):
-    """合い言葉を操作窓（アドオン経由で人ごとの設定）へ渡す。渡し済みなら何もしない。"""
+    """合い言葉を操作窓（人ごとの設定）へ渡す。渡し済みなら何もしない。"""
     tok = ensure_bridge_token()
     import hashlib
     h = hashlib.sha256(tok.encode("utf-8")).hexdigest()[:16]
@@ -2708,8 +2676,8 @@ def _run_cli(argv=None):
     p_tmpl.add_argument("--new", action="store_true", help="記録を無視してテンプレートを新しく作り直す")
     p_tmpl.add_argument("--force", action="store_true", help="大元ライブラリの版を必ず上げる")
 
-    p_addon = sub.add_parser("addon", help="GASコンボを Google Workspace アドオンとして作る・入れ直す（シートごとのつなぎコード不要）")
-    p_addon.add_argument("--id", default="", help="アドオンのスクリプトID（省略時は前回作った物・無ければ新しく作る）")
+    p_addon = sub.add_parser("window", aliases=["addon"], help="GASコンボの操作窓（Chrome 拡張のサイドパネルが開く /exec）を作る・入れ直す")
+    p_addon.add_argument("--id", default="", help="操作窓のスクリプトID（省略時は前回作った物・無ければ新しく作る）")
     p_addon.add_argument("--force", action="store_true", help="大元ライブラリの版を必ず上げる")
 
     p_conn = sub.add_parser("connect", help="スプレッドシート側へ大元ライブラリ shu-gas-combo-engine の30行繋ぎコードを配置する")
@@ -2719,9 +2687,9 @@ def _run_cli(argv=None):
     p_conn.add_argument("--lib-id", default="", help="大元ライブラリのスクリプトID")
     p_conn.add_argument("--lib-ver", default="", help="大元ライブラリのバージョン番号")
 
-    p_push = sub.add_parser("push", help="元を直したら 1 回＝大元とアドオンへ同時に送る（版は上げない・テンプレートは配る節目に template）")
+    p_push = sub.add_parser("push", help="元を直したら 1 回＝大元と操作窓へ同時に送る（版は上げない・テンプレートは配る節目に template）")
     p_push.add_argument("--ask", action="append", default=[], help="送る前に棚当てに通して見る頼み（何本でも）")
-    p_phr = sub.add_parser("phrase", help="当たらなかった頼みを言い方の表に足し、大元とアドオンへ送るまで 1 回で")
+    p_phr = sub.add_parser("phrase", help="当たらなかった頼みを言い方の表に足し、大元と操作窓へ送るまで 1 回で")
     p_phr.add_argument("ask", help="頼みの文（例: タイトルの文字を赤）")
     p_phr.add_argument("ops", nargs="?", default="", help="撃つ ops の JSON（省くと棚当ての近い候補）")
     p_phr.add_argument("--no-deploy", action="store_true", help="入れ直さない（表に足して試験だけ）")
@@ -2782,7 +2750,7 @@ def _run_cli(argv=None):
     if args.cmd == "template":
         print(json.dumps(create_combo_template(title=args.title, new=args.new, force_engine_update=args.force, client=client), ensure_ascii=False, indent=2))
         return 0
-    if args.cmd == "addon":
+    if args.cmd in ("window", "addon"):
         print(json.dumps(install_combo_addon(addon_id=args.id, force_engine_update=args.force, client=client), ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "connect" or (args.cmd == "install" and getattr(args, "connector", False)):

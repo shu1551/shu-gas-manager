@@ -85,7 +85,8 @@ def test_mcp_ws_only_mode_and_description_size(monkeypatch):
     tree = ast.parse(src)
     docs = {n.name: ast.get_docstring(n) for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in A_WS}
     assert set(docs) == set(A_WS) and sum(len(d) for d in docs.values()) <= 1500
-    assert docs["ws_do"].index("ask=") < docs["ws_do"].index("ops=")
+    assert docs["ws_do"].index("ops=") < docs["ws_do"].index("ask=")   # 12/4〜 AI が ops を組むのが先・ask は近道
+    assert "先撃ち" not in docs["ws_do"] and "先撃ち" not in docs["ws_look"]
     assert 'GAS_MCP_ONLY' in src
 
 

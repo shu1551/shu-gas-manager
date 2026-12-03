@@ -299,10 +299,10 @@ def test_combo_planner_honest_color_and_find_ask():
         "const ctx = vm.createContext({});\n"
         "vm.runInContext(data.plannerJs, ctx);\n"
         "const P = ctx.ComboPlanner;\n"
-        "const miss = P.plan('表題の字を赤くしといて', 'sheet', data.table, ['売上'], '売上', null);\n"
+        "const miss = P.plan('表題の字をどーんと赤っぽく', 'sheet', data.table, ['売上'], '売上', null);\n"
         "const del = P.plan('いらない行を消して', 'sheet', data.table, ['売上'], '売上', null);\n"
-        "P.learn('表題の字を赤くしといて', miss.suggest);\n"
-        "const hit = P.plan('表題の字を赤くしといて。', 'sheet', data.table, ['売上'], '売上', null);\n"
+        "P.learn('表題の字をどーんと赤っぽく', miss.suggest);\n"
+        "const hit = P.plan('表題の字をどーんと赤っぽく。', 'sheet', data.table, ['売上'], '売上', null);\n"
         "process.stdout.write(JSON.stringify({ miss, del, hit }));\n"
     )
     sg = _run_node_json(node_sg, {"plannerJs": planner_js, "table": TITLE_TABLE})
@@ -529,10 +529,10 @@ const rUndo2 = ctx.comboUndo({});
 const colorFinal = fcolors[0][0];
 
 // 当たらない頼み → 近い候補 →［はい］で覚える → 次は一発で撃つ
-const rMiss = ctx.comboRunAsk({ ask: 'タイトルをどーんと赤に', backup: false, fastUndo: true });
-const rLearn = ctx.comboLearn({ ask: 'タイトルをどーんと赤に', ops: rMiss.plan && rMiss.plan.suggest, key: ctx.ComboPlanner.learnKey('タイトルをどーんと赤に') });
+const rMiss = ctx.comboRunAsk({ ask: '表題の字をどーんと赤っぽく', backup: false, fastUndo: true });
+const rLearn = ctx.comboLearn({ ask: '表題の字をどーんと赤っぽく', ops: rMiss.plan && rMiss.plan.suggest, key: ctx.ComboPlanner.learnKey('表題の字をどーんと赤っぽく') });
 const rLearned = ctx.comboGetLearned({});
-const rHitLearned = ctx.comboRunAsk({ ask: 'タイトルをどーんと赤に。', backup: false, fastUndo: true });
+const rHitLearned = ctx.comboRunAsk({ ask: '表題の字をどーんと赤っぽく。', backup: false, fastUndo: true });
 const bgAfterLearned = fcolors[0][0];
 ctx.comboUndo({});
 
@@ -1414,20 +1414,20 @@ process.stdout.write(ctx.__out);
     assert res["skipFormat"] is False and res["needWrite"] is False and res["needShape"] is True
 
 
-def test_addon_files_have_workspace_manifest_library_and_planner(tmp_path):
-    """アドオン版：Sheets の Workspace アドオンの定義・大元ライブラリ・棚当てが揃い、つなぎコードに頼らない"""
+def test_window_files_have_webapp_library_and_planner_without_addon(tmp_path):
+    """操作窓（12/4 に Workspace アドオンをやめた）: ウェブアプリ・大元ライブラリ・棚当てが揃い、アドオンの宣言とカードは無い"""
     files = combo_mod.build_combo_addon_files("LIB_X", "7")
     by = {f["name"]: f for f in files}
     assert set(by) == {"appsscript", "コード", "ComboPlanner"}
     man = json.loads(by["appsscript"]["source"])
-    assert man["addOns"]["sheets"]["homepageTrigger"]["runFunction"] == "onHome"
-    assert man["dependencies"]["libraries"][0] == {"userSymbol": "shucomboengine", "libraryId": "LIB_X", "version": "7", "developmentMode": True}   # 大元を開発モードでつなぐ（combo push がすぐ届く・3ad4842）
+    assert "addOns" not in man and "urlFetchWhitelist" not in man
+    assert man["dependencies"]["libraries"][0] == {"userSymbol": "shucomboengine", "libraryId": "LIB_X", "version": "7", "developmentMode": True}
     assert man["dependencies"]["enabledAdvancedServices"][0]["serviceId"] == "sheets"   # 操作窓の直結の道（Sheets API）に要る
     assert man["webapp"]["executeAs"] == "USER_ACCESSING"
     code = by["コード"]["source"]
-    assert "{lib_symbol}" not in code and "shucomboengine.comboRunAsk" in code and "ComboPlanner.plan" in code
-    assert "fastUndo: true" in code            # 取り消しのための記録を取る
-    assert "getActiveSpreadsheet" in code      # シートごとの許可なしで今のシートを相手にする
+    assert "{lib_symbol}" not in code and "shucomboengine.comboRunAsk" in code
+    assert "CardService" not in code and "onHome" not in code
+    assert "function doGet(" in code and "comboSaveConfig" in code   # 拡張のサイドパネル・合い言葉の受け渡し
     with pytest.raises(ValueError):
         combo_mod.build_combo_addon_files("", "1")
 

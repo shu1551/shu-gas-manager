@@ -47,7 +47,7 @@
   }
 
   // 直結の合い言葉（py gas.py combo addon / combo push が combo_window.json に書く）。
-  // 本人の操作窓だけが同じ合い言葉を持つ＝ほかの人のアドオンの窓からは PC の AI・記録取込を呼べない
+  // 本人の操作窓だけが同じ合い言葉を持つ＝ほかの人の操作窓からは PC の AI・記録取込を呼べない
   let _tokenPromise = null;
   function bridgeToken() {
     if (!_tokenPromise) {

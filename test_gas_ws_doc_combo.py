@@ -15,24 +15,18 @@ NODE_AVAILABLE = subprocess.run(["node", "--version"], capture_output=True).retu
 needs_node = pytest.mark.skipif(not NODE_AVAILABLE, reason="Node.js が必要です")
 
 
-def test_addon_manifest_includes_docs_scope_and_trigger():
-    """アドオン版 manifest に documents スコープと docs トリガーが含まれること。"""
-    files = C.build_combo_addon_files(
-        engine_lib_id="LIB_ENG_DOC",
-        engine_version="5",
-        webapp_url="https://script.google.com/macros/s/AKfy_DOC/dev",
-    )
-    by_name = {f["name"]: f["source"] for f in files}
-    manifest = json.loads(by_name["appsscript"])
+def test_window_manifest_includes_docs_scope():
+    """操作窓の manifest に documents の許可が含まれること（12/4 に Workspace アドオンのトリガーはやめた）。"""
+    files = C.build_combo_addon_files(engine_lib_id="LIB_ENG_DOC", engine_version="5",
+                                      webapp_url="https://script.google.com/macros/s/AKfy_DOC/exec")
+    manifest = json.loads({f["name"]: f["source"] for f in files}["appsscript"])
     assert "https://www.googleapis.com/auth/documents" in manifest["oauthScopes"]
-    assert "docs" in manifest["addOns"]
-    assert manifest["addOns"]["docs"]["homepageTrigger"]["runFunction"] == "onHome"
-    assert manifest["addOns"]["docs"]["onFileScopeGrantedTrigger"]["runFunction"] == "onFileScopeGranted"
+    assert "addOns" not in manifest
 
 
 @needs_node
-def test_doc_combo_addon_and_server_execution():
-    """Node vm 上で Document モックに対して comboInit / comboRunAsk / comboUndo / アドオン onHome & onAddonQuick が動作すること。"""
+def test_doc_combo_window_and_server_execution():
+    """Node vm 上で Document モックに対して comboInit / comboRunAsk / comboUndo と、操作窓の入口が動作すること。"""
     files = C.build_combo_files(combo_lite=False)
     by_name = {f["name"]: f["source"] for f in files}
     addon_files = C.build_combo_addon_files(
@@ -162,12 +156,10 @@ const initRes = libCtx.comboInit({ targetId: 'DOC_TEST_1', kind: 'doc' });
 const lookRes = libCtx.comboLook ? libCtx.comboLook({ targetId: 'DOC_TEST_1', kind: 'doc' }) : null;
 const askOutline = libCtx.comboRunAsk({ ask: '見出し一覧を見せて', targetId: 'DOC_TEST_1', kind: 'doc' });
 
-cardLog.length = 0;
-addonCtx.onHome({ docs: { id: 'DOC_TEST_1', title: '会議議事録' } });
-const docButtons = cardLog.slice();
-addonCtx.onAddonQuick({ docs: { id: 'DOC_TEST_1', title: '会議議事録' }, commonEventObject: { parameters: { action: 'docOutline' } } });
+// 操作窓の入口（12/4 にアドオンのカードはやめた）: 窓から呼ぶ comboInit が大元に届く
+const winInit = addonCtx.comboInit({ targetId: 'DOC_TEST_1', kind: 'doc' });
 
-process.stdout.write(JSON.stringify({ initRes, lookRes, askOutline, docButtons }));
+process.stdout.write(JSON.stringify({ initRes, lookRes, askOutline, winInit }));
 """
     proc = subprocess.run(
         ["node", "-e", node_code],
@@ -192,7 +184,7 @@ process.stdout.write(JSON.stringify({ initRes, lookRes, askOutline, docButtons }
     assert len(res["initRes"]["outline"]) == 2
     assert res["askOutline"]["ok"] is True, res
     assert "1. 概要" in res["askOutline"]["text"]
-    assert {"章立て", "目次挿入", "表装飾", "ページ番号"} <= set(res["docButtons"])
+    assert res["winInit"]["ok"] is True and res["winInit"]["target"]["kind"] == "doc"
 
 
 def test_doc_exam_phrases_all_route_correctly():
