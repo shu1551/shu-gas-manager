@@ -154,7 +154,7 @@
       if (raw) {
         var c = JSON.parse(raw);
         if (c && typeof c === "object" && c.map && typeof c.map === "object") {
-          state.quick.codeCache = { stamp: String(c.stamp || ""), map: c.map };
+          state.quick.codeCache = { stamp: String(c.stamp || ""), map: c.map, src: typeof c.src === "string" ? c.src : "" };
         }
       }
     } catch (e) {}
@@ -163,12 +163,12 @@
   function quickSaveCodeCache() {
     try {
       var cc = state.quick.codeCache || { stamp: "", map: {} };
-      window.localStorage.setItem(QUICK_CODE_LS_KEY, JSON.stringify({ stamp: cc.stamp || "", map: cc.map || {} }));
+      window.localStorage.setItem(QUICK_CODE_LS_KEY, JSON.stringify({ stamp: cc.stamp || "", map: cc.map || {}, src: cc.src || "" }));
     } catch (e) {}
   }
 
   function quickClearCodeCache() {
-    state.quick.codeCache = { stamp: "", map: {} };
+    state.quick.codeCache = { stamp: "", map: {}, src: "" };
     try { window.localStorage.removeItem(QUICK_CODE_LS_KEY); } catch (e) {}
   }
 
@@ -667,7 +667,7 @@
       quickClearCodeCache();
     }
     if (res.myCodes && typeof res.myCodes === "object") {
-      q.codeCache = { stamp: q.myStamp || "", map: res.myCodes };
+      q.codeCache = { stamp: q.myStamp || "", map: res.myCodes, src: typeof res.mySrc === "string" ? res.mySrc : "" };
       quickSaveCodeCache();
     }
     if (res.pins && typeof res.pins === "object" && !Array.isArray(res.pins)) {
@@ -804,329 +804,6 @@
     runCompiled();
   }
 
-  /**
-   * 定番の SpreadsheetApp 命令（色・太字・斜体・サイズ・背景・配置・値など）だけで書かれたマイマクロを
-   * ブラウザ側でドライランし、Sheets API 直結用の ops 配列に変換する。
-   * 未対応命令・範囲外アクセス・例外が 1 つでもあれば null を返し、従来の GAS 経由へ安全にフォールバックする。
-   */
-  function tryCompileMyMacroDirect(item, sheetName) {
-    try {
-      if (!item || item.src !== "my" || !item.name) return null;
-      if (!state.oauthToken || !state.target.id || state.target.kind !== "sheet" || !sheetName) return null;
-      if (els.chkBackup && els.chkBackup.checked) return null;
-      if (typeof state.sheetIdMap[sheetName] !== "number") return null;
-      var snap = state.sheetSnapshot && state.sheetSnapshot[sheetName];
-      if (!snap || !Array.isArray(snap.cells) || !snap.cells.length) return null;
-      var cc = state.quick && state.quick.codeCache && state.quick.codeCache.map;
-      var code = cc && cc[item.name];
-      if (!code || typeof code !== "string") return null;
-      // 外部サービス・シート構成変更など直結対象外の識別子が含まれていれば即フォールバック
-      if (/\b(?:DriveApp|UrlFetchApp|MailApp|GmailApp|DocumentApp|SlidesApp|CalendarApp|PropertiesService|CacheService|LockService|ScriptApp|Session|Utilities|Browser|HtmlService|Sheets|fetch|XMLHttpRequest|window|document|localStorage)\b/.test(code)) {
-        return null;
-      }
-      var sheetId = state.sheetIdMap[sheetName];
-      var maxRows = snap.maxRows || snap.cells.length;
-      var maxCols = snap.maxCols || (snap.cells[0] ? snap.cells[0].length : 26);
-      var UNSUPPORTED = new Error("DIRECT_UNSUPPORTED");
-      var ops = [];
-      // 同一マクロ内での書き込み→読み取りを整合させる仮想キャッシュ
-      var vCells = {};
-      var vVals = {};
-
-      var rgbObjToHex = function(rgb) {
-        if (!rgb || typeof rgb !== "object") return "";
-        var ch = function(v) {
-          var n = Math.max(0, Math.min(255, Math.round((Number(v) || 0) * 255)));
-          return (n < 16 ? "0" : "") + n.toString(16);
-        };
-        return "#" + ch(rgb.red) + ch(rgb.green) + ch(rgb.blue);
-      };
-      var cellFormatAt = function(r0, c0) {
-        if (r0 < 0 || c0 < 0 || r0 >= maxRows || c0 >= maxCols) throw UNSUPPORTED;
-        var key = r0 + "," + c0;
-        if (vCells[key]) return vCells[key];
-        var base = (snap.cells[r0] && snap.cells[r0][c0]) ? JSON.parse(JSON.stringify(snap.cells[r0][c0])) : {};
-        vCells[key] = base;
-        return base;
-      };
-      var toA1 = function(r1, c1, r2, c2) {
-        var s = num0ToCol(c1) + (r1 + 1);
-        return (r1 === r2 && c1 === c2) ? s : (s + ":" + num0ToCol(c2) + (r2 + 1));
-      };
-      var parseRangeSpec = function(a1OrRow, col, numRows, numCols) {
-        if (typeof a1OrRow === "string") {
-          var clean = a1OrRow.trim();
-          var bang = clean.indexOf("!");
-          if (bang >= 0) {
-            var shPart = clean.slice(0, bang).replace(/^'|'$/g, "").replace(/''/g, "'");
-            if (shPart !== sheetName) throw UNSUPPORTED;
-            clean = clean.slice(bang + 1);
-          }
-          var p = parseSimpleA1Range(clean, sheetId);
-          if (!p) throw UNSUPPORTED;
-          return { r1: p.r1, c1: p.c1, r2: p.r2, c2: p.c2 };
-        }
-        if (typeof a1OrRow === "number" && typeof col === "number") {
-          var r1 = Math.floor(a1OrRow) - 1;
-          var c1 = Math.floor(col) - 1;
-          var nr = numRows === undefined ? 1 : Math.floor(Number(numRows));
-          var nc = numCols === undefined ? 1 : Math.floor(Number(numCols));
-          if (r1 < 0 || c1 < 0 || nr < 1 || nc < 1) throw UNSUPPORTED;
-          return { r1: r1, c1: c1, r2: r1 + nr - 1, c2: c1 + nc - 1 };
-        }
-        throw UNSUPPORTED;
-      };
-      var makeRange = function(rg) {
-        if (rg.r1 < 0 || rg.c1 < 0 || rg.r2 >= maxRows || rg.c2 >= maxCols) throw UNSUPPORTED;
-        var a1 = toA1(rg.r1, rg.c1, rg.r2, rg.c2);
-        var mutateRangeFmt = function(fn) {
-          for (var r = rg.r1; r <= rg.r2; r++) {
-            for (var c = rg.c1; c <= rg.c2; c++) {
-              fn(cellFormatAt(r, c));
-            }
-          }
-        };
-        var rawObj = {
-          getA1Notation: function() { return a1; },
-          getRow: function() { return rg.r1 + 1; },
-          getColumn: function() { return rg.c1 + 1; },
-          getLastRow: function() { return rg.r2 + 1; },
-          getLastColumn: function() { return rg.c2 + 1; },
-          getNumRows: function() { return rg.r2 - rg.r1 + 1; },
-          getNumColumns: function() { return rg.c2 - rg.c1 + 1; },
-          getCell: function(row, col) {
-            var rr = rg.r1 + Math.floor(Number(row)) - 1;
-            var cc2 = rg.c1 + Math.floor(Number(col)) - 1;
-            if (rr < rg.r1 || rr > rg.r2 || cc2 < rg.c1 || cc2 > rg.c2) throw UNSUPPORTED;
-            return makeRange({ r1: rr, c1: cc2, r2: rr, c2: cc2 });
-          },
-          getFontColor: function() {
-            var fmt = cellFormatAt(rg.r1, rg.c1);
-            var tf = fmt.textFormat || {};
-            if (tf.foregroundColorStyle) {
-              if (tf.foregroundColorStyle.rgbColor) return rgbObjToHex(tf.foregroundColorStyle.rgbColor);
-              if (tf.foregroundColorStyle.themeColor) throw UNSUPPORTED;
-            }
-            if (tf.foregroundColor) return rgbObjToHex(tf.foregroundColor);
-            return "#000000";
-          },
-          getBackground: function() {
-            var fmt = cellFormatAt(rg.r1, rg.c1);
-            if (fmt.backgroundColorStyle) {
-              if (fmt.backgroundColorStyle.rgbColor) return rgbObjToHex(fmt.backgroundColorStyle.rgbColor);
-              if (fmt.backgroundColorStyle.themeColor) throw UNSUPPORTED;
-            }
-            if (fmt.backgroundColor) return rgbObjToHex(fmt.backgroundColor);
-            return "#ffffff";
-          },
-          getFontWeight: function() {
-            var fmt = cellFormatAt(rg.r1, rg.c1);
-            return (fmt.textFormat && fmt.textFormat.bold) ? "bold" : "normal";
-          },
-          getFontStyle: function() {
-            var fmt = cellFormatAt(rg.r1, rg.c1);
-            return (fmt.textFormat && fmt.textFormat.italic) ? "italic" : "normal";
-          },
-          getFontSize: function() {
-            var fmt = cellFormatAt(rg.r1, rg.c1);
-            return (fmt.textFormat && fmt.textFormat.fontSize) || 10;
-          },
-          getValue: function() {
-            if (!snap.vals) throw UNSUPPORTED;
-            var k = num0ToCol(rg.c1) + (rg.r1 + 1);
-            if (Object.prototype.hasOwnProperty.call(vVals, k)) return vVals[k];
-            var ev = snap.vals[k];
-            if (!ev) return "";
-            if (ev.stringValue !== undefined) return ev.stringValue;
-            if (ev.numberValue !== undefined) return ev.numberValue;
-            if (ev.boolValue !== undefined) return ev.boolValue;
-            throw UNSUPPORTED;
-          },
-          setFontColor: function(c) {
-            var colVal = (c === null || c === undefined || c === "") ? "#000000" : String(c);
-            var rgb = parseColorToRgbObj(colVal);
-            if (!rgb) throw UNSUPPORTED;
-            ops.push({ shelf: "format", range: a1, color: colVal });
-            mutateRangeFmt(function(f) {
-              f.textFormat = f.textFormat || {};
-              f.textFormat.foregroundColorStyle = { rgbColor: rgb };
-            });
-            return proxy;
-          },
-          setBackground: function(c) {
-            if (c === null || c === undefined || c === "" || isClearColor(c)) {
-              ops.push({ shelf: "bg.clear", range: a1 });
-              mutateRangeFmt(function(f) { delete f.backgroundColorStyle; delete f.backgroundColor; });
-            } else {
-              var rgb = parseColorToRgbObj(c);
-              if (!rgb) throw UNSUPPORTED;
-              ops.push({ shelf: "format", range: a1, bg: String(c) });
-              mutateRangeFmt(function(f) { f.backgroundColorStyle = { rgbColor: rgb }; });
-            }
-            return proxy;
-          },
-          setFontWeight: function(w) {
-            var isBold = String(w || "").toLowerCase() === "bold";
-            ops.push({ shelf: "format", range: a1, bold: isBold });
-            mutateRangeFmt(function(f) { f.textFormat = f.textFormat || {}; f.textFormat.bold = isBold; });
-            return proxy;
-          },
-          setFontStyle: function(s) {
-            var isItalic = String(s || "").toLowerCase() === "italic";
-            ops.push({ shelf: "format", range: a1, italic: isItalic });
-            mutateRangeFmt(function(f) { f.textFormat = f.textFormat || {}; f.textFormat.italic = isItalic; });
-            return proxy;
-          },
-          setFontSize: function(n) {
-            var sz = Number(n);
-            if (!isFinite(sz) || sz <= 0) throw UNSUPPORTED;
-            ops.push({ shelf: "format", range: a1, size: sz });
-            mutateRangeFmt(function(f) { f.textFormat = f.textFormat || {}; f.textFormat.fontSize = sz; });
-            return proxy;
-          },
-          setFontFamily: function(ff) {
-            ops.push({ shelf: "format", range: a1, font: String(ff || "") });
-            return proxy;
-          },
-          setHorizontalAlignment: function(al) {
-            ops.push({ shelf: "format", range: a1, align: String(al || "") });
-            return proxy;
-          },
-          setVerticalAlignment: function(val) {
-            ops.push({ shelf: "format", range: a1, valign: String(val || "") });
-            return proxy;
-          },
-          setWrap: function(w) {
-            ops.push({ shelf: "format", range: a1, wrap: !!w });
-            return proxy;
-          },
-          setNumberFormat: function(nf) {
-            ops.push({ shelf: "format", range: a1, number_format: String(nf || "") });
-            return proxy;
-          }
-        };
-        var proxy = typeof Proxy === "function" ? new Proxy(rawObj, {
-          get: function(target, prop) {
-            if (prop in target) return target[prop];
-            if (typeof prop === "symbol" || prop === "then") return undefined;
-            throw UNSUPPORTED;
-          }
-        }) : rawObj;
-        return proxy;
-      };
-      var selParts = String((els.chkSync && els.chkSync.checked && state.selection) ? state.selection : "A1")
-        .split(/[,、]/).map(function(s) { return s.trim(); }).filter(Boolean);
-      if (!selParts.length) selParts = ["A1"];
-      var activeRanges = selParts.map(function(part) { return makeRange(parseRangeSpec(part)); });
-      var makeRangeList = function(ranges) {
-        var rlRaw = {
-          getRanges: function() { return ranges.slice(); },
-          setFontColor: function(c) { ranges.forEach(function(r) { r.setFontColor(c); }); return rlProxy; },
-          setBackground: function(c) { ranges.forEach(function(r) { r.setBackground(c); }); return rlProxy; },
-          setFontWeight: function(w) { ranges.forEach(function(r) { r.setFontWeight(w); }); return rlProxy; },
-          setFontStyle: function(s) { ranges.forEach(function(r) { r.setFontStyle(s); }); return rlProxy; },
-          setFontSize: function(n) { ranges.forEach(function(r) { r.setFontSize(n); }); return rlProxy; },
-          setHorizontalAlignment: function(a) { ranges.forEach(function(r) { r.setHorizontalAlignment(a); }); return rlProxy; },
-          setNumberFormat: function(f) { ranges.forEach(function(r) { r.setNumberFormat(f); }); return rlProxy; }
-        };
-        var rlProxy = typeof Proxy === "function" ? new Proxy(rlRaw, {
-          get: function(target, prop) {
-            if (prop in target) return target[prop];
-            if (typeof prop === "symbol" || prop === "then") return undefined;
-            throw UNSUPPORTED;
-          }
-        }) : rlRaw;
-        return rlProxy;
-      };
-      var computeLastPos = function() {
-        var lr = 0, lc = 0;
-        if (snap.vals) {
-          Object.keys(snap.vals).forEach(function(a1k) {
-            var m = /^([A-Z]+)(\d+)$/.exec(a1k);
-            if (!m) return;
-            var rN = parseInt(m[2], 10);
-            var cN = colToNum0(m[1]) + 1;
-            if (rN > lr) lr = rN;
-            if (cN > lc) lc = cN;
-          });
-        }
-        if (state.table && state.table.last_col) {
-          var tc = colToNum0(state.table.last_col) + 1;
-          if (tc > lc) lc = tc;
-        }
-        if (lr >= maxRows || lc >= maxCols) throw UNSUPPORTED;
-        return { lastRow: lr, lastCol: lc };
-      };
-      var sheetRaw = {
-        getName: function() { return sheetName; },
-        getActiveRange: function() { return activeRanges[0]; },
-        getActiveRangeList: function() { return makeRangeList(activeRanges); },
-        getRange: function(a, b, c, d) { return makeRange(parseRangeSpec(a, b, c, d)); },
-        getLastRow: function() { return computeLastPos().lastRow; },
-        getLastColumn: function() { return computeLastPos().lastCol; }
-      };
-      var sheetProxy = typeof Proxy === "function" ? new Proxy(sheetRaw, {
-        get: function(target, prop) {
-          if (prop in target) return target[prop];
-          if (typeof prop === "symbol" || prop === "then") return undefined;
-          throw UNSUPPORTED;
-        }
-      }) : sheetRaw;
-      var ssRaw = {
-        getName: function() { return (state.target && state.target.name) || ""; },
-        getId: function() { return (state.target && state.target.id) || ""; },
-        getActiveSheet: function() { return sheetProxy; },
-        getActiveRange: function() { return activeRanges[0]; },
-        getActiveRangeList: function() { return makeRangeList(activeRanges); },
-        getRange: function(a1) { return makeRange(parseRangeSpec(a1)); },
-        getSheetByName: function(n) { if (n === sheetName) return sheetProxy; throw UNSUPPORTED; },
-        toast: function() {}
-      };
-      var ssProxy = typeof Proxy === "function" ? new Proxy(ssRaw, {
-        get: function(target, prop) {
-          if (prop in target) return target[prop];
-          if (typeof prop === "symbol" || prop === "then") return undefined;
-          throw UNSUPPORTED;
-        }
-      }) : ssRaw;
-      var ssAppRaw = {
-        getActive: function() { return ssProxy; },
-        getActiveSpreadsheet: function() { return ssProxy; },
-        getActiveSheet: function() { return sheetProxy; },
-        getActiveRange: function() { return activeRanges[0]; },
-        getActiveRangeList: function() { return makeRangeList(activeRanges); },
-        flush: function() {}
-      };
-      var ssAppProxy = typeof Proxy === "function" ? new Proxy(ssAppRaw, {
-        get: function(target, prop) {
-          if (prop in target) return target[prop];
-          if (typeof prop === "symbol" || prop === "then") return undefined;
-          throw UNSUPPORTED;
-        }
-      }) : ssAppRaw;
-      var shelfFn = function(opsOrName, optArgs) {
-        if (Array.isArray(opsOrName)) {
-          opsOrName.forEach(function(o) { ops.push(o); });
-        } else if (typeof opsOrName === "string") {
-          ops.push(Object.assign({ shelf: opsOrName }, optArgs || {}));
-        } else if (opsOrName && typeof opsOrName === "object") {
-          ops.push(opsOrName);
-        } else {
-          throw UNSUPPORTED;
-        }
-      };
-      var mod = new Function("SpreadsheetApp", "shelf", code + "\nreturn {" + JSON.stringify(item.name) + ": " + item.name + "};")(ssAppProxy, shelfFn);
-      if (!mod || typeof mod[item.name] !== "function") return null;
-      mod[item.name]();
-      if (!ops.length) return null;
-      // 実際に Sheets API batchUpdate を組めるか事前検証（組めなければ GAS へフォールバック）
-      if (!buildDirectBatchUpdate(ops, sheetName)) return null;
-      return ops;
-    } catch (e) {
-      return null;
-    }
-  }
-
   function quickRunItem(it) {
     if (!it) return;
     if (it.src === "shelf") {
@@ -1173,7 +850,6 @@
     }
     var invokeQuickRun = function(item) {
       quickRecordUsage(item);
-      var sheetNameNow = state.curSheet || (state.target && state.target.sheet) || "";
       var runViaGasQuick = function() {
         state.directUndoStack = [];
         runServerAction({
@@ -1204,18 +880,7 @@
           }
         });
       };
-      var compiledOps = tryCompileMyMacroDirect(item, sheetNameNow);
-      if (compiledOps && compiledOps.length) {
-        if (tryDirectSheetsApi(compiledOps, "マイマクロ " + item.name, false, runViaGasQuick, {
-          switchToChat: false,
-          onDirectDone: function(wallMs) {
-            var sec = typeof wallMs === "number" ? ("（" + (Math.max(0, wallMs / 1000)).toFixed(2) + "s・直結）") : "";
-            if (els.quickNote) els.quickNote.textContent = "⚡ " + item.name + " を実行しました" + sec;
-          }
-        })) {
-          return;
-        }
-      }
+      if (tryRunMyMacroInBrowser(item, state.curSheet || "", runViaGasQuick)) return;
       runViaGasQuick();
     };
     if (els.chkSync && els.chkSync.checked) {
@@ -2357,11 +2022,12 @@
         var st = (res && res.myStamp) || q.myStamp || "";
         if (res && res.myStamp) { q.myStamp = res.myStamp; quickRememberLocal(); }
         if (res && res.codes && typeof res.codes === "object") {
-          q.codeCache = { stamp: st, map: res.codes };
+          q.codeCache = { stamp: st, map: res.codes, src: typeof res.src === "string" ? res.src : "" };
           quickSaveCodeCache();
         } else if (res && typeof res.code === "string") {
-          if (!q.codeCache || (st && q.codeCache.stamp !== st)) q.codeCache = { stamp: st, map: {} };
+          if (!q.codeCache || (st && q.codeCache.stamp !== st)) q.codeCache = { stamp: st, map: {}, src: "" };
           q.codeCache.map[it.name] = res.code;
+          q.codeCache.src = "";
           quickSaveCodeCache();
         }
         if (quickEditState.mode !== "edit" || quickEditState.name !== it.name) return;
@@ -2454,6 +2120,7 @@
             if (res && Array.isArray(res.names) && res.names.length === 1 && state.quick.codeCache) {
               state.quick.codeCache.map[res.names[0]] = String(code || "").replace(/\r\n/g, "\n").replace(/\s*$/, "");
               state.quick.codeCache.stamp = newStamp;
+              state.quick.codeCache.src = "";
               quickSaveCodeCache();
             } else {
               quickClearCodeCache();
@@ -2484,6 +2151,7 @@
             if (savedName !== nm) delete state.quick.codeCache.map[nm];
             state.quick.codeCache.map[savedName] = String(code || "").replace(/\r\n/g, "\n").replace(/\s*$/, "");
             state.quick.codeCache.stamp = newStamp;
+            state.quick.codeCache.src = "";
             quickSaveCodeCache();
           }
           quickRememberLocal();
@@ -2519,6 +2187,7 @@
           if (state.quick.codeCache && state.quick.codeCache.map) {
             delete state.quick.codeCache.map[nm];
             state.quick.codeCache.stamp = newStamp;
+            state.quick.codeCache.src = "";
             quickSaveCodeCache();
           }
           quickRememberLocal();
@@ -2679,7 +2348,9 @@
       state: state,
       els: els,
       buildDirectBatchUpdate: buildDirectBatchUpdate,
-      tryCompileMyMacroDirect: tryCompileMyMacroDirect,
+      comboMacroRunnerCore: comboMacroRunnerCore,
+      tryRunMyMacroInBrowser: tryRunMyMacroInBrowser,
+      quickClientStamp: quickClientStamp,
       switchTab: switchTab,
       renderQuickList: renderQuickList,
       quickFiltered: quickFiltered,

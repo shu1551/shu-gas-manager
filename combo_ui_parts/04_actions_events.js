@@ -57,7 +57,7 @@
 
   function quickClientStamp() {
     var cc = state.quick && state.quick.codeCache;
-    return (cc && cc.stamp && Object.keys(cc.map || {}).length) ? cc.stamp : "";
+    return (cc && cc.stamp && Object.keys(cc.map || {}).length && cc.src) ? cc.stamp : "";
   }
 
   function onInit(silent) {

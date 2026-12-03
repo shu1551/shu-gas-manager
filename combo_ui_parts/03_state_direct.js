@@ -85,7 +85,7 @@
       collapsedCats: {},
       items: [],
       sel: -1,
-      codeCache: { stamp: "", map: {} },
+      codeCache: { stamp: "", map: {}, src: "" },
       defaultTab: "auto"
     }
   };

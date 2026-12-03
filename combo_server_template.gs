@@ -2917,6 +2917,7 @@ function comboQuickList(req) {
               if (fnSp) codes[res.my[j].name] = srcAll.slice(fnSp.start, fnSp.end);
             }
             res.myCodes = codes;
+            res.mySrc = srcAll;
           }
         } catch (eCode) {}
       }
@@ -3485,6 +3486,7 @@ function comboQuickGetFn(req) {
         if (fnSp) codes[fns[j].name] = src.slice(fnSp.start, fnSp.end);
       }
       res.codes = codes;
+      res.src = src;
     }
     return res;
   } catch (e) {

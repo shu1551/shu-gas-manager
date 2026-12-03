@@ -2521,130 +2521,119 @@ process.stdout.write(JSON.stringify(list));
     assert not by_name["式ありマクロ"].get("directOps")
 
 
-def test_try_compile_my_macro_direct_toggle_and_fallback():
-    """定番 SpreadsheetApp マイマクロが直結 ops に変換され、未対応命令は null でフォールバックすること。"""
+def test_my_macro_runs_in_browser_and_falls_back_to_gas():
+    """マイマクロを画面の中の SpreadsheetApp の代わりで走らせ、代わりに無い所に当たったら何も書かずに GAS の道へ回すこと。"""
     html = combo_mod.SIDEBAR_TEMPLATE.read_text(encoding="utf-8")
     scripts = re.findall(r"<script[^>]*>([\s\S]*?)</script>", html)
+    sheet = json.loads((Path(__file__).parent / "test_data" / "combo_runner_probe_sheet.json").read_text(encoding="utf-8"))
+    my_src = r"""
+function タイトルの色を黒赤青() {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+  const lastRow = sheet.getLastRow();
+  const colorObjects = sheet.getRange(1, 1, lastRow, 1).getFontColorObjects();
+  const toBlue = [];
+  for (let i = 0; i < colorObjects.length; i++) {
+    const o = colorObjects[i][0];
+    if (o.getColorType() !== SpreadsheetApp.ColorType.RGB) continue;
+    if (o.asRgbColor().asHexString().toLowerCase() === '#ff0000') toBlue.push('A' + (i + 1));
+  }
+  if (toBlue.length) sheet.getRangeList(toBlue).setFontColor('#0000ff');
+  console.log('青へ ' + toBlue.length);
+}
+function 選んだ所の色を消す() { SpreadsheetApp.getActive().getActiveRangeList().setBackground(null); }
+function 見出しを黄色に() {
+  var sh = SpreadsheetApp.getActive().getActiveSheet();
+  var region = sh.getActiveRange().getCell(1, 1).getDataRegion();
+  var head = sh.getRange(region.getRow(), region.getColumn(), 1, region.getNumColumns());
+  head.setBackground('#ffff00');
+  return head.getA1Notation() + ' を黄色にしました';
+}
+function 値を書いて読む() {
+  var r = SpreadsheetApp.getActiveSheet().getRange('R1:R3');
+  r.setValues([['123'], ['第1回'], [true]]);
+  var v = r.getValues();
+  return [typeof v[0][0], v[1][0], v[2][0], r.getCell(1, 1).getHorizontalAlignment()].join(',');
+}
+function 外のサービス() { SpreadsheetApp.getActiveSheet().getRange('A1').setValue('x'); return Utilities.getUuid(); }
+function 握りつぶし() {
+  var sh = SpreadsheetApp.getActiveSheet();
+  sh.getRange('A1').setBackground('#ff0000');
+  try { sh.copyTo(SpreadsheetApp.getActive()); } catch (e) {}
+}
+function 日付() { return SpreadsheetApp.getActiveSheet().getRange('F3').getValue(); }
+function 日付の文字() { SpreadsheetApp.getActiveSheet().getRange('R1').setValue('1/2'); }
+function 棚() { shelf([{ shelf: 'seiri' }]); }
+function 今() { return new Date().getHours(); }
+function 式を読む() {
+  var sh = SpreadsheetApp.getActiveSheet();
+  sh.getRange('D3').setValue(1);
+  return sh.getRange('F6').getValue();
+}
+"""
     node_code = r"""
 const vm = require('vm');
 const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
-const mkEl = () => ({
-  value: '', textContent: '', innerHTML: '', checked: false, disabled: false,
-  style: {}, dataset: {},
-  classList: { add(){}, remove(){}, toggle(){}, contains(){ return false; } },
-  addEventListener(){}, querySelector(){ return null; }, querySelectorAll(){ return []; },
-  appendChild(){}, focus(){}, select(){}, scrollTop: 0, scrollHeight: 0,
-  getAttribute(){ return ''; }, setAttribute(){}
-});
+const mkEl = () => ({ value:'', textContent:'', innerHTML:'', checked:false, disabled:false, style:{}, dataset:{},
+  classList:{add(){},remove(){},toggle(){},contains(){return false;}}, addEventListener(){}, querySelector(){return null;},
+  querySelectorAll(){return [];}, appendChild(){}, focus(){}, select(){}, scrollTop:0, scrollHeight:0, getAttribute(){return '';}, setAttribute(){} });
 const elsMap = {};
-const sandbox = {
-  console, setTimeout, clearTimeout,
-  performance: { now: () => 0 },
-  document: {
-    getElementById: (id) => (elsMap[id] || (elsMap[id] = mkEl())),
-    querySelector: () => mkEl(),
-    querySelectorAll: () => [],
-    createElement: () => mkEl(),
-    createDocumentFragment: () => ({ appendChild(){} }),
-    addEventListener(){},
-  },
-  window: { addEventListener(){} },
-  localStorage: { getItem(){ return null; }, setItem(){} }
-};
+const sandbox = { console, setTimeout, clearTimeout, performance:{now:()=>0},
+  document:{ getElementById:(id)=>(elsMap[id]||(elsMap[id]=mkEl())), querySelector:()=>mkEl(), querySelectorAll:()=>[], createElement:()=>mkEl(), createDocumentFragment:()=>({appendChild(){}}), addEventListener(){} },
+  window:{addEventListener(){}}, localStorage:{getItem(){return null;},setItem(){}} };
 sandbox.globalThis = sandbox;
 for (const sc of input.scripts) vm.runInNewContext(sc, sandbox);
 const dt = sandbox.__comboDirectTest;
-dt.state.oauthToken = 'tok';
-dt.state.target = { id: 'SS1', kind: 'sheet', name: '検証', sheet: 'Sheet1' };
-dt.state.curSheet = 'Sheet1';
-dt.state.sheets = ['Sheet1'];
-dt.state.sheetIdMap = { 'Sheet1': 0 };
-dt.state.selection = 'A1:B1';
-dt.els.chkBackup.checked = false;
-dt.els.chkSync.checked = true;
-dt.state.sheetSnapshot = {
-  'Sheet1': {
-    maxRows: 30, maxCols: 26,
-    vals: { A1: { stringValue: 'タイトル' }, D1: { stringValue: '金額' } },
-    cells: Array.from({ length: 30 }, () => Array.from({ length: 26 }, () => ({})))
-  }
-};
-dt.state.quick.codeCache = {
-  stamp: 'S1',
-  map: {
-    'タイトルの色を変える': `
-function タイトルの色を変える() {
-  var range = SpreadsheetApp.getActiveRange();
-  if (!range) return;
-  var now = String(range.getCell(1, 1).getFontColor()).toLowerCase();
-  var next;
-  if (now === '#000000') { next = '#ff0000'; }
-  else if (now === '#ff0000') { next = '#0000ff'; }
-  else { next = '#000000'; }
-  range.setFontColor(next);
-}`,
-    '選んだ所を太字': `
-function 選んだ所を太字() {
-  var list = SpreadsheetApp.getActive().getActiveRangeList();
-  var first = list.getRanges()[0];
-  var isBold = first && first.getFontWeight() === 'bold';
-  list.setFontWeight(isBold ? 'normal' : 'bold');
-}`,
-    '選んだ所の色を消す': `
-function 選んだ所の色を消す() {
-  SpreadsheetApp.getActive().getActiveRangeList().setBackground(null);
-}`,
-    '見出しを黄色に': `
-function 見出しを黄色に() {
-  var sh = SpreadsheetApp.getActiveSheet();
-  var lastCol = Math.max(1, sh.getLastColumn());
-  sh.getRange(1, 1, 1, lastCol).setBackground('#fef08a');
-}`,
-    '未対応コピー': `
-function 未対応コピー() {
-  SpreadsheetApp.getActiveSheet().copyTo(SpreadsheetApp.getActive());
-}`,
-    '範囲外アクセス': `
-function 範囲外アクセス() {
-  SpreadsheetApp.getActiveSheet().getRange('A100').setFontColor('#ff0000');
-}`,
-    '外部サービス': `
-function 外部サービス() {
-  DriveApp.getRootFolder();
-}`
-  }
-};
-
-// 1. トグル 3 連打（黒→赤→青→黒）＋ applySnapshot 連動
-const colors = [];
-for (let step = 0; step < 3; step++) {
-  const ops = dt.tryCompileMyMacroDirect({ src: 'my', name: 'タイトルの色を変える' }, 'Sheet1');
-  colors.push(ops && ops[0] && ops[0].color);
-  const plan = dt.buildDirectBatchUpdate(ops, 'Sheet1');
-  plan.applySnapshot({});
+let gets = 0;
+const io = { http: (m, url) => { gets++; return { status: 200, json: JSON.parse(JSON.stringify(input.sheet)) }; } };
+const run = (name, sel) => dt.comboMacroRunnerCore().run({ src: input.src, name, ssId: 'SS', sheetName: '試し', selection: sel || '' }, io);
+const out = {};
+for (const [k, sel] of [['タイトルの色を黒赤青',''],['選んだ所の色を消す','b9:d9, Q5'],['見出しを黄色に','L11'],['値を書いて読む',''],
+  ['外のサービス',''],['握りつぶし',''],['日付',''],['日付の文字',''],['棚',''],['今',''],['式を読む','']]) {
+  const r = run(k, sel);
+  out[k] = { kind: r.kind, reason: r.reason || '', text: r.text || '', changed: r.changed || [], requests: r.requests || [], undo: r.undo || [], logs: r.logs || [] };
 }
-// 2. 太字トグル・背景クリア・見出し黄色
-const bold1 = dt.tryCompileMyMacroDirect({ src: 'my', name: '選んだ所を太字' }, 'Sheet1');
-dt.buildDirectBatchUpdate(bold1, 'Sheet1').applySnapshot({});
-const bold2 = dt.tryCompileMyMacroDirect({ src: 'my', name: '選んだ所を太字' }, 'Sheet1');
-const bgClr = dt.tryCompileMyMacroDirect({ src: 'my', name: '選んだ所の色を消す' }, 'Sheet1');
-const hdrY = dt.tryCompileMyMacroDirect({ src: 'my', name: '見出しを黄色に' }, 'Sheet1');
-// 3. 未対応命令は必ず null
-const fbCopy = dt.tryCompileMyMacroDirect({ src: 'my', name: '未対応コピー' }, 'Sheet1');
-const fbOut = dt.tryCompileMyMacroDirect({ src: 'my', name: '範囲外アクセス' }, 'Sheet1');
-const fbDrive = dt.tryCompileMyMacroDirect({ src: 'my', name: '外部サービス' }, 'Sheet1');
-
-process.stdout.write(JSON.stringify({ colors, bold1, bold2, bgClr, hdrY, fbCopy, fbOut, fbDrive }));
+out.gets = gets;
+// 入口: 控えが ON・元が届いていないときは GAS の道（false）
+dt.state.oauthToken = 'tok';
+dt.state.target = { id: 'SS', kind: 'sheet', name: 'ブック', sheet: '試し' };
+dt.state.quick.myStamp = 'S1';
+dt.state.quick.codeCache = { stamp: 'S1', map: { a: 'x' }, src: '' };
+dt.els.chkBackup.checked = false;
+out.noSrc = dt.tryRunMyMacroInBrowser({ src: 'my', name: '選んだ所の色を消す' }, '試し', () => {});
+out.stampNoSrc = dt.quickClientStamp();
+dt.state.quick.codeCache.src = input.src;
+dt.els.chkBackup.checked = true;
+out.backupOn = dt.tryRunMyMacroInBrowser({ src: 'my', name: '選んだ所の色を消す' }, '試し', () => {});
+out.stampWithSrc = dt.quickClientStamp();
+console.log(JSON.stringify(out));
 """
-    res = _run_node_json(node_code, {"scripts": scripts})
-    assert res["colors"] == ["#ff0000", "#0000ff", "#000000"]
-    assert res["bold1"] == [{"shelf": "format", "range": "A1:B1", "bold": True}]
-    assert res["bold2"] == [{"shelf": "format", "range": "A1:B1", "bold": False}]
-    assert res["bgClr"] == [{"shelf": "bg.clear", "range": "A1:B1"}]
-    assert res["hdrY"] == [{"shelf": "format", "range": "A1:D1", "bg": "#fef08a"}]
-    assert res["fbCopy"] is None
-    assert res["fbOut"] is None
-    assert res["fbDrive"] is None
+    res = _run_node_json(node_code, {"scripts": scripts, "sheet": sheet, "src": my_src})
+
+    t = res["タイトルの色を黒赤青"]
+    assert t["kind"] == "done" and t["changed"] == ["A1"]
+    assert t["requests"][0]["repeatCell"]["cell"]["userEnteredFormat"]["textFormat"]["foregroundColorStyle"]["rgbColor"] == {"red": 0, "green": 0, "blue": 1}
+    assert t["undo"][0]["repeatCell"]["cell"]["userEnteredFormat"]["textFormat"]["foregroundColorStyle"]["rgbColor"] == {"red": 1}
+    assert t["logs"] == ["青へ 1"]
+
+    c = res["選んだ所の色を消す"]
+    assert c["kind"] == "done" and c["changed"] == ["B9:D9", "Q5"]
+    assert c["requests"][0]["repeatCell"]["cell"] == {} and c["requests"][0]["repeatCell"]["fields"] == "userEnteredFormat.backgroundColorStyle"
+    undo_rows = [x["updateCells"] for x in c["undo"] if "updateCells" in x][0]["rows"][0]["values"]
+    assert [v["userEnteredFormat"]["backgroundColorStyle"]["rgbColor"] for v in undo_rows][0] == {"red": 1}
+
+    h = res["見出しを黄色に"]
+    assert h["kind"] == "done" and h["text"] == "見出しを黄色に を実行しました（K10:N10 を黄色にしました）"
+
+    v = res["値を書いて読む"]
+    assert v["kind"] == "done" and v["text"].endswith("（number,第1回,true,general-right）")
+    vals = v["requests"][0]["updateCells"]["rows"]
+    assert [r["values"][0]["userEnteredValue"] for r in vals] == [{"numberValue": 123}, {"stringValue": "第1回"}, {"boolValue": True}]
+
+    for k in ["外のサービス", "握りつぶし", "日付", "日付の文字", "棚", "今", "式を読む"]:
+        assert res[k]["kind"] == "fallback", (k, res[k])
+        assert res[k]["requests"] == []
+    assert res["noSrc"] is False and res["backupOn"] is False
+    assert res["stampNoSrc"] == "" and res["stampWithSrc"] == "S1"
 
 
 def test_headless_claude_session_refreshes_at_max_turns(monkeypatch):
