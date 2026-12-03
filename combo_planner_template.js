@@ -4021,9 +4021,14 @@ var ComboPlanner = (function () {
         if (tHits.length === 1) tOp[/文字|字の?色|フォント/.test(c) ? "color" : "bg"] = tHits[0][2];
         if (/太字|太く|ボールド/.test(c)) tOp.bold = true;
         if (/斜体|イタリック/.test(c)) tOp.italic = true;
-        if (Object.keys(tOp).length && tHits.length <= 1) {
-          var trN = parseInt(table.total_row, 10);
-          var tFmt = { shelf: "format", range: table.first_col + trN + ":" + table.last_col + trN };
+        // 表の形は 2 通り（道具の first_col/last_col・GASコンボの range "A3:G9"／columns[].letter）
+        var tRg = /^\$?([A-Z]{1,3})\$?\d+:\$?([A-Z]{1,3})\$?\d+$/.exec(String(table.range || ""));
+        var tCols = table.columns || [];
+        var tFc = table.first_col || (tRg && tRg[1]) || (tCols.length && (tCols[0].col || tCols[0].letter)) || "";
+        var tLc = table.last_col || (tRg && tRg[2]) || (tCols.length && (tCols[tCols.length - 1].col || tCols[tCols.length - 1].letter)) || "";
+        var trN = parseInt(table.total_row, 10);
+        if (Object.keys(tOp).length && tHits.length <= 1 && tFc && tLc && trN > 0) {
+          var tFmt = { shelf: "format", range: tFc + trN + ":" + tLc + trN };
           Object.keys(tOp).forEach(function (k) { tFmt[k] = tOp[k]; });
           p.ops.push(tFmt);
           lastIncomplete = null;

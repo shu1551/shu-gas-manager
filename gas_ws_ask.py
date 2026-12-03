@@ -3346,9 +3346,13 @@ def plan(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_scope
                 f_op["bold"] = True
             if re.search(r"斜体|イタリック", c):
                 f_op["italic"] = True
-            if f_op and len(c_hits) <= 1:
+            m_rg = re.fullmatch(r"\$?([A-Z]{1,3})\$?\d+:\$?([A-Z]{1,3})\$?\d+", str(table.get("range") or ""))
+            t_cols = table.get("columns") or []
+            fc_t = table.get("first_col") or (m_rg and m_rg.group(1)) or (t_cols and (t_cols[0].get("col") or t_cols[0].get("letter"))) or ""
+            lc_t = table.get("last_col") or (m_rg and m_rg.group(2)) or (t_cols and (t_cols[-1].get("col") or t_cols[-1].get("letter"))) or ""
+            if f_op and len(c_hits) <= 1 and fc_t and lc_t:
                 tr_n = int(table["total_row"])
-                p.ops.append(dict({"shelf": "format", "range": f"{table['first_col']}{tr_n}:{table['last_col']}{tr_n}"}, **f_op))
+                p.ops.append(dict({"shelf": "format", "range": f"{fc_t}{tr_n}:{lc_t}{tr_n}"}, **f_op))
                 last_incomplete = None
                 continue
         scored = finder.score_all(c, kind)
