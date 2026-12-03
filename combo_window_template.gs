@@ -1,6 +1,6 @@
 /**
  * GASコンボ 操作窓（ウェブアプリ /exec）
- * Chrome 拡張のサイドパネル（ws_browser_ext）が開く窓。本体・棚は大元ライブラリ {lib_symbol}、棚当ては同じプロジェクトの ComboPlanner。
+ * Chrome 拡張のサイドパネル（ws_browser_ext）が開く窓。本体・棚は大元ライブラリ {lib_symbol}、棚当ては画面の中（ComboSidebar に埋め込み）。
  * 12/4 に Workspace アドオン（シート右端のカード・テストデプロイ）をやめ、この窓だけにした。作る・入れ直すのは py gas.py combo window。
  */
 var COMBO_ADDON_TARGET_PROP = 'ADDON_TARGET';

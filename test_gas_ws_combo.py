@@ -1338,11 +1338,12 @@ process.stdout.write(ctx.__out);
     assert res["skipFormat"] is False and res["needWrite"] is False and res["needShape"] is True
 
 
-def test_window_files_have_webapp_library_and_planner_without_addon(tmp_path):
-    """操作窓（12/4 に Workspace アドオンをやめた）: ウェブアプリ・大元ライブラリ・棚当てが揃い、アドオンの宣言とカードは無い"""
+def test_window_files_have_webapp_library_without_addon_or_planner(tmp_path):
+    """操作窓（12/4 に Workspace アドオンをやめた）: ウェブアプリ・大元ライブラリが揃い、アドオンの宣言とカードは無い。
+    棚当て（ComboPlanner）も入れない＝画面の中で動き、ライブラリの大元からは見えないのに、撃つたびに読み込まれて遅くなる"""
     files = combo_mod.build_combo_addon_files("LIB_X", "7")
     by = {f["name"]: f for f in files}
-    assert set(by) == {"appsscript", "コード", "ComboPlanner"}
+    assert set(by) == {"appsscript", "コード"}
     man = json.loads(by["appsscript"]["source"])
     assert "addOns" not in man and "urlFetchWhitelist" not in man
     assert man["dependencies"]["libraries"][0] == {"userSymbol": "shucomboengine", "libraryId": "LIB_X", "version": "7", "developmentMode": True}
@@ -1383,7 +1384,7 @@ def test_install_combo_addon_reuses_saved_project_and_records_it(tmp_path, monke
             self.dep.append(deployment_id); return {"deploymentId": deployment_id or "DEPEXEC"}
     c = C()
     res = combo_mod.install_combo_addon(client=c, state_path=st, window_json=tmp_path / "w.json")
-    assert res["scriptId"] == "ADDON1" and c.put[-1] == ("ADDON1", ["appsscript", "コード", "ComboPlanner"])
+    assert res["scriptId"] == "ADDON1" and c.put[-1] == ("ADDON1", ["appsscript", "コード"])
     assert called_autostart == []
     assert "入れ直し" in res["next"]
     assert res["window"] == "https://script.google.com/macros/s/DEPEXEC/exec"     # サイドパネルの中に入れられる正式な番地

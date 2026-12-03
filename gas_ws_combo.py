@@ -672,7 +672,7 @@ def ensure_combo_engine_project(client=None, force_update=False, state_path=None
 
 
 def build_combo_addon_files(engine_lib_id, engine_version, lib_symbol="shucomboengine", webapp_url="", development_mode=True):
-    """GASコンボの操作窓（ウェブアプリ /exec。Chrome 拡張のサイドパネルが開く）のファイル（appsscript・コード・ComboPlanner）を組み立てる。
+    """GASコンボの操作窓（ウェブアプリ /exec。Chrome 拡張のサイドパネルが開く）のファイル（appsscript・コード）を組み立てる。
     12/4 に Workspace アドオン（シート右端のカード・テストデプロイ・未確認アプリの許可）はやめた。関数名と状態の鍵（addon_sid）は前のまま。"""
     if not str(engine_lib_id or "").strip():
         raise ValueError("つなぐ大元ライブラリが決まっていません（install_combo_addon が自分の Drive に作ります）")
@@ -697,11 +697,11 @@ def build_combo_addon_files(engine_lib_id, engine_version, lib_symbol="shucomboe
         "webapp": {"executeAs": "USER_ACCESSING", "access": "MYSELF"},   # 操作窓（前のサイドバーの HTML）を別の窓で開く
     }
     code = ADDON_TEMPLATE.read_text(encoding="utf-8").replace("{lib_symbol}", sym).replace("{webapp_url}", str(webapp_url or ""))
-    planner = next(f for f in build_combo_files() if f["name"] == "ComboPlanner")
+    # 棚当て（ComboPlanner・446KB）は入れない。棚当ては画面の中（ComboSidebar に埋め込み）で動き、大元はライブラリなので
+    # 操作窓の物は見えない＝使われないのに、頼みを撃つたびに読み込まれて通信の時間に乗っていた（12/4）
     return [
         {"name": "appsscript", "type": "JSON", "source": json.dumps(manifest, ensure_ascii=False, indent=2)},
         {"name": "コード", "type": "SERVER_JS", "source": code},
-        {"name": "ComboPlanner", "type": "SERVER_JS", "source": planner["source"]},
     ]
 
 
