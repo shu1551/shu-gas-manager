@@ -463,7 +463,7 @@ def main():
     wsc_p = subparsers.add_parser("ws-check", help="Workspace の棚の検査（札の形・引く試験・説明の量。通信なし）")
     wsc_p.add_argument("--no-write", action="store_true", help="ws_exam/answers.tsv を書き換えない")
     wsc_p.add_argument("--suggest", action="store_true", help=".ws_misses.tsv の未解決候補から TSV 雛形を提案表示する")
-    combo_p = subparsers.add_parser("combo", help="GASコンボ (template / window / connect / install / look / ask / ops / undo / watch)")
+    combo_p = subparsers.add_parser("combo", help="GASコンボ (window / connect / install / look / ask / ops / undo / watch)")
     combo_p.add_argument("combo_args", nargs=argparse.REMAINDER, help="サブコマンドと引数")
 
     # reload

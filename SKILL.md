@@ -42,14 +42,13 @@ Google Apps Script (GAS) および Google スプレッドシート／ドキュ�
 - **対応フロー**: `gas('alias <プロジェクト名> <script_id>')` を実行。以降は `gas('files <プロジェクト名>')` 等で通常プロジェクト同様に直接操作可能になります。登録済み一覧は `gas('aliases')` で確認できます。
 
 ### パターンD: GASコンボ（シートを言葉で直す道具）とマイマクロ
-「GASコンボを入れて」と頼まれたら、AI が次の順に進めます。入口は 2 本です（自分用＝Chrome 拡張のサイドパネル＋ローカル直結、配る用＝テンプレート＋API 鍵）。Workspace アドオンは 12/4 にやめました。
+「GASコンボを入れて」と頼まれたら、AI が次の順に進めます。GASコンボは道具（このリポジトリ・Python・Chrome 拡張）を自分の PC に入れて使う物です。何も入れずにシートのコピーだけで使いたい人・人に配りたいときは、AI を使わない別の道具の GASクイックの役目です（12/4 に GASコンボのアドオン版とテンプレート版はやめました）。
 1. `gas('setup --open')` で点検します。
    - `needs_login`: AI が `gas('login')` を撃ちます（clasp も Node.js も要りません）。ブラウザに出る Google の許可だけ人に押してもらいます。
    - `needs_api_enable`: 開いた設定画面で「Google Apps Script API」をオンにしてもらいます。
 2. `ready` になったら `gas('combo window')` を 1 回撃ちます（本体のライブラリと操作窓＝拡張のサイドパネルが開く窓を、その人の Drive に作り、PC の受け手も入れます）。
 3. 拡張をまだ入れていない人には、返事の `chrome_extension.install_guide` を同じく 1 段ずつ手ほどきします（任意・おすすめ）。chrome://extensions →「デベロッパー モード」をオン →「パッケージ化されていない拡張機能を読み込む」→ `chrome_extension.folder`（`ws_browser_ext`）→ パズルのアイコンでピン留め → シートで拡張のアイコンか Alt+G で右のサイドパネルに GASコンボが開きます。入れ済みなら要りません（拡張のファイルが変わったら、シートのタブを読み込み直します。裏方の `background.js` が変わったときだけ chrome://extensions で再読み込みを押します。自分で入れ直す仕組みは、しくじると拡張が一覧から消えるので持たせていません）。なお `ws_browser_ext`（`sidepanel.js` + `direct_bridge.js`）が入っていれば、**サイドパネル・操作窓・シート内サイドバー**のどれでも `127.0.0.1:18766/resolve` 経由のローカル直結 AI が動作します（PC 側は `combo watch` が `127.0.0.1:18766` で頼みを待ちます）。
-4. 「GASコンボのテンプレートを作って」と頼まれたとき（シートをコピーするだけで使いたい人・人に配りたいときも）は `gas('combo template')` を 1 回撃ち、返事の `install_guide` を同じく 1 段ずつ手ほどきします（`copy_url` を開く →「コピーを作成」→ メニューの「⚡ GASコンボ」→「操作窓（サイドバー）を開く」→ 初回の許可）。そのコピーの中だけで使えます。また拡張機能が使えない環境でも、シート内サイドバー／操作窓の設定タブから Gemini / Claude API キーを設定すれば同様に利用できます。
-5. **マイマクロ（まとめ棚）**: マイマクロは `// 説明`・`// 棚: 言い方1, 言い方2` を頭につけて保存すると、`comboRunAsk` の自然文からも自動で呼び出せます。内部では `shelf([{shelf:"..."}, ...])` や `shelf("棚名", {...})` で既存の 182 棚を束ねられます。MCP からは `gas('combo quick <script_id> list')` で一覧確認、`gas('combo quick <script_id> run <macro_name>')` で実行できます。
+4. **マイマクロ（まとめ棚）**: マイマクロは `// 説明`・`// 棚: 言い方1, 言い方2` を頭につけて保存すると、`comboRunAsk` の自然文からも自動で呼び出せます。内部では `shelf([{shelf:"..."}, ...])` や `shelf("棚名", {...})` で既存の 182 棚を束ねられます。MCP からは `gas('combo quick <script_id> list')` で一覧確認、`gas('combo quick <script_id> run <macro_name>')` で実行できます。
 
 ## 3. GAS設計のベストプラクティス
 
@@ -86,7 +85,7 @@ Google Apps Script (GAS) および Google スプレッドシート／ドキュ�
 | **診断・レシピ・骨格・UI** | `gas('dock <p>')` / `gas('recipe <p>')` / `gas('scaffold <p>')` / `gas('skin <p>')` / `gas('xray <p>')` | 総合診断・高速化・骨格・デザイン・レントゲン |
 | **実行・ベンチ・復元** | `gas('run <p> <fn>')` / `gas('bench <p> <fn>')` / `gas('diff-prod <p>')` / `gas('restore-version <p> <v>')` | リモート実行・速度計測・本番差分・バージョン復元 |
 | **別名・環境点検** | `gas('alias <名> <id>')` / `gas('aliases')` / `gas('setup --open')` | コンテナバインド紐付け・認証点検 |
-| **GASコンボ＆マイマクロ** | `gas('combo window')` / `gas('combo template')` / `gas('combo quick <id> list|run <名>')` | 配備・マイマクロ一覧/実行・言い方登録 (`combo phrase`) |
+| **GASコンボ＆マイマクロ** | `gas('combo window')` / `gas('combo quick <id> list|run <名>')` | 配備・マイマクロ一覧/実行・言い方登録 (`combo phrase`) |
 | **Workspace 棚育成・検査** | `gas('ws-check')` / `gas('ws-misses [limit]')` | 全 182 棚の札/ガード検査・外れ/api逃げ集計 |
 | **ブラウザ連動・最近一覧** | `gas('ws-active [--recent]')` / `gas('ws-recent [limit]')` | 拡張・ウィンドウ検知の診断、Drive の最近開いたファイル一覧 |
 

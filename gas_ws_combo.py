@@ -510,7 +510,7 @@ def _planner_eval(ask, table=None):
 def push_combo_dev(client=None, state_path=None, asks=None, dry_run=False):
     """元（combo_*_template と言い方の表）を直したら、これ 1 回で届く。
     大元ライブラリと操作窓へ同時に送り、操作窓（/exec）の版だけ上げる。大元の版は上げない（操作窓は開発モードでつなぐ）。
-    テンプレート（人がコピーする物）は版でつなぐので、配る節目に combo template で上げる。"""
+    """
     import time as _time
     from concurrent.futures import ThreadPoolExecutor
     t0 = _time.time()
@@ -565,7 +565,7 @@ def push_combo_dev(client=None, state_path=None, asks=None, dry_run=False):
             checks = list(checks or []) + [f"直結の合い言葉を操作窓へ渡せませんでした: {e_tok}"]
     return {"ok": True, "mode": "push", "checks": checks, "leak": leak_line, "engineLibId": lib_id, "addon": addon_sid, "window": webapp_url,
             "seconds": round(_time.time() - t0, 1),
-            "next": "操作窓（拡張のサイドパネル）は次に開いたときから新しいコード。テンプレートは配る節目に combo template"}
+            "next": "操作窓（拡張のサイドパネル）は次に開いたときから新しいコード"}
 
 
 def add_combo_phrase(ask, ops=None, deploy=True, client=None, path=None):
@@ -1195,73 +1195,7 @@ def _create_spreadsheet(title, client):
     return ss_id, str((data or {}).get("name") or name).strip()
 
 
-def create_combo_template(
-    title="",
-    new=False,
-    force_engine_update=False,
-    client=None,
-    state_path=None,
-):
-    """「コピーを作成」だけで使える GASコンボ テンプレートスプレッドシートを作り・入れ直す。"""
-    if client is None:
-        from gas_client import GasClient
-        client = GasClient()
-
-    lib_id, ver, _ = ensure_combo_engine_project(
-        client=client,
-        force_update=force_engine_update,
-        state_path=state_path,
-    )
-    st, _ = _load_combo_state(state_path)
-    tmpl_ss_id = str(st.get("template_ss_id") or "").strip()
-    tmpl_title = str(title or "").strip() or DEFAULT_COMBO_TEMPLATE_TITLE
-
-    created_ss = False
-    resolved_name = ""
-    if new or not tmpl_ss_id:
-        tmpl_ss_id, resolved_name = _create_spreadsheet(tmpl_title, client)
-        created_ss = True
-
-    res = connect_spreadsheet(
-        tmpl_ss_id,
-        engine_lib_id=lib_id,
-        engine_version=ver,
-        title=tmpl_title,
-        client=client,
-        state_path=state_path,
-        enable_advanced_sheets=True,
-    )
-
-    st2, spath2 = _load_combo_state(state_path)
-    st2["template_ss_id"] = tmpl_ss_id
-    st2["template_sid"] = str(res.get("scriptId") or "").strip()
-    if resolved_name or res.get("spreadsheetName"):
-        st2["template_title"] = str(res.get("spreadsheetName") or resolved_name)
-    _save_combo_state(st2, spath2)
-
-    return {
-        "ok": True,
-        "mode": "template",
-        "spreadsheetId": tmpl_ss_id,
-        "spreadsheetName": res.get("spreadsheetName") or resolved_name or tmpl_title,
-        "scriptId": str(res.get("scriptId") or ""),
-        "engineLibId": lib_id,
-        "engineVersion": str(res.get("engineVersion") or ver),
-        "created": created_ss,
-        "url": f"https://docs.google.com/spreadsheets/d/{tmpl_ss_id}/edit",
-        "copy_url": f"https://docs.google.com/spreadsheets/d/{tmpl_ss_id}/copy",
-        # コピーして使う人への手ほどき（AI が 1 段ずつ読み上げ、押せたかを聞いてから次へ）
-        "install_guide": [
-            {"step": 1, "say": f"この番地を開いてください: https://docs.google.com/spreadsheets/d/{tmpl_ss_id}/copy"},
-            {"step": 2, "say": "「ドキュメントのコピーを作成」の画面が出るので、名前をお好みで変えて「コピーを作成」を押してください（コピーはご自分の Drive に入ります）"},
-            {"step": 3, "say": "開いたコピーのメニューの右端に「⚡ GASコンボ」が出ます。それを押して「操作窓（サイドバー）を開く」を押してください",
-             "if_stuck": "メニューに「⚡ GASコンボ」が無いときは、数秒待つか、シートを再読み込み（F5）"},
-            {"step": 4, "say": "初回だけ「承認が必要です」と出ます。「続行」→ ご自分のアカウントを選ぶ →「このアプリは Google で確認されていません」と出たら、"
-                               "ご自分のコピーに付いたスクリプトなので「詳細」→「〜（安全ではないページ）に移動」→「すべて選択」に印を付けて「続行」",
-             "if_stuck": "許可の後に何も開かなければ、もう一度「⚡ GASコンボ」→「操作窓（サイドバー）を開く」"},
-            {"step": 5, "say": "右にサイドバーが出たら使えます。頼みを書いて「実行」。このコピーの中だけで使えます（ほかのシートでも使いたいときは Chrome 拡張のサイドパネル）"},
-        ],
-    }
+# 12/4: GASコンボのテンプレート（combo template）はやめた。何も入れずに配るのは別の物の GASクイック（shu-gas-quick）の役目
 
 
 def _clear_runner_cache(client, sid):
@@ -2672,11 +2606,6 @@ def _run_cli(argv=None):
     p_inst.add_argument("--lib-id", default="", help="大元ライブラリのスクリプトID（--connector 用）")
     p_inst.add_argument("--lib-ver", default="", help="大元ライブラリのバージョン番号（--connector 用）")
 
-    p_tmpl = sub.add_parser("template", help="GASコンボのテンプレートシートを作る・入れ直す（コピーするだけで使える版）")
-    p_tmpl.add_argument("--title", default="", help=f"テンプレートのスプレッドシート名（既定: {DEFAULT_COMBO_TEMPLATE_TITLE}）")
-    p_tmpl.add_argument("--new", action="store_true", help="記録を無視してテンプレートを新しく作り直す")
-    p_tmpl.add_argument("--force", action="store_true", help="大元ライブラリの版を必ず上げる")
-
     p_addon = sub.add_parser("window", aliases=["addon"], help="GASコンボの操作窓（Chrome 拡張のサイドパネルが開く /exec）を作る・入れ直す")
     p_addon.add_argument("--id", default="", help="操作窓のスクリプトID（省略時は前回作った物・無ければ新しく作る）")
     p_addon.add_argument("--force", action="store_true", help="大元ライブラリの版を必ず上げる")
@@ -2688,7 +2617,7 @@ def _run_cli(argv=None):
     p_conn.add_argument("--lib-id", default="", help="大元ライブラリのスクリプトID")
     p_conn.add_argument("--lib-ver", default="", help="大元ライブラリのバージョン番号")
 
-    p_push = sub.add_parser("push", help="元を直したら 1 回＝大元と操作窓へ同時に送る（版は上げない・テンプレートは配る節目に template）")
+    p_push = sub.add_parser("push", help="元を直したら 1 回＝大元と操作窓へ同時に送る（版は上げない）")
     p_push.add_argument("--ask", action="append", default=[], help="送る前に棚当てに通して見る頼み（何本でも）")
     p_phr = sub.add_parser("phrase", help="当たらなかった頼みを言い方の表に足し、大元と操作窓へ送るまで 1 回で")
     p_phr.add_argument("ask", help="頼みの文（例: タイトルの文字を赤）")
@@ -2747,9 +2676,6 @@ def _run_cli(argv=None):
         return 0
     if args.cmd == "phrase":
         print(json.dumps(add_combo_phrase(args.ask, ops=args.ops or None, deploy=not args.no_deploy), ensure_ascii=False, indent=2))
-        return 0
-    if args.cmd == "template":
-        print(json.dumps(create_combo_template(title=args.title, new=args.new, force_engine_update=args.force, client=client), ensure_ascii=False, indent=2))
         return 0
     if args.cmd in ("window", "addon"):
         print(json.dumps(install_combo_addon(addon_id=args.id, force_engine_update=args.force, client=client), ensure_ascii=False, indent=2))

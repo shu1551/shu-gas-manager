@@ -58,7 +58,6 @@ GAS_MANAGER_INSTRUCTIONS = (
     "setup が needs_login なら gas('login') を撃ち（clasp も Node.js も要らない）、ブラウザに出る Google の許可だけ人に押してもらう。"
     "needs_api_enable なら開いた設定画面で「Google Apps Script API」をオンにしてもらう。"
     "combo window の後、拡張を入れていない人には返事の chrome_extension.install_guide を上から 1 段ずつ手ほどきする（1 段言ったら押せたかを聞いて次へ・詰まったら if_stuck を言う・全部を一度に並べない。入れ済みなら要らない）。それで終える。"
-    "「GASコンボのテンプレートを作って」「シートをコピーするだけで使いたい」「人に配りたい」ときは gas('combo template') を 1 回撃ち、返事の install_guide（コピーを作成 → メニューの ⚡ GASコンボ → 初回の許可）を同じく 1 段ずつ手ほどきする。"
 )
 
 
@@ -1808,7 +1807,6 @@ def _handle_combo_command(args_list: list, client: GasClient) -> str:
             "=== gas combo 使い方 ===\n"
             "  combo push [--ask <頼み> ...]  元（combo_*_template）を直したら 1 回＝頼みを棚当てに通して並べ・公開前の点検・大元と操作窓へ同時に送る（版は上げない）\n"
             "  combo phrase <頼みの文> [ops_json] [--no-deploy]  当たらなかった言い方を表に足して大元と操作窓へ送る\n"
-            "  combo template [--title <name>] [--new] [--force]  テンプレート版（コピーを作成だけで使える）\n"
             "  combo window [--id <script_id>] [--force]  操作窓（Chrome 拡張のサイドパネルが開く /exec）と PC の受け手を入れる\n"
             "  combo connect <script_id> [--lib <lib_id>] [--ver <ver>]\n"
             "  combo install <script_id> [--ss <ss_id>] [--preserve]\n"
@@ -1832,25 +1830,6 @@ def _handle_combo_command(args_list: list, client: GasClient) -> str:
             gas_ws_combo.add_combo_phrase(rest[0], ops=(rest[1] if len(rest) > 1 else None),
                                           deploy="--no-deploy" not in args_list, client=client),
             ensure_ascii=False, indent=2)
-    if action == "template":
-        tmpl_title = ""
-        j = 1
-        while j < len(args_list):
-            if args_list[j] == "--title" and j + 1 < len(args_list):
-                tmpl_title = args_list[j + 1]
-                j += 2
-            else:
-                j += 1
-        return json.dumps(
-            gas_ws_combo.create_combo_template(
-                title=tmpl_title,
-                new="--new" in args_list,
-                force_engine_update="--force" in args_list,
-                client=client,
-            ),
-            ensure_ascii=False,
-            indent=2,
-        )
     if action in ("window", "addon"):
         aid = ""
         if len(args_list) >= 3 and args_list[1] == "--id":
@@ -2092,7 +2071,7 @@ def _gas_dispatch(command: str) -> str:
             "  inspect-ui <p_or_url> [f] [--all] - Webアプリ実機画面撮影＆コントラスト監査（screenshot）\n"
             "  dock <project> [filename]         - GASドック（総合診断・100点満点・処方箋）\n"
             "  recipe [p] [--id Rxx] [--ask 文]  - 高速化レシピ棚（全12レシピ検出・自動変換）\n"
-            "  combo <template|window|connect|install|quick|...> - GASコンボ配備・実行・マイマクロ\n"
+            "  combo <window|connect|install|quick|...> - GASコンボ配備・実行・マイマクロ\n"
             "  ws-check                          - Workspace棚（ws_shelves）の札・ガード整合性検査\n"
             "  ws-misses [limit]                 - Workspace棚の外れ(.ws_misses.tsv)とapi逃げ(.ws_api_uses.tsv)集計\n"
             "  ws-active [--recent]              - ブラウザ連動・今開いているスプレッドシート/文書の検知状態確認\n"
