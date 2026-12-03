@@ -1803,7 +1803,9 @@ class ComboLocalWatcher:
                                         budget_sec=140 if streamed else 55, on_event=item.get("_emit") if streamed else None)
                 report = ag.run(item.get("ask") or "", target=item.get("ssId"), sheet=item.get("sheet") or "",
                                 selection=item.get("selection") or "")
-                return {"reqId": req_id, "action": "reply", "ops": [], "note": "", "message": report, "agent": True}
+                lr = getattr(ag, "last_rec", None) or {}
+                return {"reqId": req_id, "action": "reply", "ops": [], "note": "", "message": report, "agent": True,
+                        "agentPath": lr.get("path") or "", "agentTurns": lr.get("turns")}
             except Exception as e:
                 print(f"[{self._ts_now()}][agent] 脳で回せませんでした（前の 1 回聞きの道に戻します）: {e}")
         prompt = self._build_prompt(item)
@@ -2158,6 +2160,8 @@ class ComboLocalWatcher:
         print(
             f"[{self._ts_now()}][direct] kind={item.get('kind') or 'ops'} "
             f"model={item.get('aiModel') or self.model or 'auto'} action={act} ai={ai_ms}ms ok={res.get('ok')}"
+            + (f" path={payload.get('agentPath')} turns={payload.get('agentTurns')}" if payload.get("agentPath") else "")
+            + f" ask={str(item.get('ask') or '')[:30]!r}"
         )
         return res
 
@@ -2357,13 +2361,18 @@ class ComboLocalWatcher:
             _gwa.prewarm_session(_pre_model)
         except Exception:
             pass
+        why = "/stop を受けた"
         try:
             while not stop_ev.is_set():
                 if kick.wait(0.5):
                     kick.clear()
         except KeyboardInterrupt:
-            pass
+            why = "中断（Ctrl+C）"
+        except BaseException as e:
+            why = f"落ちた: {type(e).__name__}: {e}"
+            raise
         finally:
+            print(f"[{self._ts_now()}][direct] 受け手を止めます pid={os.getpid()}（{why}）")
             srv.shutdown()
             try:
                 srv.server_close()

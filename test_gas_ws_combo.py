@@ -311,6 +311,22 @@ def test_combo_planner_honest_color_and_find_ask():
     assert not sg["del"].get("suggest")
     assert sg["hit"]["fire"] is True and sg["hit"]["learned"] is True
     assert sg["hit"]["ops"] == sg["miss"]["suggest"]
+
+    # 音声の色の聞き違いは撃たずに近い色を候補に出す（「会お」＝青・「決めよう」＝黄）。動きの言葉は色にしない（12/3）
+    node_vc = (
+        "const vm = require('vm'), fs = require('fs');\n"
+        "const data = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+        "const ctx = vm.createContext({});\n"
+        "vm.runInContext(data.plannerJs, ctx);\n"
+        "const P = ctx.ComboPlanner;\n"
+        "process.stdout.write(JSON.stringify(['タイトルを会お', 'タイトルを決めよう', 'タイトルを決めて', 'タイトルを変えよう']"
+        ".map(a => P.plan(a, 'sheet', data.table, ['売上'], '売上', null))));\n"
+    )
+    vc = _run_node_json(node_vc, {"plannerJs": planner_js, "table": TITLE_TABLE})
+    assert [x["fire"] for x in vc] == [False] * 4
+    assert vc[0]["suggest"] == [{"shelf": "format", "title": True, "color": "青"}]
+    assert vc[1]["suggest"] == [{"shelf": "format", "title": True, "color": "黄"}]
+    assert not any((op.get("color") for op in (vc[2].get("suggest") or []) + (vc[3].get("suggest") or [])))
     assert "validation.list" in out["asks"][1]
     assert "format" in out["asks"][2]
     assert "sort" in out["asks"][3]

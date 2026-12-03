@@ -98,6 +98,7 @@ class _Session(ws_window_ai._HeadlessClaudeSession):
         self.err = []
         self.lines = queue.Queue()
         self.turns = 0
+        self.last_rec = {}
         self.last_used_at = time.monotonic()
         self.proc = subprocess.Popen(cmd, **kw)
         threading.Thread(target=self._pump, args=(self.proc.stdout, self.lines), daemon=True).start()
@@ -690,7 +691,9 @@ class Agent:
         rec = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "target": target, "sheet": sheet, "request": request,
                "turns": turns, "secs": round(secs, 1), "ai_secs": round(ai_sec, 1), "tool_secs": round(tool_sec, 1),
                "done": bool(parsed and parsed.get("done")), "gates": gates, "backups": log["backups"], "do": log["do"],
-               "undo": log["undo"], "model": used_model}
+               "undo": log["undo"], "model": used_model,
+               "path": ("道具の答え" if prefire.startswith("[道具の答え]") else "先撃ち" if (prefire_fast_done or prefire_stopped_approval) else "AI")}
+        self.last_rec = rec
         try:
             with RUNS_PATH.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")

@@ -4620,8 +4620,67 @@ var ComboPlanner = (function () {
     return _learned;
   }
 
+  // 音声入力の色の聞き違い（「タイトルを会お」「タイトルを決めよう」）: 「〇〇を□□」の□□を読みに直し、読みの近い色を候補にする。
+  // 撃たずに候補として出す＝［はい］で撃って言い方を覚える（12/3）
+  var _VC_COLORS = { "くろ": "黒", "あか": "赤", "あお": "青", "しろ": "白", "きいろ": "黄色", "みどり": "緑", "ちゃいろ": "茶色", "むらさき": "紫", "はいいろ": "灰色" };
+  var _VC_KANA = {
+    "会": "あ", "合": "あ", "逢": "あ", "遭": "あ", "相": "あ", "亜": "あ", "阿": "あ", "赤": "あか", "明": "あか", "秋": "あき", "朝": "あさ",
+    "黒": "くろ", "苦": "く", "来": "く", "九": "く", "句": "く", "区": "く", "蔵": "くら", "暮": "く", "比": "くら",
+    "決": "き", "気": "き", "木": "き", "黄": "き", "期": "き", "着": "き", "切": "き", "聞": "き", "生": "き", "記": "き", "機": "き",
+    "白": "しろ", "城": "しろ", "代": "しろ", "師": "し", "市": "し", "四": "し", "詩": "し", "知": "し", "色": "いろ", "居": "い", "要": "い",
+    "炉": "ろ", "路": "ろ", "見": "み", "味": "み", "身": "み", "道": "みち", "満": "み", "緑": "みどり", "戻": "もど", "茶": "ちゃ",
+    "紫": "むらさき", "村": "むら", "灰": "はい", "杯": "はい", "入": "はい", "肺": "はい", "青": "あお", "大": "お", "尾": "お", "緒": "お"
+  };
+  var _VC_TARGET = /(タイトル|見出し|ヘッダ|合計|文字|背景|セル|行|列|表|全体|[A-Z]{1,3}[0-9]*)/;
+  function _vcLev(a, b) {
+    var d = [], i, j;
+    for (i = 0; i <= a.length; i++) { d[i] = [i]; }
+    for (j = 0; j <= b.length; j++) { d[0][j] = j; }
+    for (i = 1; i <= a.length; i++) {
+      for (j = 1; j <= b.length; j++) {
+        d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      }
+    }
+    return d[a.length][b.length];
+  }
+  function _voiceColorGuess(askText) {
+    var a = nfkc(String(askText || "")).trim();
+    var m = /^(.{1,15}?)を([^をにで、。\s]{1,5}?)(?:にして|にする|して|に|く(?:して|する)?)?(?:ください)?[。！!]?$/.exec(a);
+    if (!m || !_VC_TARGET.test(m[1])) return null;
+    var x = m[2], kana = "";
+    for (var i = 0; i < x.length; i++) {
+      var ch = x.charAt(i);
+      if (ch >= "ァ" && ch <= "ヶ") ch = String.fromCharCode(ch.charCodeAt(0) - 0x60);
+      if (ch === "ー") continue;
+      if (ch >= "ぁ" && ch <= "ゖ") { kana += ch; continue; }
+      if (_hasOwn(_VC_KANA, ch)) { kana += _VC_KANA[ch]; continue; }
+      return null;                                   // 読めない字がある＝色の化けと決めない
+    }
+    if (!kana || /[てた]$/.test(kana)) return null;   // 「決めて」「変えた」は動きの言葉＝色の化けにしない
+    if (_hasOwn(_VC_COLORS, kana)) {
+      if (x === kana) return null;                   // かなのままの色はほかの所で当たる
+      return { ask: m[1] + "を" + _VC_COLORS[kana] + "にして", color: _VC_COLORS[kana] };   // 「会お」＝あお
+    }
+    var stem = kana.replace(/(?:よう|ろう|おう|う)$/, function (t) { return t === "ろう" ? "ろ" : (t === "おう" ? "お" : ""); });
+    if (!stem) return null;
+    var best = null, bestD = 99, tie = false;
+    Object.keys(_VC_COLORS).forEach(function (c) {
+      var dd = Math.min(_vcLev(stem, c), _vcLev(kana, c)) - (stem.charAt(0) === c.charAt(0) ? 0.5 : 0);
+      if (dd < bestD) { bestD = dd; best = c; tie = false; } else if (dd === bestD) { tie = true; }
+    });
+    if (!best || tie || bestD > Math.max(1, best.length / 2)) return null;
+    return { ask: m[1] + "を" + _VC_COLORS[best] + "にして", color: _VC_COLORS[best] };
+  }
+
   // 当たらなかった頼みに、引数まで決まる近い棚を 1 つ出す（消す・上書きの棚は出さない）
   function _suggestOps(askText, kind, table, sheets, curSheet, cards) {
+    if (kind !== "doc") {
+      var vg = _voiceColorGuess(askText);
+      if (vg) {
+        var vp = _planCore(vg.ask, kind, table, sheets, curSheet, null);
+        if (vp && vp.fire && vp.ops && vp.ops.length) return vp.ops;
+      }
+    }
     var cands = [];
     var seen = {};
     var add = function (sh) {
