@@ -88,7 +88,7 @@ PUBLIC_FILES = [
     "axe.min.js",
     "queue/README.md",
     "queue/001_sample_テンプレート指示書.md",
-    # GASコンボ（シートのサイドバー・つなぎコード・ライブラリの元）と Python の操作窓・ブラウザ連動の拡張
+    # GASコンボ（シートのサイドバー・ライブラリの元）と Python の操作窓・ブラウザ連動の拡張
     "gas_ws_combo.py",
     "gas_ws_direct.py",
     "gas_ws_insights.py",

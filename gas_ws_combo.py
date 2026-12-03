@@ -607,52 +607,7 @@ DEFAULT_ENGINE_LIB_ID = ""   # 決め打ちの大元は持たない（使う人�
 DEFAULT_COMBO_ENGINE_TITLE = "shu-gas-combo-engine"
 COMBO_ENGINE_STATE_PATH = HERE / ".combo_engine_state.json"
 
-CONNECTOR_CODE_TEMPLATE = """/**
- * GASコンボ（スプレッドシート側 繋ぎコード）
- * 本体・棚・UI はすべて大元ライブラリ {lib_symbol} 側で管理する。
- */
-function onOpen(e) {
-  SpreadsheetApp.getUi()
-    .createMenu('⚡ GASコンボ')
-    .addItem('操作窓（サイドバー）を開く', 'showGasComboSidebar')
-    .addItem('直前を取り消す', 'comboMenuUndo')
-    .addToUi();
-}
-
-function showGasComboSidebar() {
-  SpreadsheetApp.getUi().showSidebar({lib_symbol}.createComboSidebarHtml());
-}
-
-function comboMenuUndo() {
-  return {lib_symbol}.comboMenuUndo();
-}
-
-function comboInit(req) { return {lib_symbol}.comboInit(req); }
-function comboLook(req) { return {lib_symbol}.comboLook(req); }
-function comboRunAsk(req) { return {lib_symbol}.comboRunAsk(req); }
-function comboRunOps(req) { return {lib_symbol}.comboRunOps(req); }
-function comboFind(req) { return {lib_symbol}.comboFind(req); }
-function comboUndo(req) { return {lib_symbol}.comboUndo(req); }
-function comboGetConfig() { return {lib_symbol}.comboGetConfig(); }
-function comboSaveConfig(cfg) { return {lib_symbol}.comboSaveConfig(cfg); }
-function comboPollSelection(req) { return {lib_symbol}.comboPollSelection(req); }
-function comboSetTestTarget(ssId) { return {lib_symbol}.comboSetTestTarget(ssId); }
-function comboGetLearned(req) { return {lib_symbol}.comboGetLearned(req); }
-function comboLearn(req) { return {lib_symbol}.comboLearn(req); }
-function comboQuickList(req) { return {lib_symbol}.comboQuickList(req); }
-function comboQuickRun(req) { return {lib_symbol}.comboQuickRun(req); }
-function comboQuickMake(req) { return {lib_symbol}.comboQuickMake(req); }
-function comboQuickGetFn(req) { return {lib_symbol}.comboQuickGetFn(req); }
-function comboQuickSaveFn(req) { return {lib_symbol}.comboQuickSaveFn(req); }
-function comboQuickAddFn(req) { return {lib_symbol}.comboQuickAddFn(req); }
-function comboQuickDeleteFn(req) { return {lib_symbol}.comboQuickDeleteFn(req); }
-function comboQuickSaveOrder(req) { return {lib_symbol}.comboQuickSaveOrder(req); }
-function comboQuickSavePins(req) { return {lib_symbol}.comboQuickSavePins(req); }
-function comboQuickSaveSteps(req) { return {lib_symbol}.comboQuickSaveSteps(req); }
-function comboQuickAiSave(req) { return {lib_symbol}.comboQuickAiSave(req); }
-function comboCall(name, req) { return {lib_symbol}.comboCall(name, req); }
-"""
-CONNECTOR_CODE_GS = CONNECTOR_CODE_TEMPLATE.replace("{lib_symbol}", "shucomboengine")
+# 12/4: つなぎコード版（combo connect）はやめた。何も入れずに使う・配るのは別の物の GASクイック（shu-gas-quick）の役目
 
 
 def _combo_files_hash(files):
@@ -714,65 +669,6 @@ def ensure_combo_engine_project(client=None, force_update=False, state_path=None
             pass
 
     return sid, ver, files
-
-
-def build_combo_connector_files(
-    engine_lib_id="",
-    engine_version="1",
-    development_mode=False,
-    enable_advanced_sheets=False,
-    lib_symbol="shucomboengine",
-):
-    """スプレッドシート側に置く 30 行の繋ぎコード（コード.gs）とライブラリ設定付き appsscript.json を組み立てる。"""
-    lib_id = str(engine_lib_id or "").strip()
-    if not lib_id:
-        try:
-            if COMBO_ENGINE_STATE_PATH.exists():
-                st = json.loads(COMBO_ENGINE_STATE_PATH.read_text(encoding="utf-8")) or {}
-                lib_id = str(st.get("combo_engine_sid") or "").strip()
-        except Exception:
-            lib_id = ""
-    if not lib_id:
-        raise ValueError("つなぐ大元ライブラリが決まっていません（gas.py combo connect で自分の Drive に作ってからつなぎます）")
-
-    sym = str(lib_symbol or "shucomboengine").strip()
-    code_gs = CONNECTOR_CODE_TEMPLATE.replace("{lib_symbol}", sym).strip() + "\n"
-
-    deps = {
-        "libraries": [
-            {
-                "userSymbol": sym,
-                "version": str(engine_version or "1"),
-                "libraryId": lib_id,
-                "developmentMode": bool(development_mode),
-            }
-        ]
-    }
-    if enable_advanced_sheets:
-        deps["enabledAdvancedServices"] = [
-            {"userSymbol": "Sheets", "serviceId": "sheets", "version": "v4"}
-        ]
-
-    manifest = {
-        "timeZone": "Asia/Tokyo",
-        "exceptionLogging": "STACKDRIVER",
-        "runtimeVersion": "V8",
-        "dependencies": deps,
-        "oauthScopes": [
-            "https://www.googleapis.com/auth/spreadsheets",
-            "https://www.googleapis.com/auth/drive",
-            "https://www.googleapis.com/auth/drive.file",
-            "https://www.googleapis.com/auth/drive.scripts",
-            "https://www.googleapis.com/auth/script.container.ui",
-            "https://www.googleapis.com/auth/script.external_request",
-            "https://www.googleapis.com/auth/script.locale",
-        ],
-        "webapp": {"executeAs": "USER_DEPLOYING", "access": "MYSELF"},
-    }
-    return [
-        {"name": "appsscript", "type": "JSON", "source": json.dumps(manifest, ensure_ascii=False, indent=2)},
-        {"name": "コード", "type": "SERVER_JS", "source": code_gs},
-    ]
 
 
 def build_combo_addon_files(engine_lib_id, engine_version, lib_symbol="shucomboengine", webapp_url="", development_mode=True):
@@ -890,65 +786,6 @@ def install_combo_addon(addon_id="", force_engine_update=False, client=None, sta
     return res
 
 
-def install_combo_connector(
-    project_or_sid,
-    engine_lib_id="",
-    engine_version="",
-    development_mode=False,
-    enable_advanced_sheets=False,
-    lib_symbol="",
-    force_engine_update=False,
-    client=None,
-    state_path=None,
-):
-    """スプレッドシート付属 GAS へ 30 行の繋ぎコード（コード.gs）とライブラリ設定を配置する。"""
-    if client is None:
-        from gas_client import GasClient
-        client = GasClient()
-
-    sid = client.resolve_script_id(project_or_sid)
-    lib_id = str(engine_lib_id or "").strip()
-    ver = str(engine_version or "").strip()
-
-    if not lib_id:
-        lib_id, ver_auto, _ = ensure_combo_engine_project(client=client, force_update=force_engine_update, state_path=state_path)
-        if not ver:
-            ver = ver_auto
-        sym = str(lib_symbol or "shucomboengine").strip()
-    else:
-        sym = str(lib_symbol or "shucomboengine").strip()
-        if not ver:
-            try:
-                versions = client.list_versions(lib_id, limit=5) or []
-                if versions:
-                    ver = str(max(int(v.get("versionNumber", 1)) for v in versions))
-            except Exception:
-                ver = "1"
-        if not ver:
-            ver = "1"
-
-    files = build_combo_connector_files(
-        engine_lib_id=lib_id,
-        engine_version=ver,
-        development_mode=development_mode,
-        enable_advanced_sheets=enable_advanced_sheets,
-        lib_symbol=sym,
-    )
-    client._put_content(sid, files)
-    _clear_runner_cache(client, sid)
-    return {
-        "ok": True,
-        "mode": "connector",
-        "scriptId": sid,
-        "engineLibId": lib_id,
-        "engineVersion": ver,
-        "libSymbol": sym,
-        "developmentMode": bool(development_mode),
-        "advancedSheets": bool(enable_advanced_sheets),
-        "files": [f["name"] for f in files],
-    }
-
-
 def _extract_ss_id(val):
     """スプレッドシートの URL または ID からスプレッドシート ID を取り出す。"""
     s = str(val or "").strip()
@@ -961,39 +798,6 @@ def _extract_ss_id(val):
     if m2:
         return m2.group(1)
     return s
-
-
-def _extract_script_id_from_url(val):
-    s = str(val or "").strip()
-    m = re.search(r"/projects/([A-Za-z0-9_-]{20,})", s)
-    if m:
-        return m.group(1)
-    m2 = re.search(r"/d/([A-Za-z0-9_-]{20,})", s)
-    if m2 and "script.google.com" in s:
-        return m2.group(1)
-    return s
-
-
-def _detect_connect_target(val, client):
-    """渡された URL/ID がスプレッドシートか GAS スクリプトかを判定し (kind, id) を返す。"""
-    raw = str(val or "").strip()
-    if "/spreadsheets/d/" in raw:
-        return "sheet", _extract_ss_id(raw)
-    if "script.google.com" in raw:
-        return "script", _extract_script_id_from_url(raw)
-    if hasattr(client, "_request_with_retry") and hasattr(client, "_headers"):
-        try:
-            url = f"https://www.googleapis.com/drive/v3/files/{raw}?fields=id,name,mimeType&supportsAllDrives=true"
-            res = client._request_with_retry("GET", url, headers=client._headers(), timeout=10)
-            if getattr(res, "status_code", 0) == 200:
-                mt = (res.json() or {}).get("mimeType", "")
-                if mt == "application/vnd.google-apps.spreadsheet":
-                    return "sheet", raw
-                if mt == "application/vnd.google-apps.script":
-                    return "script", raw
-        except Exception:
-            pass
-    return "script", raw
 
 
 def _load_combo_state(state_path=None):
@@ -1011,172 +815,6 @@ def _save_combo_state(st, spath):
         spath.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
         pass
-
-
-def _resolve_drive_file_name(file_id, client):
-    if hasattr(client, "_request_with_retry") and hasattr(client, "_headers"):
-        try:
-            url = f"https://www.googleapis.com/drive/v3/files/{file_id}?fields=id,name&supportsAllDrives=true"
-            res = client._request_with_retry("GET", url, headers=client._headers(), timeout=10)
-            if getattr(res, "status_code", 0) == 200:
-                return str((res.json() or {}).get("name") or "").strip()
-        except Exception:
-            pass
-    return ""
-
-
-def _resolve_active_sheet_id(wait_ext_sec=2.0):
-    """Chrome 拡張機能（127.0.0.1:18765）または WorkspaceManager の状態から、今開いているスプレッドシート ID を取得する。"""
-    # 1. まずローカル状態（拡張機能が ws_window 経由で記録した last_scope / target）を確認
-    st_id = ""
-    st_name = ""
-    try:
-        st = gas_workspace.WorkspaceManager()._load() or {}
-        ls = st.get("last_scope") or {}
-        tgt = st.get("target") or {}
-        if ls.get("id") and (ls.get("kind") in (None, "", "sheet")):
-            st_id = str(ls["id"]).strip()
-        elif tgt.get("id") and (tgt.get("kind") in (None, "", "sheet")):
-            st_id = str(tgt["id"]).strip()
-            st_name = str(tgt.get("name") or "").strip()
-    except Exception:
-        pass
-
-    # 2. ws_window が立ち上がっていない場合のみ、127.0.0.1:18765 を短時間待ち受けて拡張機能の最新通知を拾う
-    if wait_ext_sec > 0:
-        try:
-            from http.server import BaseHTTPRequestHandler, HTTPServer
-            import threading
-
-            got = {}
-
-            class _OnceHandler(BaseHTTPRequestHandler):
-                def log_message(self, _fmt, *_args):
-                    pass
-
-                def _origin_ok(self):
-                    o = str(self.headers.get("Origin") or "").strip()
-                    if o:
-                        return o == f"chrome-extension://{EXT_FIXED_ID}" or o == "https://docs.google.com"
-                    # Origin なしでもブラウザ発（<img src=…> 等）は Sec-Fetch-Site で見分けて断る（新しい受け手と同じ・12/3）
-                    return str(self.headers.get("Sec-Fetch-Site") or "").strip().lower() in ("", "none")
-
-                def do_OPTIONS(self):
-                    if not self._origin_ok():
-                        self.send_response(403)
-                        self.end_headers()
-                        return
-                    o = str(self.headers.get("Origin") or "").strip()
-                    self.send_response(204)
-                    if o:
-                        self.send_header("Access-Control-Allow-Origin", o)
-                        self.send_header("Vary", "Origin")
-                        self.send_header("Access-Control-Allow-Private-Network", "true")
-                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                    self.send_header("Access-Control-Allow-Headers", "Content-Type")
-                    self.end_headers()
-
-                def do_POST(self):
-                    if not self._origin_ok():
-                        self.send_response(403)
-                        self.end_headers()
-                        return
-                    try:
-                        n = int(self.headers.get("Content-Length") or 0)
-                        data = json.loads(self.rfile.read(n).decode("utf-8"))
-                        if isinstance(data, dict) and data.get("id") and data.get("kind", "sheet") == "sheet":
-                            got["id"] = str(data["id"]).strip()
-                            got["name"] = str(data.get("name") or "").strip()
-                        o = str(self.headers.get("Origin") or "").strip()
-                        self.send_response(200)
-                        self.send_header("Content-Type", "application/json")
-                        if o:
-                            self.send_header("Access-Control-Allow-Origin", o)
-                            self.send_header("Vary", "Origin")
-                        self.end_headers()
-                        self.wfile.write(b'{"ok":true}')
-                    except Exception:
-                        self.send_response(400)
-                        self.end_headers()
-
-            srv = HTTPServer(("127.0.0.1", 18765), _OnceHandler)
-            srv.timeout = 0.25
-            deadline = time.time() + float(wait_ext_sec)
-            while time.time() < deadline and not got.get("id"):
-                srv.handle_request()
-            srv.server_close()
-            if got.get("id"):
-                return got["id"], got.get("name", "")
-        except Exception:
-            pass
-
-    if st_id:
-        return st_id, st_name
-    raise ValueError("今開いているスプレッドシートを取得できませんでした。URL または ID を指定してください。")
-
-
-def connect_spreadsheet(
-    ss_url_or_id,
-    engine_lib_id="",
-    engine_version="",
-    lib_symbol="",
-    title="GASコンボ",
-    client=None,
-    state_path=None,
-    enable_advanced_sheets=False,
-    force_engine_update=False,
-):
-    """スプレッドシートの URL または ID からコンテナバインド GAS を自動作成（既存記録があれば再利用）し、30行繋ぎコードを配置＆別名登録する。"""
-    if client is None:
-        from gas_client import GasClient
-        client = GasClient()
-
-    ss_id = _extract_ss_id(ss_url_or_id)
-    if not ss_id:
-        raise ValueError("スプレッドシートの URL または ID を指定してください。")
-
-    st, spath = _load_combo_state(state_path)
-    sheets_map = st.get("sheets") if isinstance(st.get("sheets"), dict) else {}
-    existing_sid = str(sheets_map.get(ss_id) or "").strip()
-
-    created_proj = False
-    if existing_sid:
-        sid = existing_sid
-    else:
-        created = client.create_project(title or "GASコンボ", parent_id=ss_id)
-        sid = str((created or {}).get("scriptId") or "").strip()
-        if not sid:
-            raise RuntimeError(f"コンテナバインド GAS の作成に失敗しました: {created!r}")
-        created_proj = True
-
-    res = install_combo_connector(
-        sid,
-        engine_lib_id=engine_lib_id,
-        engine_version=engine_version,
-        enable_advanced_sheets=enable_advanced_sheets,
-        lib_symbol=lib_symbol,
-        force_engine_update=force_engine_update,
-        client=client,
-        state_path=state_path,
-    )
-
-    ss_name = _resolve_drive_file_name(ss_id, client)
-    alias_name = ss_name or f"GASコンボ_{ss_id[:8]}"
-    if hasattr(client, "set_alias"):
-        try:
-            client.set_alias(alias_name, sid)
-        except Exception:
-            pass
-
-    sheets_map[ss_id] = sid
-    st["sheets"] = sheets_map
-    _save_combo_state(st, spath)
-
-    res["spreadsheetId"] = ss_id
-    res["spreadsheetName"] = ss_name
-    res["aliasName"] = alias_name
-    res["createdProject"] = created_proj
-    return res
 
 
 def _create_spreadsheet(title, client):
@@ -2602,20 +2240,10 @@ def _run_cli(argv=None):
     p_inst.add_argument("--no-minify", action="store_true", help="サーバーJSのコメント/空白除去を行わない")
     p_inst.add_argument("--sheet-only", action="store_true", help="シート専用に軽量化する（文書用棚を除外）")
     p_inst.add_argument("--no-server-planner", action="store_true", help="サーバー側から ComboPlanner を省く（サイドバー専用最軽量）")
-    p_inst.add_argument("--connector", action="store_true", help="大元ライブラリ shuworkspaceengine へ繋ぐ30行の繋ぎコード（コード.gs）のみを配置する")
-    p_inst.add_argument("--lib-id", default="", help="大元ライブラリのスクリプトID（--connector 用）")
-    p_inst.add_argument("--lib-ver", default="", help="大元ライブラリのバージョン番号（--connector 用）")
 
     p_addon = sub.add_parser("window", aliases=["addon"], help="GASコンボの操作窓（Chrome 拡張のサイドパネルが開く /exec）を作る・入れ直す")
     p_addon.add_argument("--id", default="", help="操作窓のスクリプトID（省略時は前回作った物・無ければ新しく作る）")
     p_addon.add_argument("--force", action="store_true", help="大元ライブラリの版を必ず上げる")
-
-    p_conn = sub.add_parser("connect", help="スプレッドシート側へ大元ライブラリ shu-gas-combo-engine の30行繋ぎコードを配置する")
-    p_conn.add_argument("script_id", nargs="?", default="", help="対象のスクリプトID または スプレッドシートの URL/ID")
-    p_conn.add_argument("--ss", default="", help="スプレッドシートの URL または ID（新規コンテナバインド作成＋配置）")
-    p_conn.add_argument("--title", default="GASコンボ", help="新規作成する GAS プロジェクト名（--ss 用）")
-    p_conn.add_argument("--lib-id", default="", help="大元ライブラリのスクリプトID")
-    p_conn.add_argument("--lib-ver", default="", help="大元ライブラリのバージョン番号")
 
     p_push = sub.add_parser("push", help="元を直したら 1 回＝大元と操作窓へ同時に送る（版は上げない）")
     p_push.add_argument("--ask", action="append", default=[], help="送る前に棚当てに通して見る頼み（何本でも）")
@@ -2679,45 +2307,6 @@ def _run_cli(argv=None):
         return 0
     if args.cmd in ("window", "addon"):
         print(json.dumps(install_combo_addon(addon_id=args.id, force_engine_update=args.force, client=client), ensure_ascii=False, indent=2))
-        return 0
-    if args.cmd == "connect" or (args.cmd == "install" and getattr(args, "connector", False)):
-        ss_arg = str(getattr(args, "ss", "") or "").strip()
-        tgt_arg = str(getattr(args, "script_id", "") or "").strip()
-        if ss_arg:
-            res = connect_spreadsheet(
-                ss_arg,
-                engine_lib_id=getattr(args, "lib_id", ""),
-                engine_version=getattr(args, "lib_ver", ""),
-                title=getattr(args, "title", "GASコンボ"),
-                client=client,
-            )
-        elif tgt_arg:
-            kind, resolved = _detect_connect_target(tgt_arg, client)
-            if kind == "sheet":
-                res = connect_spreadsheet(
-                    resolved,
-                    engine_lib_id=getattr(args, "lib_id", ""),
-                    engine_version=getattr(args, "lib_ver", ""),
-                    title=getattr(args, "title", "GASコンボ"),
-                    client=client,
-                )
-            else:
-                res = install_combo_connector(
-                    resolved,
-                    engine_lib_id=getattr(args, "lib_id", ""),
-                    engine_version=getattr(args, "lib_ver", ""),
-                    client=client,
-                )
-        else:
-            auto_ss_id, _ = _resolve_active_sheet_id()
-            res = connect_spreadsheet(
-                auto_ss_id,
-                engine_lib_id=getattr(args, "lib_id", ""),
-                engine_version=getattr(args, "lib_ver", ""),
-                title=getattr(args, "title", "GASコンボ"),
-                client=client,
-            )
-        print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "install":
         res = install_combo(

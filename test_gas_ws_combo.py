@@ -788,7 +788,7 @@ process.stdout.write(JSON.stringify({
 
 
 @needs_node
-def test_combo_lite_bundle_and_connector_defaults(tmp_path):
+def test_combo_lite_bundle(tmp_path):
     """combo_lite=True で ComboPlanner/doc/Sheets拡張を外しても全シート操作と軽量フォールバックが動作することを検証。"""
     files = combo_mod.build_combo_files(combo_lite=True)
     assert [f["name"] for f in files] == ["appsscript", "Engine", "ComboServer", "ComboSidebar"]
@@ -909,84 +909,6 @@ process.stdout.write(JSON.stringify({ rInit, rAsk, colorAfterRed, rUndo, colorAf
     assert res["rUndo"]["ok"] is True
     assert res["colorAfterUndo"].lower() == "#0000ff"
     assert res["rFind"]["ok"] is True and "format" in res["rFind"]["text"]
-
-    # コネクタ設定のデフォルトが developmentMode=False / Sheets拡張なし / 30行繋ぎコードであることを確認
-    conn_files = combo_mod.build_combo_connector_files(engine_lib_id="LIB_LITE_1", engine_version="3")
-    c_map = {f["name"]: f["source"] for f in conn_files}
-    c_manifest = json.loads(c_map["appsscript"])
-    lib = c_manifest["dependencies"]["libraries"][0]
-    assert lib["libraryId"] == "LIB_LITE_1"
-    assert lib["version"] == "3"
-    assert lib["developmentMode"] is False
-    assert lib["userSymbol"] == "shucomboengine"
-    assert "enabledAdvancedServices" not in c_manifest["dependencies"]
-    assert "shucomboengine.comboRunAsk" in c_map["コード"]
-    assert "shucomboengine.comboQuickList" in c_map["コード"]
-    assert "shucomboengine.comboQuickAiSave" in c_map["コード"]
-    assert "https://www.googleapis.com/auth/drive.scripts" in c_manifest["oauthScopes"]
-
-
-def test_connect_spreadsheet_from_url_and_cli(tmp_path):
-    """スプレッドシート URL / ID を渡すだけで parentId 付き GAS 作成〜30行繋ぎ配置ができることを検証。"""
-    clasprc = tmp_path / ".clasprc.json"
-    clasprc.write_text(
-        json.dumps({"tokens": {"default": {"client_id": "c", "client_secret": "s", "refresh_token": "r"}}}),
-        encoding="utf-8",
-    )
-    with patch.object(GasClient, "get_access_token", return_value="dummy"):
-        client = GasClient(clasprc_path=str(clasprc), backup_dir=str(tmp_path / ".bak"))
-
-    client.create_project = MagicMock(return_value={"scriptId": "NEW_BOUND_SID_123"})
-    client.resolve_script_id = MagicMock(side_effect=lambda x: x)
-    client.list_versions = MagicMock(return_value=[{"versionNumber": 3}])
-    client._put_content = MagicMock()
-
-    ss_url = "https://docs.google.com/spreadsheets/d/1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEf/edit#gid=0"
-    st_file = tmp_path / ".combo_state.json"
-    client.set_alias = MagicMock()
-    res = combo_mod.connect_spreadsheet(
-        ss_url,
-        engine_lib_id="LIB_COMBO_1",
-        engine_version="3",
-        title="GASコンボ",
-        client=client,
-        state_path=st_file,
-    )
-    assert res["ok"] is True
-    assert res["createdProject"] is True
-    assert res["spreadsheetId"] == "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEf"
-    assert res["scriptId"] == "NEW_BOUND_SID_123"
-    client.create_project.assert_called_once_with("GASコンボ", parent_id="1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdEf")
-    assert client.set_alias.call_count == 1
-    assert client._put_content.call_count == 1
-    pushed = client._put_content.call_args[0][1]
-    assert [f["name"] for f in pushed] == ["appsscript", "コード"]
-
-    # 2回目は同じスプレッドシートIDに対して二重作成せず既存 sid を再利用すること
-    client.create_project.reset_mock()
-    res2 = combo_mod.connect_spreadsheet(
-        ss_url,
-        engine_lib_id="LIB_COMBO_1",
-        engine_version="3",
-        client=client,
-        state_path=st_file,
-    )
-    assert res2["createdProject"] is False
-    assert res2["scriptId"] == "NEW_BOUND_SID_123"
-    client.create_project.assert_not_called()
-
-    # CLI ルーティング: URL 直接渡し＆引数なし（アクティブシート自動取得）で connect_spreadsheet が動くこと
-    with patch("gas_client.GasClient", return_value=client), \
-         patch.object(combo_mod, "COMBO_ENGINE_STATE_PATH", st_file), \
-         patch.object(combo_mod, "_resolve_active_sheet_id", return_value=("AUTO_SS_777", "自動テスト表")):
-        client.create_project.reset_mock()
-        rc = combo_mod._run_cli(["connect", ss_url, "--lib-id", "LIB_COMBO_1", "--lib-ver", "3"])
-        assert rc == 0
-        client.create_project.assert_not_called()  # st_file に記録済みのため再利用
-
-        rc_auto = combo_mod._run_cli(["connect", "--lib-id", "LIB_COMBO_1", "--lib-ver", "3"])
-        assert rc_auto == 0
-        client.create_project.assert_called_once_with("GASコンボ", parent_id="AUTO_SS_777")
 
 
 @needs_node

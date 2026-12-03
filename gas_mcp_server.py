@@ -1808,7 +1808,6 @@ def _handle_combo_command(args_list: list, client: GasClient) -> str:
             "  combo push [--ask <頼み> ...]  元（combo_*_template）を直したら 1 回＝頼みを棚当てに通して並べ・公開前の点検・大元と操作窓へ同時に送る（版は上げない）\n"
             "  combo phrase <頼みの文> [ops_json] [--no-deploy]  当たらなかった言い方を表に足して大元と操作窓へ送る\n"
             "  combo window [--id <script_id>] [--force]  操作窓（Chrome 拡張のサイドパネルが開く /exec）と PC の受け手を入れる\n"
-            "  combo connect <script_id> [--lib <lib_id>] [--ver <ver>]\n"
             "  combo install <script_id> [--ss <ss_id>] [--preserve]\n"
             "  combo look <script_id> [--ss <ss_id>] [--sheet <sheet>] [--range <range>]\n"
             "  combo ask <script_id> <text> [--ss <ss_id>] [--sheet <sheet>] [--ok] [--backup] [--no-ai]\n"
@@ -1835,7 +1834,7 @@ def _handle_combo_command(args_list: list, client: GasClient) -> str:
         if len(args_list) >= 3 and args_list[1] == "--id":
             aid = args_list[2]
         return json.dumps(gas_ws_combo.install_combo_addon(addon_id=aid, force_engine_update="--force" in args_list, client=client), ensure_ascii=False, indent=2)
-    if len(args_list) < 2 and action != "connect":
+    if len(args_list) < 2:
         return f"script_id を指定してください: combo {action} <script_id>"
     script_id = args_list[1] if len(args_list) >= 2 else ""
     rest = args_list[2:] if len(args_list) >= 2 else []
@@ -1877,30 +1876,6 @@ def _handle_combo_command(args_list: list, client: GasClient) -> str:
             once_flag = True; i += 1
         else:
             pos.append(tok); i += 1
-
-    if action == "connect":
-        lib_id = ""
-        lib_ver = ""
-        j = 0
-        while j < len(rest):
-            if rest[j] == "--lib" and j + 1 < len(rest):
-                lib_id = rest[j + 1]; j += 2
-            elif rest[j] == "--ver" and j + 1 < len(rest):
-                lib_ver = rest[j + 1]; j += 2
-            else:
-                j += 1
-        if ss_id:
-            res = gas_ws_combo.connect_spreadsheet(ss_id, engine_lib_id=lib_id, engine_version=lib_ver, client=client)
-        elif script_id:
-            kind, resolved = gas_ws_combo._detect_connect_target(script_id, client)
-            if kind == "sheet":
-                res = gas_ws_combo.connect_spreadsheet(resolved, engine_lib_id=lib_id, engine_version=lib_ver, client=client)
-            else:
-                res = gas_ws_combo.install_combo_connector(resolved, engine_lib_id=lib_id, engine_version=lib_ver, client=client)
-        else:
-            auto_ss_id, _ = gas_ws_combo._resolve_active_sheet_id()
-            res = gas_ws_combo.connect_spreadsheet(auto_ss_id, engine_lib_id=lib_id, engine_version=lib_ver, client=client)
-        return json.dumps(res, ensure_ascii=False, indent=2)
 
     if action == "install":
         res = gas_ws_combo.install_combo(script_id, target_ss_id=ss_id, client=client, preserve_existing=preserve)
@@ -2071,7 +2046,7 @@ def _gas_dispatch(command: str) -> str:
             "  inspect-ui <p_or_url> [f] [--all] - Webアプリ実機画面撮影＆コントラスト監査（screenshot）\n"
             "  dock <project> [filename]         - GASドック（総合診断・100点満点・処方箋）\n"
             "  recipe [p] [--id Rxx] [--ask 文]  - 高速化レシピ棚（全12レシピ検出・自動変換）\n"
-            "  combo <window|connect|install|quick|...> - GASコンボ配備・実行・マイマクロ\n"
+            "  combo <window|install|quick|...> - GASコンボ配備・実行・マイマクロ\n"
             "  ws-check                          - Workspace棚（ws_shelves）の札・ガード整合性検査\n"
             "  ws-misses [limit]                 - Workspace棚の外れ(.ws_misses.tsv)とapi逃げ(.ws_api_uses.tsv)集計\n"
             "  ws-active [--recent]              - ブラウザ連動・今開いているスプレッドシート/文書の検知状態確認\n"
