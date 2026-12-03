@@ -2330,6 +2330,51 @@
         }
       });
     };
+    // 軽い初期化の続き: シートの一覧は Sheets API で直に取り、表は裏で読む（画面は待たせない）
+    var finishLiteInit = function() {
+      var liveSheet = "", metaDone = false;
+      var ssId = state.target.id || "";
+      // 表は裏で読む（sheet が空ならサーバーが開いたときのシート＝先頭）。読んでいる間に別のシートへ移っていたら、そのシートで読み直す
+      var bgLook = function(sheet) {
+        callGas("comboLook", { targetId: ssId, sheet: sheet || "", assumeActive: true, fast: true }, function(res) {
+          if (!res || res.ok === false) return;
+          var got = String((res.target && res.target.sheet) || res.sheet || sheet || "");
+          if (state.curSheet && got && state.curSheet !== got) { if (metaDone) bgLook(state.curSheet); return; }
+          applyServerState(res, true, got);
+        }, function() {});
+      };
+      bgLook("");   // シートの一覧を待たずに読み始める
+      if (typeof requestLiveSelection === "function") {
+        requestLiveSelection(function(live) {
+          liveSheet = live && live.sheet ? live.sheet : "";
+          if (liveSheet && metaDone && liveSheet !== state.curSheet) { applyExtSheet(liveSheet); bgLook(liveSheet); }
+        });
+      }
+      var url = "https://sheets.googleapis.com/v4/spreadsheets/" + encodeURIComponent(ssId) +
+        "?fields=" + encodeURIComponent("properties.title,sheets.properties(sheetId,title,index,hidden)");
+      fetch(url, { method: "GET", cache: "no-store", headers: { "Authorization": "Bearer " + state.oauthToken } })
+        .then(function(r) { return r.ok ? r.json() : null; })
+        .catch(function() { return null; })
+        .then(function(js) {
+          if (!js || !Array.isArray(js.sheets) || !js.sheets.length) {
+            appendLog(els.traceLog, "is-info", "[開く] シートの一覧を直に取れず、聞きに行きました", "");
+            startInit(liveSheet);
+            return;
+          }
+          var props = js.sheets.map(function(s) { return (s && s.properties) || {}; })
+            .sort(function(a, b) { return (a.index || 0) - (b.index || 0); });
+          var names = props.map(function(p) { return String(p.title || ""); });
+          var first = props.filter(function(p) { return !p.hidden; })[0] || props[0];
+          var pick = (liveSheet && names.indexOf(liveSheet) >= 0) ? liveSheet : String(first.title || "");
+          metaDone = true;
+          applyServerState({
+            target: { id: ssId, name: String((js.properties && js.properties.title) || ""), kind: "sheet", url: state.target.url || "", sheet: pick },
+            sheets: names,
+            sheetInfos: props.map(function(p) { return { name: String(p.title || ""), sheetId: p.sheetId }; })
+          }, true, "");
+          if (liveSheet) applyExtSheet(liveSheet);
+        });
+    };
     // 窓を開いたときにサーバーが済ませた初期化の答え（あれば、もう一度聞きに行かない）
     var embeddedInit = null;
     try { embeddedInit = window.__comboInitData || null; window.__comboInitData = null; } catch (_eEmb) {}
@@ -2347,7 +2392,9 @@
       if (!embeddedInit.learned) loadLearned();
       if (!embeddedInit.config) callGas("comboGetConfig", undefined, function(cfg) { applyConfig(cfg); });
       applyServerState(embeddedInit, true, "");
-      if (initKind !== "doc" && typeof requestLiveSelection === "function") {
+      if (embeddedInit.lite) {
+        finishLiteInit();
+      } else if (initKind !== "doc" && typeof requestLiveSelection === "function") {
         requestLiveSelection(function(live) {
           var ls = live && live.sheet ? live.sheet : "";
           if (!ls) return;

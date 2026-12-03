@@ -387,6 +387,30 @@ function comboInit(req) {
       docOut.gasMs = Date.now() - t0;
       return docOut;
     }
+    // 軽い初期化（操作窓を開くとき用）: スプレッドシートを開かない。シートの一覧は画面が Sheets API で直に取り、表は後から読む
+    if (req.lite && req.targetId) {
+      var liteId = String(req.targetId);
+      var liteOut = {
+        ok: true,
+        lite: true,
+        target: { id: liteId, name: '', kind: 'sheet', url: 'https://docs.google.com/spreadsheets/d/' + liteId + '/edit', sheet: '' },
+        oauthToken: comboGetOAuthToken_(),
+        config: comboSanitizeConfig_(comboGetRawConfig_(allProps))
+      };
+      if (req.includeQuick) {
+        liteOut.quick = comboQuickList({
+          force: !!req.forceQuick,
+          targetId: liteId,
+          _skipToken: true,
+          _allProps: allProps,
+          wantCodes: !!req.wantCodes,
+          clientStamp: req.clientStamp || ''
+        });
+      }
+      if (req.includeLearned) liteOut.learned = comboGetLearned().learned;
+      liteOut.gasMs = Date.now() - t0;
+      return liteOut;
+    }
     var ss = comboOpenSs_(req);
     var tOpen = Date.now();
     var selInfo = comboGetSelectionInfo_(ss, req);

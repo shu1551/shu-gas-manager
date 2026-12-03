@@ -34,7 +34,7 @@ function doGet(e) {
     var initWhy = '';
     try {
       var initRes = {lib_symbol}.comboInit(comboAddonReq_({
-        targetId: id, kind: kind || '', sheet: '', assumeActive: true,
+        targetId: id, kind: kind || '', sheet: '', assumeActive: true, lite: kind !== 'doc',
         includeQuick: true, wantCodes: true, includeLearned: true, clientStamp: ''
       }));
       if (!initRes || !initRes.ok) initWhy = String((initRes && initRes.error) || '答えが空');

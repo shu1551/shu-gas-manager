@@ -194,7 +194,7 @@
       return;
     }
     // サーバーで書き換えるかもしれない呼び出しの間は、マイマクロの先読みを捨てて終わってから読み直す
-    var mayWrite = !/^combo(QuickList|GetConfig|GetLearned|ReadSnippet|QuickGetFn)$/.test(String(fnName));
+    var mayWrite = !/^combo(QuickList|GetConfig|GetLearned|ReadSnippet|QuickGetFn|Look|Init|PollSelection)$/.test(String(fnName));
     if (mayWrite && typeof macroPreOnBusy === "function") macroPreOnBusy(true);
     var after = function() { if (mayWrite && typeof macroPreOnBusy === "function") macroPreOnBusy(false); };
     var runner = google.script.run
