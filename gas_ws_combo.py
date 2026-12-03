@@ -811,7 +811,8 @@ def build_combo_addon_files(engine_lib_id, engine_version, lib_symbol="shucomboe
 
 def install_combo_addon(addon_id="", force_engine_update=False, client=None, state_path=None, window_json=None):
     """操作窓を作る・入れ直す。大元ライブラリを最新にし、操作窓のプロジェクトへ push して /exec のデプロイを上げる。"""
-    is_real_client = client is None
+    # gas.py combo window は本物の GasClient を渡してくる＝それも本物（12/4 まで、CLI から撃つと受け手の起こし直しが飛んでいた）
+    is_real_client = client is None or client.__class__.__name__ == "GasClient"
     if client is None:
         from gas_client import GasClient
         client = GasClient()
