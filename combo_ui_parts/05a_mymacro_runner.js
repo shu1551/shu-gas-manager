@@ -103,24 +103,58 @@
         return r.json;
       }
       function model(name) { return models[name] || (models[name] = { name: name, loaded: false, flags: {}, obj: null }); }
+      function parsePartialBounds(a1) {
+        var m = /^([A-Z]{1,3})(\d+)(?::([A-Z]{1,3})(\d+))?$/.exec(String(a1 || "").trim().toUpperCase());
+        if (!m) return null;
+        var c1 = colIndex(m[1]), r1 = +m[2] - 1;
+        var c2 = m[3] ? colIndex(m[3]) : c1, r2 = m[4] ? +m[4] - 1 : r1;
+        return { r1: Math.min(r1, r2), c1: Math.min(c1, c2), r2: Math.max(r1, r2), c2: Math.max(c1, c2) };
+      }
       function load(S) {
         if (S.loaded) return S;
         var q = "'" + S.name.replace(/'/g, "''") + "'";
+        var pRange = (S.name === activeName && job.partialRange) ? String(job.partialRange) : "";
+        var pBounds = pRange ? parsePartialBounds(pRange) : null;
+        if (pRange && !pBounds) fail("部分読みの範囲が不正です");
         var js;
         if (preJson && S.name === activeName) { js = preJson; preJson = null; }
-        else js = getJson(base + "?ranges=" + encodeURIComponent(q) + "&fields=" + encodeURIComponent(FIELDS));
+        else {
+          var qTarget = pRange ? (q + "!" + pRange) : q;
+          js = getJson(base + "?ranges=" + encodeURIComponent(qTarget) + "&fields=" + encodeURIComponent(FIELDS));
+        }
         if (js.properties) props = js.properties;
         var sh = js.sheets && js.sheets[0];
         if (!sh || !sh.properties || sh.properties.title !== S.name) fail("シート「" + S.name + "」を読めません");
         var p = sh.properties, gp = p.gridProperties || {};
         S.id = p.sheetId; S.index = p.index || 0;
         S.rowCount = gp.rowCount || 0; S.colCount = gp.columnCount || 0; S.frozenRows = gp.frozenRowCount || 0;
-        var d = (sh.data && sh.data[0]) || {};
-        if (d.startRow || d.startColumn) fail("読んだ範囲がずれています");
-        S.rows = (d.rowData || []).map(function (row) { return (row && row.values) || []; });
-        S.rows.forEach(function (row) { row.forEach(normCell); });
-        S.rowPx = (d.rowMetadata || []).map(function (m) { return m && m.pixelSize; });
-        S.colPx = (d.columnMetadata || []).map(function (m) { return m && m.pixelSize; });
+        S.partial = !!pBounds;
+        S.bounds = pBounds;
+        var dataArr = sh.data || [{}];
+        if (!S.partial) {
+          var d = dataArr[0] || {};
+          if (d.startRow || d.startColumn) fail("読んだ範囲がずれています");
+          S.rows = (d.rowData || []).map(function (row) { return (row && row.values) || []; });
+          S.rows.forEach(function (row) { row.forEach(normCell); });
+          S.rowPx = (d.rowMetadata || []).map(function (m) { return m && m.pixelSize; });
+          S.colPx = (d.columnMetadata || []).map(function (m) { return m && m.pixelSize; });
+        } else {
+          S.rows = []; S.rowPx = []; S.colPx = [];
+          dataArr.forEach(function (d) {
+            if (!d) return;
+            var sr = d.startRow || 0, sc = d.startColumn || 0;
+            (d.rowData || []).forEach(function (row, ri) {
+              var vals = (row && row.values) || [];
+              if (!vals.length) return;
+              var dst = S.rows[sr + ri] || (S.rows[sr + ri] = []);
+              vals.forEach(function (cell, ci) {
+                if (cell) { normCell(cell); dst[sc + ci] = cell; }
+              });
+            });
+            (d.rowMetadata || []).forEach(function (m, ri) { if (m && typeof m.pixelSize === "number") S.rowPx[sr + ri] = m.pixelSize; });
+            (d.columnMetadata || []).forEach(function (m, ci) { if (m && typeof m.pixelSize === "number") S.colPx[sc + ci] = m.pixelSize; });
+          });
+        }
         S.merges = (sh.merges || []).map(function (m) {
           return { r1: m.startRowIndex || 0, c1: m.startColumnIndex || 0, r2: (m.endRowIndex || 1) - 1, c2: (m.endColumnIndex || 1) - 1 };
         });
@@ -138,6 +172,7 @@
       function flag(S, r, c) { var k = r + "," + c; return S.flags[k] || (S.flags[k] = {}); }
       function df() { return (props && props.defaultFormat) || {}; }
       function lastOf(S) {
+        if (S.partial) fail("大きいシートで全体の最終行・列を見るマクロ");
         var lr = 0, lc = 0;
         S.rows.forEach(function (row, r) { if (!row) return; row.forEach(function (cell, c) { if (hasContent(cell)) { if (r + 1 > lr) lr = r + 1; if (c + 1 > lc) lc = c + 1; } }); });
         return { r: lr, c: lc };
@@ -539,6 +574,7 @@
         }
       }
       function region(S, rc) {
+        if (S.partial) fail("大きいシートで塊を辿るマクロ");
         var b = { r1: rc.r1, c1: rc.c1, r2: rc.r2, c2: rc.c2 };
         var data = function (r, c) { return hasContent(cellAt(S, r, c)) || inMerge(S, r, c); };
         var rowHas = function (r) { for (var c = b.c1; c <= b.c2; c++) if (data(r, c)) return true; return false; };
@@ -556,6 +592,7 @@
         return b;
       }
       function nextData(S, r, c, dir) {
+        if (S.partial) fail("大きいシートで端を辿るマクロ");
         var dr = 0, dc = 0;
         if (dir === ENUM.Direction.UP) dr = -1; else if (dir === ENUM.Direction.DOWN) dr = 1;
         else if (dir === ENUM.Direction.PREVIOUS) dc = -1; else if (dir === ENUM.Direction.NEXT) dc = 1;
@@ -614,6 +651,9 @@
         load(S);
         var rc = { r1: r1, c1: c1, r2: r2, c2: c2 };
         if (!inGridRc(S, rc)) fail("シートの外の範囲");
+        if (S.partial && S.bounds && (r1 < S.bounds.r1 || c1 < S.bounds.c1 || r2 > S.bounds.r2 || c2 > S.bounds.c2)) {
+          fail("大きいシートで読んだ範囲の外に触るマクロ");
+        }
         form = form || "cells";
         var R;
         var each = function (fn) {
@@ -942,7 +982,11 @@
       }
       if (toasts.length) msg.push(toasts.join(" / ").slice(0, 200));
       var sheetsOut = {};
-      Object.keys(touched).forEach(function (n) { var l = lastOf(models[n]); sheetsOut[n] = { lastRow: l.r, lastCol: l.c }; });
+      Object.keys(touched).forEach(function (n) {
+        if (models[n] && models[n].partial) return;
+        var l = lastOf(models[n]);
+        sheetsOut[n] = { lastRow: l.r, lastCol: l.c };
+      });
       return {
         kind: "done",
         text: name + " を実行しました" + (msg.length ? "（" + msg.join(" / ") + "）" : ""),
@@ -1059,6 +1103,60 @@
     }
   }
 
+  // 3 万セル超の大きいシートでも、選んだ所や固定の狭い範囲しか触らないマクロなら、読む範囲（A1）を返す
+  function inferLargeSheetPartialRange(item, sheetName) {
+    var cc = state.quick && state.quick.codeCache;
+    var fnSrc = (cc && cc.map && typeof cc.map[item.name] === "string") ? cc.map[item.name] : "";
+    if (!fnSrc) return "";
+    if (/\b(getDataRange|getLastRow|getLastColumn|appendRow|getDataRegion|getNextDataCell|getSheetByName|getSheets)\s*\(/.test(fnSrc)) return "";
+    var colIdx = function (s) { var n = 0; for (var i = 0; i < s.length; i++) n = n * 26 + (s.charCodeAt(i) - 64); return n - 1; };
+    var colStr = function (c0) { var s = "", n = c0 + 1; while (n > 0) { var m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; };
+    var box = null;
+    var addRect = function (r1, c1, r2, c2) {
+      var a = Math.min(r1, r2), b = Math.min(c1, c2), c = Math.max(r1, r2), d = Math.max(c1, c2);
+      if (!box) box = { r1: a, c1: b, r2: c, c2: d };
+      else { box.r1 = Math.min(box.r1, a); box.c1 = Math.min(box.c1, b); box.r2 = Math.max(box.r2, c); box.c2 = Math.max(box.c2, d); }
+    };
+    var addA1 = function (raw) {
+      var t = String(raw || "").trim().toUpperCase();
+      var bang = t.indexOf("!");
+      if (bang >= 0) t = t.slice(bang + 1).trim();
+      var m = /^([A-Z]{1,3})(\d+)(?::([A-Z]{1,3})(\d+))?$/.exec(t);
+      if (!m) return false;
+      addRect(+m[2] - 1, colIdx(m[1]), m[4] ? +m[4] - 1 : +m[2] - 1, m[3] ? colIdx(m[3]) : colIdx(m[1]));
+      return true;
+    };
+    var selRaw = (els.chkSync && els.chkSync.checked) ? String(state.selection || "").trim() : "";
+    var parts = (selRaw || "A1").split(/\s*,\s*/).filter(Boolean);
+    for (var i = 0; i < parts.length; i++) {
+      if (!addA1(parts[i])) return "";
+    }
+    var reStr = /\.getRange\s*\(\s*["']([^"']+)["']\s*\)/g, mS;
+    while ((mS = reStr.exec(fnSrc))) {
+      if (!addA1(mS[1])) return "";
+    }
+    var reNum = /\.getRange\s*\(\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*(\d+))?(?:\s*,\s*(\d+))?\s*\)/g, mN;
+    while ((mN = reNum.exec(fnSrc))) {
+      var rr = +mN[1] - 1, cc0 = +mN[2] - 1, hh = mN[3] ? +mN[3] : 1, ww = mN[4] ? +mN[4] : 1;
+      if (rr < 0 || cc0 < 0 || hh < 1 || ww < 1) return "";
+      addRect(rr, cc0, rr + hh - 1, cc0 + ww - 1);
+    }
+    // 計算式の getRange(row, ...) 等があっても先頭見出し・先頭表なら届くよう A1:Z60 も余裕があれば含める
+    if (/\bgetRange\s*\(/.test(fnSrc) && (!box || (box.r2 < 60 && box.c2 < 26))) {
+      addRect(0, 0, 59, 25);
+    }
+    if (!box) return "";
+    var dims = state.sheetDimsMap && state.sheetDimsMap[sheetName];
+    if (dims) {
+      if (Number(dims.rows) > 0) box.r2 = Math.min(box.r2, Number(dims.rows) - 1);
+      if (Number(dims.cols) > 0) box.c2 = Math.min(box.c2, Number(dims.cols) - 1);
+    }
+    if (box.r2 < box.r1 || box.c2 < box.c1) return "";
+    var cells = (box.r2 - box.r1 + 1) * (box.c2 - box.c1 + 1);
+    if (cells > 30000) return "";
+    return colStr(box.c1) + (box.r1 + 1) + ":" + colStr(box.c2) + (box.r2 + 1);
+  }
+
   // 画面の中で走らせられないときの理由（空なら走らせる）
   function myMacroInBrowserBlocker(item, sheetName) {
     if (!item || item.src !== "my" || !item.name) return "マイマクロでない";
@@ -1068,7 +1166,9 @@
     var cc = state.quick && state.quick.codeCache;
     if (!cc || typeof cc.src !== "string" || !cc.src || !state.quick.myStamp || cc.stamp !== state.quick.myStamp) return "マクロの元がまだ届いていない";
     var dims = state.sheetDimsMap && state.sheetDimsMap[sheetName];
-    if (dims && Number(dims.rows || 0) * Number(dims.cols || 0) > 30000) return "大きいシート";
+    if (dims && Number(dims.rows || 0) * Number(dims.cols || 0) > 30000) {
+      if (!inferLargeSheetPartialRange(item, sheetName)) return "大きいシート";
+    }
     return "";
   }
 
@@ -1100,10 +1200,13 @@
       appendLog(els.traceLog, "is-info", "[GAS の道] " + item.name, "Worker を作れません: " + ((eW && eW.message) || eW));
       return false;
     }
+    var dimsNow = state.sheetDimsMap && state.sheetDimsMap[sheetName];
+    var isLargeSheet = !!(dimsNow && Number(dimsNow.rows || 0) * Number(dimsNow.cols || 0) > 30000);
+    var partialRange = isLargeSheet ? inferLargeSheetPartialRange(item, sheetName) : "";
     var label = "マイマクロ " + item.name;
     var t0 = performance.now();
     var done = false;
-    var pre = grabMacroPre(sheetName);
+    var pre = partialRange ? null : grabMacroPre(sheetName);
     var tSent = 0, tBack = 0, usedPre = false;
     var traceTimes = function (out, tEnd) {
       var ms = function (a, b) { return Math.max(0, Math.round(b - a)) + "ms"; };
@@ -1163,16 +1266,33 @@
           prefetchSheetSnapshot(state.curSheet || sheetName);
         }
       };
-      var url = "https://sheets.googleapis.com/v4/spreadsheets/" + encodeURIComponent(state.target.id) + ":batchUpdate";
+      var canInlinePre = !partialRange && names.length === 1 && names[0] === sheetName;
+      var qShInline = "'" + String(sheetName).replace(/'/g, "''") + "'";
+      var fldsInline = macroPreFields || comboMacroRunnerCore().FIELDS;
+      var url = "https://sheets.googleapis.com/v4/spreadsheets/" + encodeURIComponent(state.target.id) + ":batchUpdate" +
+        (canInlinePre ? ("?fields=" + encodeURIComponent("replies,updatedSpreadsheet(" + fldsInline + ")")) : "");
+      var postBody = canInlinePre
+        ? { requests: reqs, includeSpreadsheetInResponse: true, responseRanges: [qShInline], responseIncludeGridData: true }
+        : { requests: reqs };
       fetch(url, {
         method: "POST",
         headers: { "Authorization": "Bearer " + state.oauthToken, "Content-Type": "application/json" },
-        body: JSON.stringify({ requests: reqs })
+        body: JSON.stringify(postBody)
       }).then(function (res) {
-        if (!res.ok) { toGas("書き込みが通りませんでした（HTTP " + res.status + "・何も書いていません）"); return; }
+        if (!res.ok) { toGas("書き込みが通りませんでした（HTTP " + res.status + "・何も書いていません）"); return null; }
+        return res.json().catch(function () { return {}; });
+      }).then(function (respJson) {
+        if (!respJson) return;
         var wallMs = performance.now() - t0;
         traceTimes(out, performance.now());
         dropMacroPre();
+        var updatedSs = (canInlinePre && respJson && respJson.updatedSpreadsheet && Array.isArray(respJson.updatedSpreadsheet.sheets))
+          ? respJson.updatedSpreadsheet : null;
+        if (updatedSs) {
+          var focusedNow = true;
+          try { focusedNow = !(typeof document !== "undefined" && document.hidden); } catch (eF2) {}
+          macroPre = { key: macroPreKey(sheetName), at: Date.now(), gen: macroPreGen, json: updatedSs, pending: false, waits: [], blind: !focusedNow };
+        }
         setBusy(false);
         state.directUndoStack.push(undoItem);
         names.forEach(function (nm) {
@@ -1180,14 +1300,26 @@
           if (s && state.sheetDimsMap) state.sheetDimsMap[nm] = { rows: s.lastRow, cols: s.lastCol };
         });
         var lines = [out.text, head, "直した所: " + (out.changed || []).slice(0, 3).join(" ／ "), "控えなし・画面の中で実行（直前を取り消すで戻せます）"];
+        var prevSnap = state.sheetSnapshot && state.sheetSnapshot[sheetName];
+        var prevErrs = (prevSnap && prevSnap.errs) ? prevSnap.errs : null;
         var finish = function (news) {
           if (news && news.length) lines.push("⚠ 新しいエラー: " + news.slice(0, 5).join("・") + (news.length > 5 ? " ほか " + (news.length - 5) + " 件" : "") + "（直前を取り消すで戻せます）");
           report(lines, wallMs);
           prefetchSheetSnapshot(state.curSheet || sheetName);
         };
         invalidateSnapshotsAfterMacro(names);
-        if (out.valuesWritten) checkNewErrorsAfterDirect(sheetName, [{ shelf: "write" }], finish);
-        else finish([]);
+        if (out.valuesWritten) {
+          if (updatedSs && prevErrs && typeof errsOfRowData === "function") {
+            var uSh = updatedSs.sheets[0] || {};
+            var uRd = (uSh.data && uSh.data[0] && uSh.data[0].rowData) || [];
+            var nowErrs = errsOfRowData(uRd, (prevSnap && prevSnap.maxRows) || 30, (prevSnap && prevSnap.maxCols) || 26);
+            var inlineNews = [];
+            Object.keys(nowErrs).forEach(function (k) { if (!(k in prevErrs)) inlineNews.push(k + " " + nowErrs[k]); });
+            finish(inlineNews);
+          } else {
+            checkNewErrorsAfterDirect(sheetName, [{ shelf: "write" }], finish);
+          }
+        } else finish([]);
       }, function () {
         setBusy(false);
         state.directUndoStack.push(undoItem);
@@ -1202,6 +1334,7 @@
       ssId: state.target.id,
       sheetName: sheetName,
       selection: els.chkSync && els.chkSync.checked ? (state.selection || "") : "",
+      partialRange: partialRange,
       token: state.oauthToken
     };
     var send = function (preJson) {

@@ -482,12 +482,15 @@ class GasClientDiagMixin:
                         raw_hit = api_m.group(1) or api_m.group(2) or ""
                         api_name = raw_hit.rstrip("(").strip()
 
-                        # .getValue で XmlService の getAttribute(...).getValue() や固定セル参照 getRange("H1").getValue() は除外
+                        # .getValue で XmlService の getAttribute(...).getValue()（変数経由含む）や固定セル参照 getRange("H1").getValue() は除外
                         if api_name == ".getValue":
                             preceding_code = sub_src[max(0, api_pos_in_sub - 60):api_pos_in_sub]
                             if re.search(r"\.getAttribute\s*\([^)]*\)\s*$", preceding_code):
                                 continue
                             if re.search(r"\.getRange\s*\(\s*['\"][A-Za-z]+\d+['\"]\s*\)\s*$", preceding_code):
+                                continue
+                            var_m = re.search(r"([A-Za-z_$][\w$]*)\s*$", preceding_code)
+                            if var_m and re.search(r"\b" + re.escape(var_m.group(1)) + r"\s*=\s*[^;\n]*\.getAttribute\s*\(", sub_src):
                                 continue
 
                         # .getPlainBody の直前に ? '' : がある場合はフォールバックなので除外

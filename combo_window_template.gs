@@ -120,3 +120,46 @@ function comboQuickSavePins(req) { return {lib_symbol}.comboQuickSavePins(req); 
 function comboQuickSaveSteps(req) { return {lib_symbol}.comboQuickSaveSteps(comboAddonReq_(req)); }
 function comboQuickAiSave(req) { return {lib_symbol}.comboQuickAiSave(comboAddonReq_(req)); }
 function comboCall(name, req) { return {lib_symbol}.comboCall(name, comboAddonReq_(req)); }
+
+// ローカル操作窓からの軽量 POST 呼び出し（run_function の一時コード注入を使わず 1〜2 秒で応答する）
+function doPost(e) {
+  var out = { rpcOk: false, error: '不正な呼び出しです' };
+  try {
+    var raw = (e && e.postData && e.postData.contents) ? String(e.postData.contents) : '{}';
+    var body = JSON.parse(raw);
+    var fn = String((body && body.fnName) || '');
+    var arg = body ? body.arg : undefined;
+    var map = {
+      comboInit: comboInit,
+      comboLook: comboLook,
+      comboRunAsk: comboRunAsk,
+      comboRunOps: comboRunOps,
+      comboFind: comboFind,
+      comboUndo: comboUndo,
+      comboGetConfig: comboGetConfig,
+      comboGetLearned: comboGetLearned,
+      comboLearn: comboLearn,
+      comboSaveConfig: comboSaveConfig,
+      comboQuickList: comboQuickList,
+      comboQuickRun: comboQuickRun,
+      comboQuickMake: comboQuickMake,
+      comboQuickGetFn: comboQuickGetFn,
+      comboQuickSaveFn: comboQuickSaveFn,
+      comboQuickAddFn: comboQuickAddFn,
+      comboQuickDeleteFn: comboQuickDeleteFn,
+      comboQuickSaveOrder: comboQuickSaveOrder,
+      comboQuickSavePins: comboQuickSavePins,
+      comboQuickSaveSteps: comboQuickSaveSteps,
+      comboQuickAiSave: comboQuickAiSave
+    };
+    if (!map[fn]) {
+      out = { rpcOk: false, error: '未対応の関数: ' + fn };
+    } else {
+      var res = (arg === undefined || arg === null) ? map[fn]() : map[fn](arg);
+      out = { rpcOk: true, result: res };
+    }
+  } catch (err) {
+    out = { rpcOk: false, error: String((err && err.message) || err) };
+  }
+  return ContentService.createTextOutput(JSON.stringify(out)).setMimeType(ContentService.MimeType.JSON);
+}

@@ -405,6 +405,12 @@ class WorkspaceManager:
     def _post(self, body, timeout=90):
         if isinstance(getattr(self, "_look_memo", None), dict):
             self._look_memo.clear()      # エンジンが書くかもしれないので、覚えた表の読みは捨てる
+        if str((body or {}).get("action") or "") not in ("token", "look", "list", "find", "ping", "render", "props"):
+            try:
+                import gas_ws_direct
+                gas_ws_direct.invalidate_recent_sheet_cache()
+            except Exception:
+                pass
         tim = self._tim
         if getattr(self, "lane", "") and "lane" not in body:
             body = dict(body, lane=self.lane)       # 並べて回すとき（試験用のエンジンだけが読む）
@@ -883,7 +889,28 @@ class WorkspaceManager:
             return
         try:
             import gas_ws_direct
-            light = gas_ws_direct.fetch_sheet_snapshot_light(self, st, tgt["id"], tgt["sheet"], "A1:Z60")
+            light = None
+            sp_box = getattr(self, "_script_pre", None)
+            if sp_box and sp_box.get("sid") == tgt["id"] and sp_box.get("sheet") == tgt["sheet"]:
+                sp_box["th"].join(30)
+                pre_j = sp_box.get("json")
+                if isinstance(pre_j, dict) and pre_j.get("sheets"):
+                    d_sh0 = pre_j["sheets"][0]
+                    rd0 = ((d_sh0.get("data") or [{}])[0]).get("rowData") or []
+                    tb0 = gas_ws_direct._find_table_direct(rd0, merges=d_sh0.get("merges") or [])
+                    snap0 = gas_ws_direct.Snapshot(pre_j)
+                    if tb0:
+                        light = {"snap": snap0, "table": tb0, "sheet": tgt["sheet"]}
+                    else:
+                        _, _, a_map0 = gas_ws_direct.snapshot_to_grids(snap0, tgt["sheet"], None)
+                        st_now0 = self._load()
+                        if st.get("direct_token"):
+                            st_now0["direct_token"] = st["direct_token"]
+                        self._save_sheet_vals(st_now0, tgt["id"], tgt["sheet"], a_map0, bounds=(1, 1, 60, 26))
+                        self._save(st_now0)
+                        return
+            if light is None:
+                light = gas_ws_direct.fetch_sheet_snapshot_light(self, st, tgt["id"], tgt["sheet"], "A1:Z60")
             if not light:
                 return
             self._light_seen = (tgt["id"], tgt["sheet"], light)
@@ -1849,13 +1876,25 @@ class WorkspaceManager:
         insights = res.get("insights")
         diff_cells = [] if keeps_shape else list(res.get("diff_cells") or [])
         verify = res.get("verify") or {"ok": True, "checks": [], "mismatch": []}
-        if not st2.get("direct_off") and sid_out and sh_for_ins:
-            # この後で健診も読み直すなら、今のシートの読みと 1 回の GET にまとめる
+        sync_diag = (
+            os.environ.get("GAS_WS_SYNC_DIAG", "0").strip() == "1"
+            or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        )
+        op_cats = {(self.catalog.by_name.get(o.get("shelf")) or {}).get("cat") for o in (ops or []) if isinstance(o, dict)}
+        want_tags = set()
+        if op_cats & {"集計", "計算"}:
+            want_tags.update({"cross_sheet_mismatch", "key_whitespace_split", "status_in_total", "note_contradiction", "calc_mismatch", "period_structure", "blank_col"})
+        elif "絞る" in op_cats:
+            want_tags.add("sum_subtotal")
+        elif any(isinstance(o, dict) and o.get("shelf") == "dedupe" for o in (ops or [])):
+            want_tags.add("key_dup_diff")
+        if not st2.get("direct_off") and sid_out and sh_for_ins and sync_diag:
+            # 同期診断モードのときだけ、今のシートの読みとブック健診の読みを 1 回の GET にまとめる
             _de = (st2.get("book_diagnosis") or {}).get(sid_out) or {}
             try:
                 import gas_ws_insights as _gwi0
                 _will_diag = (not keeps_shape and res.get("changed")) or _de.get("stale") or (_de and _de.get("ver") != _gwi0.DIAG_VERSION)
-                if _will_diag:
+                if _will_diag and self._reuse_after(sid_out, sh_for_ins) is None:
                     import gas_ws_direct
                     _names = (self._cached_table(st2, tgt_out) or {}).get("sheets") or []
                     gas_ws_direct.prefetch_book_after(self, st2, sid_out, _names, sh_for_ins)
@@ -1906,7 +1945,7 @@ class WorkspaceManager:
                 if res.get("direct"):
                     try:
                         import gas_ws_direct
-                        light_d = gas_ws_direct.fetch_sheet_snapshot_light(self, st2, sid_out, sh_for_ins, "A1:Z60")
+                        light_d = self._reuse_after(sid_out, sh_for_ins) or gas_ws_direct.fetch_sheet_snapshot_light(self, st2, sid_out, sh_for_ins, "A1:Z60")
                         if light_d:
                             _, _, a_map_d = gas_ws_direct.snapshot_to_grids(light_d["snap"], sh_for_ins, light_d["table"])
                             self._save_sheet_vals(st2, sid_out, sh_for_ins, a_map_d, bounds=(1, 1, 60, 26))
@@ -1914,7 +1953,8 @@ class WorkspaceManager:
                         pass
         diag_entry = (st2.get("book_diagnosis") or {}).get(sid_out) or {}
         import gas_ws_insights as _gwi
-        if (diag_entry.get("stale") or (diag_entry and diag_entry.get("ver") != _gwi.DIAG_VERSION)) and not st2.get("direct_off") and sid_out:
+        needs_diag_do = bool(diag_entry.get("stale") or (diag_entry and diag_entry.get("ver") != _gwi.DIAG_VERSION)) and not st2.get("direct_off") and bool(sid_out)
+        if needs_diag_do and sync_diag:
             try:
                 import gas_ws_direct, gas_ws_insights
                 tc_now = self._cached_table(st2, tgt_out) or {}
@@ -1927,22 +1967,49 @@ class WorkspaceManager:
                     diag_entry["ts"] = time.time()
             except Exception:
                 pass
+        elif needs_diag_do:
+            tc_now = self._cached_table(st2, tgt_out) or {}
+            sh_names_d = list(tc_now.get("sheets") or [])
+            st_snap_d = json.loads(json.dumps(st2, ensure_ascii=False))
+
+            def _bg_diag_do(_sid=sid_out, _sh_names=sh_names_d, _st=st_snap_d):
+                try:
+                    import gas_ws_direct, gas_ws_insights
+                    t0_bg = time.perf_counter()
+                    payload_d = gas_ws_direct.fetch_workbook_payload_for_diagnosis(self, _st, _sid, sheet_names=_sh_names or None)
+                    if payload_d:
+                        findings_d = gas_ws_insights.diagnose_workbook(payload_d)
+                        with _DIAG_LOCK:
+                            cur_st = self._load()
+                            dm = cur_st.setdefault("book_diagnosis", {})
+                            dm[_sid] = {
+                                "findings": findings_d,
+                                "ts": time.time(),
+                                "elapsed": round(time.perf_counter() - t0_bg, 2),
+                                "stale": False,
+                                "ver": gas_ws_insights.DIAG_VERSION,
+                            }
+                            if len(dm) > 5:
+                                for old_sid in list(dm.keys())[:-5]:
+                                    dm.pop(old_sid, None)
+                            self._save(cur_st)
+                except Exception:
+                    pass
+                finally:
+                    with _DIAG_LOCK:
+                        _DIAG_RUNNING.discard(_sid)
+
+            with _DIAG_LOCK:
+                if sid_out not in _DIAG_RUNNING:
+                    _DIAG_RUNNING.add(sid_out)
+                    threading.Thread(target=_bg_diag_do, daemon=True).start()
         diag_all = diag_entry.get("findings") or []
         sticky_insights = []
-        if diag_all:
-            op_cats = {(self.catalog.by_name.get(o.get("shelf")) or {}).get("cat") for o in (ops or []) if isinstance(o, dict)}
-            want_tags = set()
-            if op_cats & {"集計", "計算"}:
-                want_tags.update({"cross_sheet_mismatch", "key_whitespace_split", "status_in_total", "note_contradiction", "calc_mismatch", "period_structure", "blank_col"})
-            elif "絞る" in op_cats:
-                want_tags.add("sum_subtotal")
-            elif any(isinstance(o, dict) and o.get("shelf") == "dedupe" for o in (ops or [])):
-                want_tags.add("key_dup_diff")
-            if want_tags:
-                sticky_insights = [
-                    d["text"] for d in diag_all
-                    if d.get("tag") in want_tags and (d.get("sheet") == sh_for_ins or d.get("tag") == "cross_sheet_mismatch")
-                ][:2]
+        if diag_all and want_tags:
+            sticky_insights = [
+                d["text"] for d in diag_all
+                if d.get("tag") in want_tags and (d.get("sheet") == sh_for_ins or d.get("tag") == "cross_sheet_mismatch")
+            ][:2]
         filtered_ins = self._filter_new_insights(st2, sid_out, sh_for_ins, insights) if insights else []
         merged_ins = list(dict.fromkeys(self._sort_date_notes(st2, sid_out, sh_for_ins, ops) + sticky_insights + filtered_ins))
         res["diff_cells"] = diff_cells

@@ -1727,6 +1727,208 @@ class ComboLocalWatcher:
         )
         return res
 
+    UI_CACHE_PATH = HERE / ".combo_ui_cache.json"
+
+    def _load_ui_cache(self):
+        try:
+            if self.UI_CACHE_PATH.exists():
+                d = json.loads(self.UI_CACHE_PATH.read_text(encoding="utf-8"))
+                return d if isinstance(d, dict) else {}
+        except Exception:
+            pass
+        return {}
+
+    def _save_ui_cache(self, patch):
+        if not isinstance(patch, dict):
+            return False
+        cur = self._load_ui_cache()
+        changed = False
+        for k in ("quick", "config"):
+            if k in patch and isinstance(patch[k], dict):
+                cur[k] = patch[k]
+                changed = True
+        if changed:
+            cur["ts"] = time.time()
+            tmp = self.UI_CACHE_PATH.with_name(f"{self.UI_CACHE_PATH.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(cur, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp, self.UI_CACHE_PATH)
+        return changed
+
+    def _has_ui_cache(self):
+        c = self._load_ui_cache()
+        q = c.get("quick")
+        cfg = c.get("config")
+        return bool(isinstance(q, dict) and q.get("ok") and isinstance(cfg, dict))
+
+    def _ws_mgr(self):
+        mgr = getattr(self, "_cached_ws_mgr", None)
+        if mgr is None:
+            import gas_workspace
+            mgr = gas_workspace.WorkspaceManager(client=self.client)
+            self._cached_ws_mgr = mgr
+        return mgr
+
+    def _cached_sidebar_html(self):
+        here = Path(__file__).resolve().parent
+        deps = [
+            here / "combo_sidebar_template.html",
+            here / "combo_planner_template.js",
+            here / "ws_shared_defs.json",
+        ]
+        sig = tuple((p.stat().st_mtime_ns, p.stat().st_size) if p.exists() else (0, 0) for p in deps)
+        cached = getattr(self, "_sidebar_html_cache", None)
+        if cached and cached[0] == sig:
+            return cached[1]
+        files = build_combo_files(combo_lite=True, include_server_planner=False)
+        html = next((f["source"] for f in files if f.get("name") == "ComboSidebar"), "")
+        self._sidebar_html_cache = (sig, html)
+        return html
+
+    def render_local_window_html(self, target_id="", kind="sheet", listen_port=18766):
+        """操作窓（ComboSidebar）の HTML をローカル受け手から即時配信する（quick/config キャッシュ込みで RPC 0 回）"""
+        html = self._cached_sidebar_html()
+        btok = BRIDGE_TOKEN_PATH.read_text(encoding="utf-8").strip() if BRIDGE_TOKEN_PATH.exists() else ""
+        k = "doc" if str(kind or "").strip() == "doc" else "sheet"
+        tid = str(target_id or "").strip()
+        oauth_tok = ""
+        try:
+            import gas_ws_direct
+            mgr = self._ws_mgr()
+            st_ws = mgr._load()
+            oauth_tok = gas_ws_direct.DirectRunner(mgr)._token(st_ws)
+            if st_ws.get("direct_token"):
+                cur_ws = mgr._load()
+                cur_ws["direct_token"] = st_ws["direct_token"]
+                mgr._save(cur_ws)
+        except Exception:
+            oauth_tok = ""
+        ui_cache = self._load_ui_cache()
+        phrases = load_combo_phrases()
+        t_url = (
+            f"https://docs.google.com/document/d/{tid}/edit"
+            if k == "doc"
+            else (f"https://docs.google.com/spreadsheets/d/{tid}/edit" if tid else "")
+        )
+        bridge_cfg = {
+            "rpcUrl": f"http://127.0.0.1:{int(listen_port)}/rpc",
+            "token": btok,
+        }
+        init_obj = {
+            "ok": True,
+            "lite": k != "doc",
+            "localWindow": True,
+            "oauthToken": oauth_tok,
+            "target": {"id": tid, "name": "", "kind": k, "url": t_url, "sheet": ""},
+            "sheets": [],
+            "sheetInfos": [],
+            "table": None,
+            "quick": ui_cache.get("quick"),
+            "config": ui_cache.get("config"),
+            "learned": phrases,
+            "gasMs": 0,
+        }
+
+        def _safe_json(obj):
+            return (
+                json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+                .replace("<", "\\u003c")
+                .replace("\u2028", "\\u2028")
+                .replace("\u2029", "\\u2029")
+            )
+
+        inject = f"<script>window.__comboLocalBridge={_safe_json(bridge_cfg)};window.__comboInitData={_safe_json(init_obj)};</script>"
+        at = html.find("<head>")
+        if at >= 0:
+            return html[: at + 6] + inject + html[at + 6 :]
+        return inject + html
+
+    def handle_local_rpc(self, item):
+        """ローカル操作窓からの RPC（Sheets API 直結・doPost WebApp 経由・フォールバック）を処理する。"""
+        t0 = time.perf_counter()
+        fn_name = str((item or {}).get("fnName") or "").strip()
+        arg = (item or {}).get("arg")
+        if not fn_name or not re.fullmatch(r"combo[A-Za-z0-9_]+", fn_name):
+            return {"rpcOk": False, "error": f"許可されていない関数名です: {fn_name}"}
+        if fn_name == "comboGetLearned":
+            return {"rpcOk": True, "result": load_combo_phrases()}
+        req = arg if isinstance(arg, dict) else {}
+        tid = str(req.get("targetId") or (item or {}).get("targetId") or "").strip()
+        kind = str(req.get("kind") or (item or {}).get("kind") or "sheet").strip()
+        if fn_name in ("comboLook", "comboInit") and kind != "doc" and tid:
+            try:
+                import gas_ws_direct
+                mgr = self._ws_mgr()
+                st_ws = mgr._load()
+                if not st_ws.get("direct_off"):
+                    runner = gas_ws_direct.DirectRunner(mgr)
+                    oauth_tok = runner._token(st_ws)
+                    want_sh = str(req.get("sheet") or "").strip()
+                    rng_req = str(req.get("range") or "").strip()
+                    lk = runner.look(st_ws, {"id": tid, "kind": "sheet"}, sheet=want_sh, range_str=rng_req)
+                    if st_ws.get("direct_token"):
+                        cur_ws = mgr._load()
+                        cur_ws["direct_token"] = st_ws["direct_token"]
+                        mgr._save(cur_ws)
+                    if lk and lk.get("ok"):
+                        sh_infos = [
+                            {"name": s.get("name") or "", "rows": int(s.get("rows") or 0), "cols": int(s.get("cols") or 0)}
+                            for s in (lk.get("sheets") or [])
+                        ]
+                        out_res = {
+                            "ok": True,
+                            "target": lk["target"],
+                            "oauthToken": oauth_tok,
+                            "sheets": [s["name"] for s in sh_infos],
+                            "sheetInfos": sh_infos,
+                            "table": lk.get("table"),
+                            "side": [] if req.get("fast") else (lk.get("side") or []),
+                            "values": lk.get("values"),
+                            "formulas": lk.get("formulas"),
+                            "learned": load_combo_phrases() if fn_name == "comboInit" and req.get("includeLearned") else None,
+                            "gasMs": int((time.perf_counter() - t0) * 1000),
+                        }
+                        if not req.get("includeQuick"):
+                            return {"rpcOk": True, "result": out_res}
+            except Exception:
+                pass
+        st_c, _ = _load_combo_state()
+        dep_id = str(st_c.get("addon_webapp_dep") or "").strip()
+        addon_sid = str(st_c.get("addon_sid") or "").strip()
+        res = None
+        # まず doPost（call_webapp）で一時コード注入なし・高速呼び出しを試みる
+        if dep_id and hasattr(self.client, "call_webapp"):
+            try:
+                w_url = f"https://script.google.com/macros/s/{dep_id}/exec"
+                w_resp = self.client.call_webapp(
+                    w_url,
+                    body={"fnName": fn_name, "arg": arg},
+                    method="POST",
+                    use_auth=True,
+                    no_rerun=True,
+                    timeout=35,
+                )
+                w_data = (w_resp or {}).get("data")
+                if isinstance(w_data, dict) and "rpcOk" in w_data:
+                    if not w_data.get("rpcOk"):
+                        return {"rpcOk": False, "error": str(w_data.get("error") or "GAS RPC エラー")}
+                    res = w_data.get("result")
+            except Exception:
+                res = None
+        if res is None:
+            if not addon_sid:
+                return {"rpcOk": False, "error": "GASコンボ操作窓の Script ID（addon_sid）が未設定です"}
+            try:
+                params = [] if arg is None else [arg]
+                raw_r = self.client.run_function(addon_sid, fn_name, params)
+                res = _unwrap_run_result(raw_r, client=self.client, sid=addon_sid)
+            except Exception as e:
+                return {"rpcOk": False, "error": str(e)}
+        if fn_name == "comboQuickList" and isinstance(res, dict) and res.get("ok"):
+            self._save_ui_cache({"quick": res})
+        elif fn_name == "comboSaveConfig" and isinstance(res, dict) and res.get("config"):
+            self._save_ui_cache({"config": res["config"]})
+        return {"rpcOk": True, "result": res}
+
     def watch(self, port=None, pid_path=None):
         """直結サーバー（127.0.0.1）。Chrome 拡張からの /resolve・/resolve-stream を待つ。
         /stop を受けると安全に終了し、新コードへの再起動に備える。"""
@@ -1750,16 +1952,19 @@ class ComboLocalWatcher:
         watcher = self
 
         allowed_ext_origin = f"chrome-extension://{EXT_FIXED_ID}"
+        allowed_local_origin = f"http://127.0.0.1:{listen_port}"
 
         class _H(BaseHTTPRequestHandler):
             def _origin_ok(self):
-                # ブラウザからは固定の GASコンボ拡張機能のみ許可し、一般の外部 Web サイトからの無断アクセスを拒否する
+                # ブラウザからは固定の GASコンボ拡張機能またはローカル操作窓のみ許可し、一般の外部 Web サイトを拒否する
                 o = str(self.headers.get("Origin") or "").strip()
                 if o:
-                    return o == allowed_ext_origin
+                    return o in (allowed_ext_origin, allowed_local_origin)
+                if self.path.startswith("/window"):
+                    return True
                 # Origin なしでもブラウザ発（<img src=…/stop> 等）は Sec-Fetch-Site で見分けて断る。手元の CLI・Python は送らない
                 sfs = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-                return sfs in ("", "none")
+                return sfs in ("", "none", "same-origin")
 
             def _token_ok(self):
                 # .combo_bridge_token が存在する場合は X-Combo-Token ヘッダで必須検証する
@@ -1774,9 +1979,19 @@ class ComboLocalWatcher:
                 got = str(self.headers.get("X-Combo-Token") or "").strip()
                 return bool(got) and hmac.compare_digest(got, expected)
 
+            def _query_token_ok(self, got_token):
+                if not BRIDGE_TOKEN_PATH.exists():
+                    return False
+                try:
+                    expected = BRIDGE_TOKEN_PATH.read_text(encoding="utf-8").strip()
+                except Exception:
+                    return False
+                got = str(got_token or "").strip()
+                return bool(expected) and bool(got) and hmac.compare_digest(got, expected)
+
             def _send_cors(self):
                 o = str(self.headers.get("Origin") or "").strip()
-                if o and o == allowed_ext_origin:
+                if o and o in (allowed_ext_origin, allowed_local_origin):
                     self.send_header("Access-Control-Allow-Origin", o)
                     self.send_header("Vary", "Origin")
                     self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -1814,7 +2029,28 @@ class ComboLocalWatcher:
                 elif self.path.startswith("/health"):
                     self._reply(watcher.get_health())
                 elif self.path.startswith("/ping"):
-                    self._reply({"ok": True, "pid": os.getpid(), "direct": True, "directOnly": True})
+                    self._reply({"ok": True, "pid": os.getpid(), "direct": True, "directOnly": True,
+                                 "localWindow": True, "hasUiCache": watcher._has_ui_cache()})
+                elif self.path.startswith("/window"):
+                    from urllib.parse import parse_qs, urlsplit
+                    qs = parse_qs(urlsplit(self.path).query)
+                    if not self._query_token_ok((qs.get("token") or [""])[0]):
+                        self._reply({"ok": False, "error": "invalid bridge token"}, code=403)
+                        return
+                    tid = (qs.get("id") or [""])[0]
+                    kind = (qs.get("kind") or ["sheet"])[0]
+                    try:
+                        html_text = watcher.render_local_window_html(tid, kind, listen_port)
+                        raw_html = html_text.encode("utf-8")
+                    except Exception as e:
+                        self._reply({"ok": False, "error": str(e)}, code=500)
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Security-Policy", f"frame-ancestors {allowed_ext_origin}")
+                    self.end_headers()
+                    self.wfile.write(raw_html)
                 else:
                     self._reply()
 
@@ -1822,7 +2058,7 @@ class ComboLocalWatcher:
                 if not self._origin_ok():
                     self._reply({"ok": False, "error": "origin not allowed"}, code=403)
                     return
-                if self.path.startswith("/sync") or self.path.startswith("/resolve-stream") or self.path.startswith("/resolve") or self.path.startswith("/recorded-macros"):
+                if self.path.startswith("/sync") or self.path.startswith("/resolve-stream") or self.path.startswith("/resolve") or self.path.startswith("/recorded-macros") or self.path.startswith("/rpc") or self.path.startswith("/ui-cache"):
                     if not self.path.startswith("/sync") and not self._token_ok():
                         self._reply({"ok": False, "direct": True, "error": "invalid bridge token"}, code=403)
                         return
@@ -1893,6 +2129,11 @@ class ComboLocalWatcher:
                     try:
                         if self.path.startswith("/recorded-macros"):
                             res = watcher.fetch_recorded_macros(item)
+                        elif self.path.startswith("/rpc"):
+                            res = watcher.handle_local_rpc(item)
+                        elif self.path.startswith("/ui-cache"):
+                            watcher._save_ui_cache(item)
+                            res = {"ok": True, "hasUiCache": watcher._has_ui_cache()}
                         else:
                             res = watcher.resolve_direct(item)
                         self._reply(res, code=200)

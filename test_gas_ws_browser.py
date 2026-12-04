@@ -264,6 +264,33 @@ def test_diagnose_browser_sync_detects_duplicate_path(tmp_path, monkeypatch):
     assert any("競合" in h for h in diag["hints"])
 
 
+def test_diagnose_browser_sync_ignores_disabled_old_path_when_migrated(tmp_path, monkeypatch):
+    """別パス(gas_combo_ext)へ移行済みで現行版が有効なら、旧パスの無効残骸は競合扱いしない。"""
+    monkeypatch.setattr(gas_ws_browser, "_ping_local_port", lambda port, timeout=0.3: (True, {"ok": True}))
+    ud = tmp_path / "UserData"
+    (ud / "Default").mkdir(parents=True)
+    sp = {
+        "extensions": {
+            "settings": {
+                gas_ws_browser.EXT_FIXED_ID: {
+                    "path": r"C:\ext\gas_combo_ext",
+                    "disable_reasons": [],
+                },
+                "goijgkhoglobipicgjpmpkjnglbfikff": {
+                    "path": r"C:\ext\ws_browser_ext",
+                    "disable_reasons": [4],
+                },
+            }
+        }
+    }
+    (ud / "Default" / "Secure Preferences").write_text(json.dumps(sp, ensure_ascii=False), encoding="utf-8")
+
+    diag = gas_ws_browser.diagnose_browser_sync(chrome_user_data=ud)
+    assert diag["ext_registered"] is True
+    assert diag["duplicate_ids"] == []
+    assert diag["hints"] == []
+
+
 def test_direct_look_sheet_table_side_and_range(tmp_path, monkeypatch):
     import gas_ws_direct
 

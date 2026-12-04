@@ -168,11 +168,73 @@ def _script_core():
     return path, fields
 
 
+RECENT_LOOK_TTL = 12.0          # ws_look 直後の ws_do で同じシートの読み直しを省く秒数
+_RECENT_SHEET_CACHE = {}        # (sid, sheet) -> {"ts": float, "resp": dict, "tb": dict|None, "max_r": int, "max_c": int, "whole": bool}
+_RECENT_CACHE_LOCK = threading.Lock()
+
+
+def _can_use_recent_cache(mgr):
+    if os.environ.get("WS_FAST_LOOK_CACHE") == "1":
+        return True
+    if os.environ.get("WS_FAST_LOOK_CACHE") == "0" or os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    sess = getattr(getattr(mgr, "client", None), "session", None)
+    return isinstance(sess, requests.Session)
+
+
+def invalidate_recent_sheet_cache(sid=None):
+    with _RECENT_CACHE_LOCK:
+        if sid is None:
+            _RECENT_SHEET_CACHE.clear()
+        else:
+            for k in [k for k in _RECENT_SHEET_CACHE if k[0] == sid]:
+                _RECENT_SHEET_CACHE.pop(k, None)
+
+
+def put_recent_sheet_cache(mgr, sid, sheet, resp, tb=None, max_r=60, max_c=26, whole=False):
+    if not sid or not sheet or not isinstance(resp, dict) or not _can_use_recent_cache(mgr):
+        return
+    with _RECENT_CACHE_LOCK:
+        _RECENT_SHEET_CACHE[(sid, sheet)] = {
+            "ts": time.time(),
+            "resp": copy.deepcopy(resp),
+            "tb": copy.deepcopy(tb) if tb else None,
+            "max_r": int(max_r),
+            "max_c": int(max_c),
+            "whole": bool(whole),
+        }
+        if len(_RECENT_SHEET_CACHE) > 12:
+            oldest = sorted(_RECENT_SHEET_CACHE.items(), key=lambda kv: kv[1]["ts"])[:-12]
+            for k, _ in oldest:
+                _RECENT_SHEET_CACHE.pop(k, None)
+
+
+def get_recent_sheet_cache(mgr, sid, sheet, require_whole=False):
+    if not sid or not sheet or not _can_use_recent_cache(mgr):
+        return None
+    with _RECENT_CACHE_LOCK:
+        ent = _RECENT_SHEET_CACHE.get((sid, sheet))
+        if not ent:
+            return None
+        if time.time() - ent["ts"] > RECENT_LOOK_TTL:
+            _RECENT_SHEET_CACHE.pop((sid, sheet), None)
+            return None
+        if require_whole and not ent.get("whole"):
+            return None
+        return copy.deepcopy(ent)
+
+
 def prefetch_script_pre(mgr, st, sid, sheet):
-    """script の速い道の読み（今のシートの中身）を、前→後の「前」の読みと同時に走らせる"""
+    """script の速い道の読み（今のシートの中身）を走らせる。直前の ws_look の控えがあれば通信せずそれを使う"""
+    hit = get_recent_sheet_cache(mgr, sid, sheet, require_whole=True)
+    if hit and isinstance(hit.get("resp"), dict):
+        th_noop = threading.Thread(target=lambda: None, daemon=True)
+        th_noop.start()
+        return {"sid": sid, "sheet": sheet, "json": hit["resp"], "th": th_noop, "from_cache": True}
     runner = DirectRunner(mgr)
     runner._token(st)
-    _, fields = _script_core()
+    _script_core()
+    fields = _UNIFIED_SHEET_FIELDS
     box = {"sid": sid, "sheet": sheet}
 
     def go():
@@ -399,6 +461,7 @@ class DirectRunner:
         sess = self.mgr.client.session
         if method != "GET":
             self.mgr._diag_pref = None   # 書いたら、まとめ読みした健診の材料も古い
+            invalidate_recent_sheet_cache()
         memo = getattr(self.mgr, "_look_memo", None)
         if method != "GET" and isinstance(memo, dict):
             memo.clear()      # 書いたら、覚えた表の読みは古い
@@ -441,6 +504,24 @@ class DirectRunner:
         params = [("ranges", r) for r in ranges] + [("fields", _FULL_FIELDS)]
         return Snapshot(self._call(st, "GET", SHEETS + sid, params=params))
 
+    def _post_batch_with_after(self, st, sid, requests_list, response_ranges):
+        """batchUpdate の応答に updatedSpreadsheet を含め、書き込みと読み直しを 1 往復で済ませる。
+        試験の偽通信などで updatedSpreadsheet が返らないときは None を返し、従来の GET へ回す"""
+        if not response_ranges:
+            self._call(st, "POST", SHEETS + sid + ":batchUpdate", json={"requests": requests_list})
+            return None
+        body = {
+            "requests": requests_list,
+            "includeSpreadsheetInResponse": True,
+            "responseRanges": list(response_ranges),
+            "responseIncludeGridData": True,
+        }
+        params = [("fields", f"replies,updatedSpreadsheet({_FULL_FIELDS})")]
+        resp = self._call(st, "POST", SHEETS + sid + ":batchUpdate", params=params, json=body)
+        if isinstance(resp, dict) and isinstance(resp.get("updatedSpreadsheet"), dict):
+            return Snapshot(resp["updatedSpreadsheet"])
+        return None
+
     def _before(self, st, tgt, sheet, ranges, allow_light=True):
         """撃つ前の読み。同じ呼び出しで先撃ちが今のシートの A1:Z60 を読んでいて、読む範囲がその中に収まれば使い回す"""
         lf = (getattr(self.mgr, "_light_full", None) or getattr(self.mgr, "_light_seen", None)) if allow_light else None
@@ -461,6 +542,26 @@ class DirectRunner:
                     break
             if ok_all:
                 return lf[2]["snap"]
+        rc = get_recent_sheet_cache(self.mgr, tgt.get("id"), sheet) if allow_light else None
+        if rc and isinstance(rc.get("resp"), dict):
+            lim_r, lim_c = int(rc.get("max_r") or 60), int(rc.get("max_c") or 26)
+            is_whole = bool(rc.get("whole"))
+            ok_rc = True
+            for rg in ranges:
+                m = re.fullmatch(r"(?:'((?:[^']|'')*)'|([^!]+))!(.+)", rg)
+                if not m or (m.group(1) or m.group(2)).replace("''", "'") != sheet:
+                    ok_rc = False
+                    break
+                try:
+                    r1, c1, r2, c2 = parse_a1(m.group(3))
+                except Exception:
+                    ok_rc = False
+                    break
+                if not is_whole and (r2 > lim_r or c2 > lim_c):
+                    ok_rc = False
+                    break
+            if ok_rc:
+                return Snapshot(rc["resp"])
         return self._get(st, tgt["id"], ranges)
 
     # ------------------------------------------------------------ 場所を決める
@@ -1911,9 +2012,47 @@ class DirectRunner:
             # 撃つ順: 書式など → 値 → 並べ替え（汚れを直した値で並べる）
             post = [r for r in req if "sortRange" in r or ("setBasicFilter" in r and r["setBasicFilter"]["filter"].get("filterSpecs"))] if vals else []
             req = [r for r in req if not (vals and r in post)]
-            if req:
-                self._call(st, "POST", SHEETS + tgt["id"] + ":batchUpdate", json={"requests": req})
             fix_specs = [o["_fix_ins"] for o in ops if o.get("_fix_ins")]
+            renamed_pre = {o.get("name") or sheet: str(o.get("to") or "").strip() for o in ops if o.get("shelf") == "sheet.rename" and o.get("to")}
+            def _map_rng_pre(rng):
+                for o_nm, n_nm in renamed_pre.items():
+                    pref = f"{q(o_nm)}!"
+                    if rng.startswith(pref):
+                        return f"{q(n_nm)}!" + rng[len(pref):]
+                return rng
+            ranges_pre = sorted({_map_rng_pre(r) for r in ranges}) if renamed_pre else list(ranges)
+            touched_pre = [(renamed_pre.get(s, s), r1, c1, r2, c2) for s, r1, c1, r2, c2 in touched] if renamed_pre else list(touched)
+            after_ranges_pre = sorted(set(ranges_pre) | {f"{q(s)}!{a1(r1, c1, r2, c2)}" for s, r1, c1, r2, c2 in touched_pre if r1})
+            out_sh_pre = (
+                next((o.get("to") for o in ops if o.get("shelf") == "sheet.rename" and (o.get("name") or sheet) == sheet), None)
+                or next((o.get("as") for o in ops if o.get("shelf") == "sheet.copy" and o.get("as")), None)
+                or next((o.get("name") for o in ops if o.get("shelf") == "sheet.add" and o.get("name")), None)
+                or sheet
+            )
+            if tb and any(o.get("shelf") == "write" for o in ops):
+                _f0, _l0 = self._table_rows(tb)
+                _end0 = max(_l0, int(tb.get("total_row") or 0))
+                _lc0 = max([col_num(tb["last_col"])] + [c2 for s, r1, c1, r2, c2 in touched_pre if r1 and s == out_sh_pre])
+                after_ranges_pre = sorted(set(after_ranges_pre) | {f"{q(out_sh_pre)}!A1:{col_letter(_lc0)}{_end0}"})
+            shaped_pre = any(o.get("_shape") or o.get("shelf") in ("rows.insert", "cols.insert") for o in ops)
+            writes_pre = shaped_pre or any(o.get("shelf") in ("write", "clear.values", "clear.all", "sort", "rows.insert", "cols.insert", "checkbox.toggle") for o in ops)
+            watch_pre = [w for w in (getattr(self, "_spill_watch", None) or []) if not w[3]]
+            has_del_sh = any(o.get("shelf") == "sheet.delete" for o in ops)
+            resp_ranges = []
+            if not has_del_sh:
+                extra_r = set()
+                if watch_pre and writes_pre:
+                    extra_r |= {f"{q(w[0])}!{a1(w[1], w[2], w[1], w[2])}" for w in watch_pre}
+                if writes_pre and out_sh_pre:
+                    extra_r.add(f"{q(out_sh_pre)}!A1:Z60")
+                resp_ranges = sorted(set(after_ranges_pre) | extra_r)
+            inline_after = None
+            req_is_final = bool(req) and not fix_specs and not vals and not post
+            if req:
+                if req_is_final:
+                    inline_after = self._post_batch_with_after(st, tgt["id"], req, resp_ranges)
+                else:
+                    self._call(st, "POST", SHEETS + tgt["id"] + ":batchUpdate", json={"requests": req})
             if fix_specs:
                 try:
                     restores, fixed_n = self._fix_after_col_insert(st, tgt, fix_specs)
@@ -1928,7 +2067,7 @@ class DirectRunner:
                     data = [{"range": f"{q(shn)}!{k}", "values": [[x]]} for k, x in cells.items()]
                     self._call(st, "POST", SHEETS + tgt["id"] + "/values:batchUpdate", json={"valueInputOption": "USER_ENTERED", "data": data})
             if post:
-                self._call(st, "POST", SHEETS + tgt["id"] + ":batchUpdate", json={"requests": post})
+                inline_after = self._post_batch_with_after(st, tgt["id"], post, resp_ranges)
             if tim:
                 tim.lap("直接:撃つ")
         except (Skip, DirectError) as e:
@@ -1938,37 +2077,23 @@ class DirectRunner:
             st["direct_last_skip"] = f"{type(e).__name__}: {e}"[:200]
             return None
         # ここから先は書いた後。失敗してもエンジンの道へは回さない（二重に書かない）
-        renamed = {o.get("name") or sheet: str(o.get("to") or "").strip() for o in ops if o.get("shelf") == "sheet.rename" and o.get("to")}
-        if renamed:
-            def _map_range(rng):
-                for o_nm, n_nm in renamed.items():
-                    pref = f"{q(o_nm)}!"
-                    if rng.startswith(pref):
-                        return f"{q(n_nm)}!" + rng[len(pref):]
-                return rng
-            ranges = sorted({_map_range(r) for r in ranges})
-            touched = [(renamed.get(s, s), r1, c1, r2, c2) for s, r1, c1, r2, c2 in touched]
+        ranges = ranges_pre
+        touched = touched_pre
         notes = []
         led = st.setdefault("direct_ledger", [])
         n = (max([x["n"] for x in led], default=0) + 1)
-        after_ranges = sorted(set(ranges) | {f"{q(s)}!{a1(r1, c1, r2, c2)}" for s, r1, c1, r2, c2 in touched if r1})
-        if tb and any(o.get("shelf") == "write" for o in ops):
-            # 検算（合計＝明細の和）・前→後は表全体で見る（書いたセルだけ読むと、明細の一部しか足せず食い違いに見える）
-            _f, _l = self._table_rows(tb)
-            _end = max(_l, int(tb.get("total_row") or 0))
-            _lc = max([col_num(tb["last_col"])] + [c2 for s, r1, c1, r2, c2 in touched if r1 and s == sheet])
-            after_ranges = sorted(set(after_ranges) | {f"{q(sheet)}!A1:{col_letter(_lc)}{_end}"})
-        shaped = any(o.get("_shape") or o.get("shelf") in ("rows.insert", "cols.insert") for o in ops)       # 行・列を差し込んだ（番地がずれた）
+        after_ranges = after_ranges_pre
+        shaped = shaped_pre
         tb_now = next((o["_tb_after"] for o in ops if o.get("_tb_after")), tb)
         if self._fix_note:
             notes.append(self._fix_note)
-        writes = shaped or any(o.get("shelf") in ("write", "clear.values", "clear.all", "sort", "rows.insert", "cols.insert", "checkbox.toggle") for o in ops)
-        watch = [w for w in (getattr(self, "_spill_watch", None) or []) if not w[3]]
+        writes = writes_pre
+        watch = watch_pre
         self._spill_watch = []
         if watch and writes:
             # 見えている映しのすぐ外に書いた → 映している式が #REF!（映しを広げられない）に変わっていたら、すぐ戻して止める（12/3）
             try:
-                chk = self._get(st, tgt["id"], [f"{q(w[0])}!{a1(w[1], w[2], w[1], w[2])}" for w in watch])
+                chk = inline_after if inline_after is not None else self._get(st, tgt["id"], [f"{q(w[0])}!{a1(w[1], w[2], w[1], w[2])}" for w in watch])
                 broke = [w for w in watch if (((chk.sheet(w[0]).get("cells") or {}).get((w[1], w[2])) or {}).get("effectiveValue") or {}).get("errorValue")]
             except Exception:
                 broke = []
@@ -1980,15 +2105,17 @@ class DirectRunner:
                 return {"ok": False, "blocked": True, "spill": True, "target": out_t, "changed": [], "backup": 0, "direct": True,
                         "error": self._spill_text(where, ((broke[0][1], broke[0][2]), broke[0][4])) + "（書いた直後に式が #REF! になったので、すぐ元に戻しました）"}
         after, fp = None, None
-        if writes:     # 値を書いたときは、新しいエラーを返事に入れるので、ここで読み直す
+        if writes:     # 値を書いたときは、新しいエラーを返事に入れるので、ここで読み直す（1 往復で取れていればそのまま使う）
             try:
-                after = self._get(st, tgt["id"], after_ranges)
+                after = inline_after if inline_after is not None else self._get(st, tgt["id"], after_ranges)
                 fp = self._fp(after, touched)
                 if tim:
                     tim.lap("直接:読み直す")
             except Exception as e:
                 notes.append(f"書いた後の読み直しに失敗しました（{type(e).__name__}）。戻すときは人の手直しを確かめられないので ok=True が要ります")
-        else:          # 書式などは返事を先に返し、指紋は裏で取る（ws_undo は指紋が取れるのを待ってから比べる）
+        elif inline_after is not None:
+            fp = self._fp(inline_after, touched)
+        else:          # 書式などで updatedSpreadsheet が無いときは返事を先に返し、指紋は裏で取る
             fp = "pending"
             self._fp_later(n, st["direct_token"]["token"], tgt["id"], after_ranges, touched)
         if after is not None and tb_now and not (shaped and tb_now is tb):
@@ -2102,8 +2229,29 @@ class DirectRunner:
             if not isinstance(out, dict) or out.get("kind") != "done":
                 raise Skip("script: " + str((out or {}).get("reason") or "代わりで走らない"))
             reqs = out.get("requests") or []
+            wrote = bool(out.get("valuesWritten"))
+            sid_of = {}
+            for shj in pre.get("sheets") or []:
+                pr = shj.get("properties") or {}
+                sid_of[pr.get("sheetId")] = pr.get("title")
+            touched, whole = [], False
+            for rq in reqs:
+                body = next(iter(rq.values())) if isinstance(rq, dict) and rq else {}
+                g = body.get("range") if isinstance(body, dict) else None
+                if isinstance(g, dict) and "startRowIndex" in g and "startColumnIndex" in g:
+                    shn = sid_of.get(g.get("sheetId", 0), sheet)
+                    touched.append((shn, g["startRowIndex"] + 1, g["startColumnIndex"] + 1,
+                                    g.get("endRowIndex", g["startRowIndex"] + 1), g.get("endColumnIndex", g["startColumnIndex"] + 1)))
+                else:
+                    whole = True
+            touched = sorted(set(touched))
+            if whole:
+                touched.append((sheet, 0, 0, 0, 0))
+            after_ranges = sorted({f"{q(s)}!{a1(r1, c1, r2, c2)}" for s, r1, c1, r2, c2 in touched if r1} | ({f"{q(sheet)}!A1:Z60"} if whole else set()))
+            resp_ranges = sorted(set(after_ranges) | ({f"{q(sheet)}!A1:Z60"} if wrote else set()))
+            inline_after = None
             if reqs:
-                self._call(st, "POST", SHEETS + tgt["id"] + ":batchUpdate", json={"requests": reqs})
+                inline_after = self._post_batch_with_after(st, tgt["id"], reqs, resp_ranges)
             if tim:
                 tim.lap("直接:撃つ")
         except (Skip, DirectError) as e:
@@ -2125,31 +2273,13 @@ class DirectRunner:
         if not reqs:
             notes.append("書き換える所はありませんでした（何も書いていません）")
             return {"ok": True, "target": out_t, "changed": [], "notes": notes, "remaining": [], "backup": 0, "direct": True, "script_fast": True}
-        sid_of = {}
-        for shj in pre.get("sheets") or []:
-            pr = shj.get("properties") or {}
-            sid_of[pr.get("sheetId")] = pr.get("title")
-        touched, whole = [], False
-        for rq in reqs:
-            body = next(iter(rq.values())) if isinstance(rq, dict) and rq else {}
-            g = body.get("range") if isinstance(body, dict) else None
-            if isinstance(g, dict) and "startRowIndex" in g and "startColumnIndex" in g:
-                shn = sid_of.get(g.get("sheetId", 0), sheet)
-                touched.append((shn, g["startRowIndex"] + 1, g["startColumnIndex"] + 1,
-                                g.get("endRowIndex", g["startRowIndex"] + 1), g.get("endColumnIndex", g["startColumnIndex"] + 1)))
-            else:
-                whole = True
-        touched = sorted(set(touched))
-        if whole:
-            touched.append((sheet, 0, 0, 0, 0))
-        after_ranges = sorted({f"{q(s)}!{a1(r1, c1, r2, c2)}" for s, r1, c1, r2, c2 in touched if r1} | ({f"{q(sheet)}!A1:Z60"} if whole else set()))
         led = st.setdefault("direct_ledger", [])
         n = (max([x["n"] for x in led], default=0) + 1)
-        wrote = bool(out.get("valuesWritten"))
-        fp = None
-        if wrote:      # 値を書いたときは読み直して、新しいエラーを返事に入れる
+        after, fp = inline_after, None
+        if wrote:      # 値を書いたときは読み直して、新しいエラーを返事に入れる（1 往復で取れていればそのまま使う）
             try:
-                after = self._get(st, tgt["id"], after_ranges)
+                if after is None:
+                    after = self._get(st, tgt["id"], after_ranges)
                 fp = self._fp(after, touched)
                 try:
                     e0 = self._errors(Snapshot(pre), touched)
@@ -2162,9 +2292,40 @@ class DirectRunner:
                     tim.lap("直接:読み直す")
             except Exception as e:
                 notes.append(f"書いた後の読み直しに失敗しました（{type(e).__name__}）。戻すときは人の手直しを確かめられないので ok=True が要ります")
+        elif after is not None:
+            fp = self._fp(after, touched)
         else:
             fp = "pending"
             self._fp_later(n, st["direct_token"]["token"], tgt["id"], after_ranges, touched)
+        tb_sc = tc.get("table")
+        if not tb_sc and pre.get("sheets"):
+            try:
+                d_sh0 = pre["sheets"][0]
+                rd0 = ((d_sh0.get("data") or [{}])[0]).get("rowData") or []
+                tb_sc = _find_table_direct(rd0, merges=d_sh0.get("merges") or [])
+            except Exception:
+                tb_sc = None
+        if after is not None and tb_sc:
+            self.mgr._after_light = (tgt["id"], sheet, {"snap": after, "table": tb_sc, "sheet": sheet})
+        insights, diff_cells, verify = [], [], {"ok": True, "checks": [], "mismatch": []}
+        if after is not None and tb_sc:
+            try:
+                import gas_ws_insights
+                pre_snap = Snapshot(pre)
+                insights = gas_ws_insights.analyze_from_snapshot(after, sheet, tb_sc, ops=[op])
+                if wrote:
+                    b_map = snapshot_cell_map(pre_snap, sheet)
+                    a_map = snapshot_cell_map(after, sheet)
+                    if not whole:
+                        _rects = [(r1, c1, r2, c2) for s_, r1, c1, r2, c2 in touched if r1 and s_ == sheet]
+                        _in = lambda k: any(r1 <= k[0] <= r2 and c1 <= k[1] <= c2 for r1, c1, r2, c2 in _rects)
+                        a_map = {k: v for k, v in a_map.items() if _in(k)}
+                        b_map = {k: v for k, v in b_map.items() if _in(k)}
+                    diff_cells = gas_ws_insights.diff_cell_values(b_map, a_map)
+                    v_grid, f_grid, _ = snapshot_to_grids(after, sheet, tb_sc)
+                    verify = gas_ws_insights.verify_after_do(tb_sc, v_grid, f_grid, ops=[op])
+            except Exception:
+                insights = []
         changed = list(out.get("changed") or [])
         led.append({"n": n, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ts": time.time(), "id": tgt["id"], "name": tgt.get("name", ""),
                     "sheet": sheet, "what": ("script: " + (op.get("why") or " ／ ".join(changed)))[:120], "undo": out.get("undo") or [],
@@ -2173,7 +2334,7 @@ class DirectRunner:
         if wrote:
             st.pop("table_cache", None)
         return {"ok": True, "target": out_t, "changed": changed, "notes": notes, "remaining": [], "backup": f"D{n}",
-                "direct": True, "script_fast": True, "insights": [], "diff_cells": [], "verify": {"ok": True, "checks": [], "mismatch": []}}
+                "direct": True, "script_fast": True, "insights": insights, "diff_cells": diff_cells, "verify": verify}
 
     # ------------------------------------------------------------ 裏の指紋
     def _fp_later(self, n, token, sid, ranges, touched):
@@ -2290,12 +2451,7 @@ class DirectRunner:
             if parsed_range and (parsed_range[2] > max_r or parsed_range[3] > max_c):
                 raise Skip("範囲が上限超え")
 
-            detail_fields = (
-                "sheets(properties(sheetId,title),merges,"
-                "data(startRow,startColumn,rowMetadata(hiddenByUser,hiddenByFilter),columnMetadata(hiddenByUser),"
-                "rowData(values(formattedValue,effectiveValue,userEnteredValue,"
-                "effectiveFormat(numberFormat(type)),dataValidation))))"
-            )
+            detail_fields = _UNIFIED_SHEET_FIELDS
             target_range = f"{q(sh_name)}!A1:{col_letter(max_c)}{max_r}"
             other_names = [
                 (s.get("properties") or {}).get("title") or ""
@@ -2361,6 +2517,11 @@ class DirectRunner:
             tb = _find_table_direct(row_data, merges=d_sh.get("merges") or [])
             if tb:
                 out["table"] = tb
+            whole_loaded = (grid_r <= max_r and grid_c <= max_c and not grid_data.get("startRow") and not grid_data.get("startColumn"))
+            put_recent_sheet_cache(
+                self.mgr, sid, sh_name, detail_resp, tb=tb,
+                max_r=max_r, max_c=max_c, whole=whole_loaded,
+            )
             side = _build_side_direct(meta_resp, sh_meta, grid_data)
             if side:
                 out["side"] = side
@@ -2898,6 +3059,16 @@ def fetch_sheet_snapshot_light(mgr, st, sid, sheet_name, range_str="A1:Z60"):
     """気づき分析・確認用に 1 シートの値・数式・表構造を軽量（1 リクエスト）で取得する。"""
     if not sid or not sheet_name or st.get("direct_off"):
         return None
+    if range_str == "A1:Z60":
+        rc = get_recent_sheet_cache(mgr, sid, sheet_name)
+        if rc and isinstance(rc.get("resp"), dict) and (rc.get("whole") or (rc.get("max_r", 0) >= 60 and rc.get("max_c", 0) >= 26)):
+            tb_rc = rc.get("tb")
+            if not tb_rc:
+                d_sh0 = (rc["resp"].get("sheets") or [{}])[0]
+                rd0 = ((d_sh0.get("data") or [{}])[0]).get("rowData") or []
+                tb_rc = _find_table_direct(rd0, merges=d_sh0.get("merges") or [])
+            if tb_rc:
+                return {"snap": Snapshot(rc["resp"]), "table": tb_rc, "sheet": sheet_name}
     try:
         runner = DirectRunner(mgr)
         fields = _FULL_FIELDS     # 直の道の撃つ前の読みと同じ欄（撃つ前にもう一度読まずに使い回す）
@@ -3266,6 +3437,18 @@ _FULL_FIELDS = ("sheets(properties(sheetId,title,index,hidden,tabColorStyle,grid
                 "effectiveFormat(backgroundColorStyle,backgroundColor,textFormat,horizontalAlignment,verticalAlignment,wrapStrategy,numberFormat),"
                 "userEnteredValue,note,dataValidation,effectiveValue(errorValue,numberValue,stringValue,boolValue),formattedValue)),"
                 "columnMetadata(pixelSize,hiddenByUser),rowMetadata(pixelSize,hiddenByUser)))")
+
+_UNIFIED_SHEET_FIELDS = (
+    "properties(title,locale,timeZone,defaultFormat),"
+    "sheets(properties(sheetId,title,index,hidden,tabColorStyle,"
+    "gridProperties(rowCount,columnCount,frozenRowCount,frozenColumnCount,hideGridlines)),"
+    "basicFilter,merges,conditionalFormats,bandedRanges,"
+    "data(startRow,startColumn,"
+    "rowMetadata(pixelSize,hiddenByUser,hiddenByFilter),columnMetadata(pixelSize,hiddenByUser),"
+    "rowData(values(userEnteredFormat,"
+    "effectiveFormat(backgroundColorStyle,backgroundColor,textFormat,horizontalAlignment,verticalAlignment,wrapStrategy,numberFormat),"
+    "userEnteredValue,note,dataValidation,effectiveValue,formattedValue,textFormatRuns))))"
+)
 
 _LOW_NUM_FMT = "#,##0"
 _LOW_CODE_HEAD = re.compile(r"(?:郵便|〒|電話|携帯|TEL|FAX|社員番号|社員ID|会員番号|会員ID|顧客番号|顧客ID|管理番号|注文番号|伝票番号|口座番号|商品コード|コード|品番|型番)", re.I)

@@ -184,31 +184,75 @@
     btnQuickEditDelete: document.getElementById("btnQuickEditDelete")
   };
 
+  var localBridgeCfg = null;
+  try {
+    localBridgeCfg = (typeof window !== "undefined" && window.__comboLocalBridge) || null;
+  } catch (_eLb) {}
+
   function hasGasBridge() {
-    return typeof google !== "undefined" && google.script && google.script.run;
+    return (typeof google !== "undefined" && google.script && google.script.run) || !!(localBridgeCfg && localBridgeCfg.rpcUrl);
   }
 
   function callGas(fnName, arg, onOk, onErr) {
-    if (!hasGasBridge()) {
-      if (onErr) onErr(new Error("google.script.run が利用できません（GAS サイドバー外でのプレビュー表示中）"));
-      return;
-    }
     // サーバーで書き換えるかもしれない呼び出しの間は、マイマクロの先読みを捨てて終わってから読み直す
     var mayWrite = !/^combo(QuickList|GetConfig|GetLearned|ReadSnippet|QuickGetFn|Look|Init|PollSelection)$/.test(String(fnName));
     if (mayWrite && typeof macroPreOnBusy === "function") macroPreOnBusy(true);
     var after = function() { if (mayWrite && typeof macroPreOnBusy === "function") macroPreOnBusy(false); };
-    var runner = google.script.run
-      .withSuccessHandler(function(res) { if (onOk) onOk(res); after(); })
-      .withFailureHandler(function(err) { if (onErr) onErr(err); after(); });
-    if (typeof runner[fnName] !== "function") {
-      if (onErr) onErr(new Error("サーバー関数が見つかりません: " + fnName));
+
+    if (typeof google !== "undefined" && google.script && google.script.run) {
+      var runner = google.script.run
+        .withSuccessHandler(function(res) { if (onOk) onOk(res); after(); })
+        .withFailureHandler(function(err) { if (onErr) onErr(err); after(); });
+      if (typeof runner[fnName] !== "function") {
+        if (onErr) onErr(new Error("サーバー関数が見つかりません: " + fnName));
+        after();
+        return;
+      }
+      if (arg === undefined) {
+        runner[fnName]();
+      } else {
+        runner[fnName](arg);
+      }
       return;
     }
-    if (arg === undefined) {
-      runner[fnName]();
-    } else {
-      runner[fnName](arg);
+
+    if (localBridgeCfg && localBridgeCfg.rpcUrl && typeof fetch === "function") {
+      var payloadArg = arg;
+      if (payloadArg && typeof payloadArg === "object" && !payloadArg.targetId && state.target && state.target.id) {
+        payloadArg = Object.assign({ targetId: state.target.id, kind: state.target.kind || "sheet" }, payloadArg);
+      }
+      fetch(localBridgeCfg.rpcUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Combo-Token": String(localBridgeCfg.token || "")
+        },
+        body: JSON.stringify({
+          fnName: String(fnName),
+          arg: payloadArg === undefined ? null : payloadArg,
+          targetId: (state.target && state.target.id) || "",
+          kind: (state.target && state.target.kind) || "sheet"
+        })
+      })
+        .then(function(r) { return r.json().then(function(j) { return { status: r.status, body: j }; }); })
+        .then(function(w) {
+          if (!w.body || w.status !== 200 || w.body.rpcOk === false) {
+            if (onErr) onErr(new Error(String((w.body && w.body.error) || ("RPC HTTP " + w.status))));
+            after();
+            return;
+          }
+          if (onOk) onOk(w.body.result);
+          after();
+        })
+        .catch(function(e) {
+          if (onErr) onErr(e);
+          after();
+        });
+      return;
     }
+
+    if (onErr) onErr(new Error("google.script.run が利用できません（GAS サイドバー外でのプレビュー表示中）"));
+    after();
   }
 
   function formatOpsShort(ops) {

@@ -58,6 +58,7 @@ test_gas_ws_trial.py
 
 # GASコンボ・操作窓の手元の状態（人ごと）
 .combo_engine_state.json
+.combo_ui_cache.json
 .combo_watch.log
 .ws_recent_targets.json
 .ws_window_ver.txt

@@ -5,6 +5,8 @@ const msg = document.getElementById("msg");
 const loading = document.getElementById("loading");
 // 窓の中身が届くまで（GAS の返事を待つ間は真っ白になる）、読み込み中を出しておく
 let loadingTimer = 0;
+let frameReady = false;
+
 function showLoading() {
   loading.style.display = "flex";
   clearTimeout(loadingTimer);
@@ -14,7 +16,10 @@ function hideLoading() {
   clearTimeout(loadingTimer);
   loading.style.display = "none";
 }
-frame.addEventListener("load", hideLoading);
+frame.addEventListener("load", () => {
+  frameReady = true;
+  hideLoading();
+});
 let curId = "";
 let curFileId = "";
 let curUrlGid = "";
@@ -80,15 +85,95 @@ function show(text) {
   hideLoading();
 }
 
-async function base() {
+async function readWindowCfg() {
   try {
     const res = await fetch(chrome.runtime.getURL("combo_window.json"), { cache: "no-store" });
-    if (!res.ok) return "";
+    if (!res.ok) return { base: "", token: "" };
     const j = await res.json();
-    return String((j && j.base) || "");
+    return {
+      base: String((j && j.base) || ""),
+      token: String((j && j.token) || "")
+    };
   } catch (_e) {
-    return "";
+    return { base: "", token: "" };
   }
+}
+
+async function base() {
+  const cfg = await readWindowCfg();
+  return cfg.base;
+}
+
+function stripDocsTitle(title) {
+  return String(title || "").replace(/\s*-\s*Google\s*(スプレッドシート|ドキュメント|Sheets|Docs)\s*$/i, "").trim();
+}
+
+async function detectLiveTabState(tabId) {
+  if (!tabId) return { sheet: "", range: "" };
+  try {
+    const r = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const box = document.querySelector("#t-name-box") || document.querySelector("input.waffle-name-box");
+        const rawRange = (box && document.activeElement !== box) ? String(box.value || "").trim() : "";
+        const bang = rawRange.lastIndexOf("!");
+        const range = (bang >= 0 ? rawRange.slice(bang + 1).trim() : rawRange).toUpperCase();
+        const tabEl = document.querySelector(".docs-sheet-active-tab .docs-sheet-tab-name")
+          || document.querySelector(".docs-sheet-tab[aria-selected='true'] .docs-sheet-tab-name")
+          || document.querySelector(".docs-sheet-active-tab");
+        const sheet = tabEl ? String(tabEl.textContent || "").trim() : "";
+        return { sheet, range };
+      },
+    });
+    return (r && r[0] && r[0].result) || { sheet: "", range: "" };
+  } catch (_e) {
+    return { sheet: "", range: "" };
+  }
+}
+
+let targetAckSeq = 0;
+const targetAckWaiters = new Map();
+
+function pushTargetToFrameWithAck(payload) {
+  return new Promise((resolve) => {
+    const tgt = lastFrameSource;
+    if (!tgt) {
+      resolve(false);
+      return;
+    }
+    const reqId = "tp_" + (++targetAckSeq);
+    const timer = setTimeout(() => {
+      targetAckWaiters.delete(reqId);
+      resolve(false);
+    }, 250);
+    targetAckWaiters.set(reqId, () => {
+      clearTimeout(timer);
+      targetAckWaiters.delete(reqId);
+      resolve(true);
+    });
+    try {
+      tgt.postMessage(Object.assign({ type: "GAS_COMBO_TARGET_PUSH", reqId }, payload), lastFrameOrigin || "*");
+    } catch (_e) {
+      clearTimeout(timer);
+      targetAckWaiters.delete(reqId);
+      resolve(false);
+    }
+  });
+}
+
+async function probeLocalWindow(token) {
+  if (!token) return false;
+  try {
+    const ac = new AbortController();
+    const tid = setTimeout(() => ac.abort(), 250);
+    const r = await fetch("http://127.0.0.1:18766/ping", { signal: ac.signal, cache: "no-store" });
+    clearTimeout(tid);
+    if (r.ok) {
+      const j = await r.json();
+      return !!(j && j.ok && j.localWindow && j.hasUiCache);
+    }
+  } catch (_e) {}
+  return false;
 }
 
 async function refresh() {
@@ -108,23 +193,54 @@ async function refresh() {
     }
     return;
   }
-  const b = await base();
-  if (!b) { show("GASコンボの画面の番地がまだありません。AI に「GASコンボを入れて」と頼む（py gas.py combo addon）と番地が入るので、その後このサイドパネルを閉じて開き直してください。"); return; }
+  const cfg = await readWindowCfg();
+  const b = cfg.base;
+  const tok = cfg.token;
+  // 既に操作窓が開いていて新方式に対応していれば postMessage で即切替し、未対応なら従来の再読込へ戻す
+  if (frameReady && frame.style.display === "block" && lastFrameSource) {
+    const live = (kind === "sheet" && tab && tab.id) ? await detectLiveTabState(tab.id) : { sheet: "", range: "" };
+    const acked = await pushTargetToFrameWithAck({
+      id: fileId,
+      kind: kind,
+      gid: gid || "",
+      name: stripDocsTitle(tab && tab.title),
+      sheet: live.sheet || "",
+      range: live.range || ""
+    });
+    if (acked) {
+      curId = sig;
+      curFileId = fileId;
+      curUrlGid = gid;
+      lastPushedSheet = live.sheet || "";
+      msg.style.display = "none";
+      return;
+    }
+  }
+  const canLocal = await probeLocalWindow(tok);
+  if (!b && !canLocal) { show("GASコンボの画面の番地がまだありません。AI に「GASコンボを入れて」と頼む（py gas.py combo window）と番地が入るので、その後このサイドパネルを閉じて開き直してください。"); return; }
   curId = sig;
   curFileId = fileId;
   curUrlGid = gid;
   lastPushedSheet = "";
+  lastFrameSource = null;
+  frameReady = false;
   showLoading();
-  frame.src = b + (b.indexOf("?") >= 0 ? "&" : "?") + "id=" + encodeURIComponent(fileId) + "&kind=" + encodeURIComponent(kind) + "&z=1";
+  if (canLocal) {
+    frame.src = "http://127.0.0.1:18766/window?id=" + encodeURIComponent(fileId) +
+      "&kind=" + encodeURIComponent(kind) + "&z=1&token=" + encodeURIComponent(tok);
+  } else {
+    frame.src = b + (b.indexOf("?") >= 0 ? "&" : "?") + "id=" + encodeURIComponent(fileId) + "&kind=" + encodeURIComponent(kind) + "&z=1";
+  }
   msg.style.display = "none";
   frame.style.display = "block";
 }
 
 // GASコンボの画面から「直した所」へ移る頼みや、今の選択範囲の問い合わせが来たら、今のタブのシートへ渡す
 const GOOGLE_SANDBOX_RE = /^https:\/\/[a-z0-9-]+\.googleusercontent\.com$/i;
+const LOCAL_WINDOW_ORIGIN = "http://127.0.0.1:18766";
 function isAllowedSidepanelOrigin(origin) {
   const o = String(origin || "");
-  return o === "https://script.google.com" || GOOGLE_SANDBOX_RE.test(o);
+  return o === "https://script.google.com" || o === LOCAL_WINDOW_ORIGIN || GOOGLE_SANDBOX_RE.test(o);
 }
 
 // 直結の合い言葉（combo_window.json）。本人の操作窓だけが同じ物を持つ
@@ -151,6 +267,21 @@ window.addEventListener("message", async (ev) => {
   if (ev.source) {
     lastFrameSource = ev.source;
     lastFrameOrigin = targetOrigin;
+  }
+  if (d.type === "GAS_COMBO_TARGET_PUSH_ACK" && d.reqId && targetAckWaiters.has(d.reqId)) {
+    targetAckWaiters.get(d.reqId)();
+    return;
+  }
+  if (d.type === "GAS_COMBO_CACHE_UI" && d.payload) {
+    bridgeToken().then((tok) => {
+      if (!tok) return;
+      fetch("http://127.0.0.1:18766/ui-cache", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Combo-Token": tok },
+        body: JSON.stringify(d.payload)
+      }).catch(() => {});
+    });
+    return;
   }
   if (d.type === "GAS_COMBO_PING_LOCAL") {
     const reqId = String(d.reqId || "");

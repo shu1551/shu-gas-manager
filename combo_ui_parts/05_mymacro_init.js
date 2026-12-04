@@ -648,6 +648,34 @@
     renderQuickList();
   }
 
+  function pushUiCacheToHost(extraQuick, extraConfig) {
+    if (typeof window === "undefined" || !window.top || window.top === window) return;
+    var q = extraQuick || (state && state.quick);
+    var cfg = extraConfig || (state && state.config);
+    var cc = (q && q.codeCache) || {};
+    var payload = {};
+    if (q && (Array.isArray(q.my) || q.myId)) {
+      payload.quick = {
+        ok: true,
+        my: q.my || [],
+        myId: q.myId || "",
+        myUrl: q.myUrl || "",
+        myStamp: q.myStamp || "",
+        myCodes: (cc && cc.map && typeof cc.map === "object") ? cc.map : {},
+        mySrc: (cc && typeof cc.src === "string") ? cc.src : "",
+        order: q.order || { my: [], shelf: [] },
+        pins: q.pins || {}
+      };
+    }
+    if (cfg && typeof cfg === "object") {
+      payload.config = cfg;
+    }
+    if (!payload.quick && !payload.config) return;
+    try {
+      window.top.postMessage({ type: "GAS_COMBO_CACHE_UI", payload: payload }, "*");
+    } catch (_eCache) {}
+  }
+
   function applyQuickListRes(res) {
     if (!res || typeof res !== "object" || res.ok === false) return;
     var q = state.quick;
@@ -690,6 +718,7 @@
     }
     renderQuickCatBar();
     renderQuickList();
+    if (res && res.myId) pushUiCacheToHost(null, null);
   }
 
   function loadQuickList(force) {
@@ -2330,28 +2359,50 @@
         }
       });
     };
-    // 軽い初期化の続き: シートの一覧は Sheets API で直に取り、表は裏で読む（画面は待たせない）
+    // 軽い初期化の続き: 選択セルは拡張から即反映し、シート一覧と表構造も Sheets API で並列取得して GAS 往復を省く
     var finishLiteInit = function() {
-      var liveSheet = "", metaDone = false;
+      var liveSheet = "", metaDone = false, tableStartedFor = "", tableResolved = false;
       var ssId = state.target.id || "";
-      // 表は裏で読む（sheet が空ならサーバーが開いたときのシート＝先頭）。読んでいる間に別のシートへ移っていたら、そのシートで読み直す
       var bgLook = function(sheet) {
         callGas("comboLook", { targetId: ssId, sheet: sheet || "", assumeActive: true, fast: true }, function(res) {
           if (!res || res.ok === false) return;
           var got = String((res.target && res.target.sheet) || res.sheet || sheet || "");
           if (state.curSheet && got && state.curSheet !== got) { if (metaDone) bgLook(state.curSheet); return; }
-          applyServerState(res, true, got);
+          applyServerState(res, false, got);
         }, function() {});
       };
-      bgLook("");   // シートの一覧を待たずに読み始める
+      var loadTableFast = function(shName, allowGasFallback) {
+        if (!shName || tableStartedFor === shName) return;
+        tableStartedFor = shName;
+        tableResolved = false;
+        if (typeof fetchFastSheetTable === "function") {
+          fetchFastSheetTable(ssId, shName, function(fastRes) {
+            if (tableStartedFor !== shName) return;
+            if (fastRes && fastRes.table) {
+              tableResolved = true;
+              applyServerState({ table: fastRes.table }, false, shName);
+            } else if (allowGasFallback) {
+              bgLook(shName);
+            }
+          });
+        } else if (allowGasFallback) {
+          bgLook(shName);
+        }
+      };
       if (typeof requestLiveSelection === "function") {
         requestLiveSelection(function(live) {
+          if (live && typeof applyLiveSelectionImmediate === "function") {
+            applyLiveSelectionImmediate(live);
+          }
           liveSheet = live && live.sheet ? live.sheet : "";
-          if (liveSheet && metaDone && liveSheet !== state.curSheet) { applyExtSheet(liveSheet); bgLook(liveSheet); }
+          if (liveSheet) {
+            // メタ情報を待たずにアクティブシートの表を並列で取り始める
+            loadTableFast(liveSheet, metaDone);
+          }
         });
       }
       var url = "https://sheets.googleapis.com/v4/spreadsheets/" + encodeURIComponent(ssId) +
-        "?fields=" + encodeURIComponent("properties.title,sheets.properties(sheetId,title,index,hidden)");
+        "?fields=" + encodeURIComponent("properties.title,sheets.properties(sheetId,title,index,hidden,gridProperties(rowCount,columnCount))");
       fetch(url, { method: "GET", cache: "no-store", headers: { "Authorization": "Bearer " + state.oauthToken } })
         .then(function(r) { return r.ok ? r.json() : null; })
         .catch(function() { return null; })
@@ -2366,13 +2417,25 @@
           var names = props.map(function(p) { return String(p.title || ""); });
           var first = props.filter(function(p) { return !p.hidden; })[0] || props[0];
           var pick = (liveSheet && names.indexOf(liveSheet) >= 0) ? liveSheet : String(first.title || "");
+          var titleStr = String((js.properties && js.properties.title) || "");
           metaDone = true;
           applyServerState({
-            target: { id: ssId, name: String((js.properties && js.properties.title) || ""), kind: "sheet", url: state.target.url || "", sheet: pick },
+            target: { id: ssId, name: titleStr, kind: "sheet", url: state.target.url || "", sheet: pick },
             sheets: names,
-            sheetInfos: props.map(function(p) { return { name: String(p.title || ""), sheetId: p.sheetId }; })
-          }, true, "");
+            sheetInfos: props.map(function(p) {
+              var gp = p.gridProperties || {};
+              return { name: String(p.title || ""), sheetId: p.sheetId, rows: Number(gp.rowCount || 0), cols: Number(gp.columnCount || 0) };
+            })
+          }, true, pick);
           if (liveSheet) applyExtSheet(liveSheet);
+          if (tableStartedFor !== pick) {
+            loadTableFast(pick, true);
+          } else if (!tableResolved) {
+            // 先に開始した取得が失敗したとき用に、表が無いままなら少し後に GAS フォールバックを許す
+            setTimeout(function() {
+              if (!tableResolved && state.curSheet === pick && !state.table) bgLook(pick);
+            }, 600);
+          }
         });
     };
     // 窓を開いたときにサーバーが済ませた初期化の答え（あれば、もう一度聞きに行かない）
@@ -2390,8 +2453,11 @@
       if (embeddedInit.quick) applyQuickListRes(embeddedInit.quick);
       else loadQuickList();
       if (!embeddedInit.learned) loadLearned();
-      if (!embeddedInit.config) callGas("comboGetConfig", undefined, function(cfg) { applyConfig(cfg); });
+      if (!embeddedInit.config) callGas("comboGetConfig", undefined, function(cfg) { applyConfig(cfg); pushUiCacheToHost(null, cfg); });
       applyServerState(embeddedInit, true, "");
+      if (!embeddedInit.localWindow && embeddedInit.quick && embeddedInit.config) {
+        pushUiCacheToHost(embeddedInit.quick, embeddedInit.config);
+      }
       if (embeddedInit.lite) {
         finishLiteInit();
       } else if (initKind !== "doc" && typeof requestLiveSelection === "function") {
@@ -2434,6 +2500,7 @@
       parseImportMyMacros: parseImportMyMacros,
       applyServerState: applyServerState,
       applyExtSheet: applyExtSheet,
+      switchTargetInPlace: switchTargetInPlace,
       onRunAsk: onRunAsk,
       onLook: onLook,
       getSelectedSheet: getSelectedSheet,

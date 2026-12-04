@@ -1107,7 +1107,12 @@ def push_project(project: str = "", local_dir: str = ".", force: bool = False, d
     if res.get("backup_file"):
         lines.append(f"事前バックアップ: {res['backup_file']}")
     if res.get("diff"):
-        lines.append(f"\n--- 差分 (Diff) ---\n{res['diff']}")
+        diff_lines = res["diff"].splitlines()
+        if len(diff_lines) > 40:
+            diff_preview = "\n".join(diff_lines[:40]) + f"\n... (以降 {len(diff_lines) - 40} 行省略)"
+        else:
+            diff_preview = res["diff"]
+        lines.append(f"\n--- 差分 (Diff) ---\n{diff_preview}")
     if res.get("deployment"):
         dep = res["deployment"]
         lines.append("\n" + _dep_line(dep))
@@ -1132,7 +1137,12 @@ def sync_status(project: str = "", local_dir: str = ".") -> str:
         f"未変更 (Unchanged): {len(res['unchanged'])}件"
     ]
     if res.get("diff"):
-        lines.append(f"\n--- 差分 (Diff) ---\n{res['diff']}")
+        diff_lines = res["diff"].splitlines()
+        if len(diff_lines) > 40:
+            diff_preview = "\n".join(diff_lines[:40]) + f"\n... (以降 {len(diff_lines) - 40} 行省略)"
+        else:
+            diff_preview = res["diff"]
+        lines.append(f"\n--- 差分 (Diff) ---\n{diff_preview}")
     return "\n".join(lines)
 
 @mcp.tool()

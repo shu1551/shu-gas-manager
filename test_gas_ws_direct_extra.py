@@ -377,3 +377,215 @@ def test_look_insights_skip_partial_range():
     vals = [["品名", "単価"]] + [[f"品{i}", i] for i in range(1, 4)]
     res = {"ok": True, "target": {"kind": "sheet"}, "table": tb, "values": vals, "range": "A1:B4"}
     assert not any("空行" in x for x in I.analyze_from_look_res(res))
+
+
+def test_batch_update_inline_after_skips_second_get(monkeypatch):
+    """batchUpdate 応答に updatedSpreadsheet が返るとき、値書き込み・script ともに読み直し GET が 0 回になる"""
+    mgr = _DummyMgr()
+    runner = D.DirectRunner(mgr)
+    before_json = _sample_snapshot_json()
+    before_json["sheets"][0]["properties"]["gridProperties"].update(rowCount=100, columnCount=26)
+    after_json = _sample_snapshot_json()
+    after_json["sheets"][0]["properties"]["gridProperties"].update(rowCount=100, columnCount=26)
+    after_json["sheets"][0]["data"][0]["rowData"][1]["values"][2]["userEnteredValue"] = {"numberValue": 9999}
+    after_json["sheets"][0]["data"][0]["rowData"][1]["values"][2]["effectiveValue"] = {"numberValue": 9999}
+    after_json["sheets"][0]["data"][0]["rowData"][1]["values"][2]["formattedValue"] = "9,999"
+    calls = []
+
+    class _Resp:
+        def __init__(self, payload):
+            self.status_code, self._payload, self.text = 200, payload, json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    class _Sess:
+        def request(self, method, url, headers=None, params=None, json=None, timeout=30):
+            calls.append((method, url, json))
+            if method == "GET":
+                return _Resp(before_json)
+            return _Resp({"replies": [], "updatedSpreadsheet": after_json})
+
+    mgr.client = type("C", (), {"session": _Sess()})()
+    st = mgr._load()
+    tgt = {"id": "SS_INLINE_1", "name": "売上表", "kind": "sheet", "sheet": "売上"}
+
+    # script で値を書いたとき: 読む GET 1回 + 書く POST 1回のみ（読み直し GET なし）
+    code = 'sheet.getRange("C2").setValue(9999);'
+    res = runner.try_do(st, tgt, [{"shelf": "script", "code": code}])
+    assert res and res["ok"] and res.get("script_fast")
+    assert [c[0] for c in calls] == ["GET", "POST"]
+    assert calls[1][2].get("includeSpreadsheetInResponse") is True
+    assert st["direct_ledger"][-1]["fp"] not in (None, "pending")
+    assert getattr(mgr, "_after_light", None) is not None
+
+
+def test_recent_look_cache_skips_before_get_and_invalidates_on_write(monkeypatch):
+    """ws_look 直後のキャッシュが有効な間は撃つ前の GET を省き、書き込みが走ると破棄される"""
+    monkeypatch.setenv("WS_FAST_LOOK_CACHE", "1")
+    D.invalidate_recent_sheet_cache()
+    mgr = _DummyMgr()
+    runner = D.DirectRunner(mgr)
+    snap_json = _sample_snapshot_json()
+    snap_json["sheets"][0]["properties"]["gridProperties"].update(rowCount=100, columnCount=26)
+    D.put_recent_sheet_cache(mgr, "SS_CACHE_1", "売上", snap_json, tb=mgr._cached_table({}, {})["table"], max_r=60, max_c=26, whole=True)
+    calls = []
+
+    class _Resp:
+        def __init__(self, payload):
+            self.status_code, self._payload, self.text = 200, payload, json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    class _Sess:
+        def request(self, method, url, headers=None, params=None, json=None, timeout=30):
+            calls.append(method)
+            if method == "GET":
+                return _Resp(snap_json)
+            return _Resp({"replies": [], "updatedSpreadsheet": snap_json})
+
+    mgr.client = type("C", (), {"session": _Sess()})()
+    st = mgr._load()
+    tgt = {"id": "SS_CACHE_1", "name": "売上表", "kind": "sheet", "sheet": "売上"}
+
+    # prefetch_script_pre も _before もキャッシュに当たり、通信は POST 1 回のみになる
+    box = D.prefetch_script_pre(mgr, st, "SS_CACHE_1", "売上")
+    assert box.get("from_cache") is True
+    mgr._script_pre = box
+    res = runner.try_do(st, tgt, [{"shelf": "script", "code": 'sheet.getRange("A1:C1").setBackground("#ffff00");'}])
+    assert res and res["ok"]
+    assert calls == ["POST"]
+    # POST によりキャッシュは破棄済み
+    assert D.get_recent_sheet_cache(mgr, "SS_CACHE_1", "売上") is None
+
+
+def test_large_sheet_partial_range_macro_and_switch_target():
+    """3 万セル超シートの部分読みマイマクロ実行・範囲外フォールバック・タブ切替 switchTargetInPlace の検証"""
+    html = (HERE / "combo_sidebar_template.html").read_text(encoding="utf-8")
+    js_blocks = []
+    pos = 0
+    while True:
+        s = html.find("<script>", pos)
+        if s < 0:
+            break
+        e = html.find("</script>", s)
+        js_blocks.append(html[s + 8 : e])
+        pos = e + 9
+    harness = r"""
+const vm = require("vm"), fs = require("fs");
+const jsCode = fs.readFileSync(0, "utf8");
+function makeEl() {
+  return {
+    style: {}, value: "", checked: true, textContent: "", innerHTML: "", disabled: false,
+    classList: { add(){}, remove(){}, toggle(){}, contains(){ return false; } },
+    addEventListener(){}, appendChild(){}, querySelectorAll(){ return []; }, setAttribute(){}, getAttribute(){ return ""; }
+  };
+}
+const ctx = vm.createContext({
+  console, setTimeout, clearTimeout, Date, Math, JSON, Object, Array, String, Number, Boolean, RegExp, Error, Proxy,
+  performance: { now: () => 0 },
+  document: { getElementById: () => makeEl(), createElement: () => makeEl(), querySelectorAll: () => [], addEventListener(){}, hidden: false },
+  window: { addEventListener(){}, location: { search: "" } },
+  ComboPlanner: { init(){}, plan(){ return { ops: [], fire: false }; }, parseSelectionScope(){ return {}; } }
+});
+ctx.globalThis = ctx;
+vm.runInContext(jsCode, ctx);
+const dt = ctx.__comboDirectTest;
+const core = dt.comboMacroRunnerCore();
+const src = [
+  'function clearSel() { SpreadsheetApp.getActiveRange().setBackground(null); }',
+  'function needWhole() { return SpreadsheetApp.getActiveSheet().getLastRow(); }',
+  'function touchOut() { SpreadsheetApp.getActiveSheet().getRange("A1").setValue(1); }'
+].join("\n");
+const partialSheet = {
+  properties: { title: "大表", locale: "ja_JP", timeZone: "Asia/Tokyo", defaultFormat: { textFormat: { fontFamily: "arial,sans,sans-serif", fontSize: 10 } } },
+  sheets: [{
+    properties: { sheetId: 7, title: "明細", index: 0, gridProperties: { rowCount: 2000, columnCount: 30 } },
+    data: [{
+      startRow: 499, startColumn: 1,
+      rowData: [
+        { values: [{ userEnteredFormat: { backgroundColor: { red: 1, green: 1, blue: 0 } } }, {}] },
+        { values: [{}, {}] }
+      ]
+    }]
+  }]
+};
+const io = { http: (m, u) => ({ status: 200, json: JSON.parse(JSON.stringify(partialSheet)) }) };
+const okOut = core.run({ src, name: "clearSel", ssId: "S1", sheetName: "明細", selection: "B500:C501", partialRange: "B500:C501" }, io);
+const fbWhole = core.run({ src, name: "needWhole", ssId: "S1", sheetName: "明細", selection: "B500:C501", partialRange: "B500:C501" }, io);
+const fbOut = core.run({ src, name: "touchOut", ssId: "S1", sheetName: "明細", selection: "B500:C501", partialRange: "B500:C501" }, io);
+dt.switchTargetInPlace({ id: "NEW_SS_ID", kind: "sheet", name: "別ブック", sheet: "集計" });
+process.stdout.write(JSON.stringify({
+  okKind: okOut.kind, reqLen: (okOut.requests || []).length,
+  fbWhole: fbWhole.kind, fbOut: fbOut.kind,
+  switchedId: dt.state.target.id, switchedName: dt.state.target.name
+}));
+"""
+    p = subprocess.run(["node", "-e", harness], input="\n".join(js_blocks), capture_output=True, text=True, timeout=20, encoding="utf-8")
+    assert p.returncode == 0, p.stderr
+    out = json.loads(p.stdout)
+    assert out["okKind"] == "done" and out["reqLen"] == 1
+    assert out["fbWhole"] == "fallback" and out["fbOut"] == "fallback"
+    assert out["switchedId"] == "NEW_SS_ID" and out["switchedName"] == "別ブック"
+
+
+def test_fast_browser_table_detect_and_live_selection_immediate():
+    """操作窓が開いた直後に拡張から届いた選択セルを即反映し、Sheets API の rowData から表構造を即時検出できること"""
+    html = (HERE / "combo_sidebar_template.html").read_text(encoding="utf-8")
+    js_blocks = []
+    pos = 0
+    while True:
+        s = html.find("<script>", pos)
+        if s < 0:
+            break
+        e = html.find("</script>", s)
+        js_blocks.append(html[s + 8 : e])
+        pos = e + 9
+    harness = r"""
+const vm = require("vm"), fs = require("fs");
+const jsCode = fs.readFileSync(0, "utf8");
+function makeEl() {
+  return {
+    style: {}, value: "", checked: true, textContent: "", innerHTML: "", disabled: false,
+    classList: { add(){}, remove(){}, toggle(){}, contains(){ return false; } },
+    addEventListener(){}, appendChild(){}, querySelectorAll(){ return []; }, setAttribute(){}, getAttribute(){ return ""; }
+  };
+}
+const msgHandlers = [];
+const ctx = vm.createContext({
+  console, setTimeout, clearTimeout, Date, Math, JSON, Object, Array, String, Number, Boolean, RegExp, Error, Proxy,
+  performance: { now: () => 0 },
+  document: { getElementById: () => makeEl(), createElement: () => makeEl(), querySelectorAll: () => [], addEventListener(){}, hidden: false },
+  window: { addEventListener(t, fn){ if (t === "message") msgHandlers.push(fn); }, location: { search: "" } },
+  ComboPlanner: { init(){}, plan(){ return { ops: [], fire: false }; }, parseSelectionScope(s){ return { range: s }; } }
+});
+ctx.globalThis = ctx;
+vm.runInContext(jsCode, ctx);
+const dt = ctx.__comboDirectTest;
+msgHandlers.forEach(fn => fn({ data: { type: "GAS_COMBO_SEL_PUSH", range: "c4:e8", sheet: "売上" } }));
+process.stdout.write(JSON.stringify({ sel: dt.state.selection, scope: dt.state.scope }));
+"""
+    p = subprocess.run(["node", "-e", harness], input="\n".join(js_blocks), capture_output=True, text=True, timeout=20, encoding="utf-8")
+    assert p.returncode == 0, p.stderr
+    out = json.loads(p.stdout)
+    assert out["sel"] == "C4:E8" and out["scope"] == {"range": "C4:E8"}
+
+
+def test_local_window_ui_cache_gate_and_embed(tmp_path, monkeypatch):
+    """quick/config キャッシュが無い間は hasUiCache=False になり、保存後は 0ms で HTML へ埋め込まれること"""
+    import gas_ws_combo as gwc
+    monkeypatch.setattr(gwc.ComboLocalWatcher, "UI_CACHE_PATH", tmp_path / ".combo_ui_cache.json")
+    dummy_client = type("DC", (), {"session": None})()
+    w = gwc.ComboLocalWatcher(dummy_client)
+    assert w._has_ui_cache() is False
+    w._save_ui_cache({
+        "quick": {"ok": True, "my": [{"name": "テスト", "src": "my"}], "myId": "M1", "myStamp": "S1"},
+        "config": {"aiModel": "sonnet"},
+    })
+    assert w._has_ui_cache() is True
+    html = w.render_local_window_html("SS_FAST_1", "sheet", 18766)
+    assert "window.__comboLocalBridge=" in html
+    assert '"myId":"M1"' in html
+    assert '"aiModel":"sonnet"' in html
+

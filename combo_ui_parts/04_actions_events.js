@@ -144,7 +144,7 @@
       finish(d.ok && (d.range || d.sheet) ? { range: String(d.range || "").trim(), sheet: String(d.sheet || "").trim() } : null);
     };
     window.addEventListener("message", onMsg);
-    var timer = setTimeout(function() { finish(null); }, 250);
+    var timer = setTimeout(function() { finish(null); }, 800);
     try { window.top.postMessage({ type: "GAS_COMBO_GET_SEL" }, "*"); } catch (e) { finish(null); }
   }
 
@@ -981,12 +981,269 @@
   if (els.btnLook) els.btnLook.addEventListener("click", function() { onLook(); });
   if (els.btnRefresh) els.btnRefresh.addEventListener("click", function() { onInit(true); });
 
+  // ブラウザから Sheets API で直接シートの表構造（見出し・明細・合計・列）を 0.2 秒で読み取り、GAS の comboLook 往復を省く
+  var _FOOTER_RE_JS = /^(合計|総計|小計|税込合計|税抜合計|消費税|外税|内税|税額|値引き?|割引|計|平均|最大値?|最小値?|件数|total|subtotal|tax|sum)/i;
+  function detectTableFromRowData(rowData) {
+    if (!Array.isArray(rowData) || !rowData.length) return null;
+    var disp = function(cell) {
+      if (!cell || typeof cell !== "object") return "";
+      if (typeof cell.formattedValue === "string") return cell.formattedValue.trim();
+      var ev = cell.effectiveValue || cell.userEnteredValue || {};
+      if (ev.stringValue !== undefined) return String(ev.stringValue).trim();
+      if (ev.numberValue !== undefined) return String(ev.numberValue);
+      if (ev.boolValue !== undefined) return String(ev.boolValue);
+      return "";
+    };
+    var isNumCell = function(cell) {
+      if (!cell || typeof cell !== "object") return false;
+      var ev = cell.effectiveValue || {};
+      if (typeof ev.numberValue !== "number") return false;
+      var nft = (((cell.effectiveFormat || {}).numberFormat || {}).type) || "";
+      return nft !== "DATE" && nft !== "TIME" && nft !== "DATE_TIME";
+    };
+    var maxScan = Math.min(rowData.length, 15);
+    var hRow = -1, c1 = -1, c2 = -1;
+    for (var r = 0; r < maxScan; r++) {
+      var vs = (rowData[r] && rowData[r].values) || [];
+      var strCnt = 0, fc = -1, lc = -1;
+      for (var c = 0; c < vs.length; c++) {
+        var t = disp(vs[c]);
+        if (t !== "") {
+          if (fc < 0) fc = c;
+          lc = c;
+          if (!isNumCell(vs[c])) strCnt++;
+        }
+      }
+      if (fc >= 0 && (lc - fc + 1) >= 2 && strCnt >= 2) {
+        hRow = r; c1 = fc; c2 = lc;
+        break;
+      }
+    }
+    if (hRow < 0) return null;
+    var lastDataR = hRow;
+    var totalR = null;
+    for (var dr = hRow + 1; dr < rowData.length; dr++) {
+      var dvs = (rowData[dr] && rowData[dr].values) || [];
+      var anyVal = false, firstTxt = "";
+      for (var dc = c1; dc <= c2; dc++) {
+        var dt = disp(dvs[dc]);
+        if (dt !== "") {
+          anyVal = true;
+          if (!firstTxt) firstTxt = dt;
+        }
+      }
+      if (!anyVal) {
+        if (dr > hRow + 1) break;
+        continue;
+      }
+      if (_FOOTER_RE_JS.test(firstTxt)) {
+        totalR = dr + 1;
+        break;
+      }
+      lastDataR = dr;
+    }
+    var hVals = (rowData[hRow] && rowData[hRow].values) || [];
+    var cols = [];
+    for (var cc = c1; cc <= c2; cc++) {
+      var nm = disp(hVals[cc]) || num0ToCol(cc);
+      var nCnt = 0, vCnt = 0;
+      for (var rr = hRow + 1; rr <= Math.min(lastDataR, hRow + 20); rr++) {
+        var rvs = (rowData[rr] && rowData[rr].values) || [];
+        if (disp(rvs[cc]) !== "") {
+          vCnt++;
+          if (isNumCell(rvs[cc])) nCnt++;
+        }
+      }
+      cols.push({ col: num0ToCol(cc), name: nm, number: vCnt > 0 && nCnt * 2 >= vCnt });
+    }
+    var titleA1 = "";
+    if (hRow > 0) {
+      for (var tr = 0; tr < hRow; tr++) {
+        var tvs = (rowData[tr] && rowData[tr].values) || [];
+        for (var tc = 0; tc < tvs.length; tc++) {
+          if (disp(tvs[tc]) !== "") { titleA1 = num0ToCol(tc) + (tr + 1); break; }
+        }
+        if (titleA1) break;
+      }
+    }
+    var out = {
+      header_row: hRow + 1,
+      first_col: num0ToCol(c1),
+      last_col: num0ToCol(c2),
+      data: lastDataR > hRow ? ((hRow + 2) + "-" + (lastDataR + 1)) : "",
+      total_row: totalR,
+      columns: cols
+    };
+    if (titleA1) out.title_a1 = titleA1;
+    return out;
+  }
+
+  function fetchFastSheetTable(ssId, sheetName, onDone) {
+    if (!ssId || !sheetName || !state.oauthToken || typeof fetch !== "function") { onDone(null); return; }
+    var qName = "'" + String(sheetName).replace(/'/g, "''") + "'!A1:Z60";
+    var url = "https://sheets.googleapis.com/v4/spreadsheets/" + encodeURIComponent(ssId) +
+      "?ranges=" + encodeURIComponent(qName) +
+      "&fields=sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)),data(rowData(values(formattedValue,effectiveValue,userEnteredValue,effectiveFormat(numberFormat(type))))))";
+    fetch(url, { method: "GET", cache: "no-store", headers: { "Authorization": "Bearer " + state.oauthToken } })
+      .then(function(r) { return r.ok ? r.json() : null; })
+      .catch(function() { return null; })
+      .then(function(js) {
+        var sh = js && js.sheets && js.sheets[0];
+        if (!sh) { onDone(null); return; }
+        var rd = (sh.data && sh.data[0] && sh.data[0].rowData) || [];
+        onDone({ table: detectTableFromRowData(rd), props: sh.properties || {} });
+      });
+  }
+
+  function applyLiveSelectionImmediate(live) {
+    if (!live || typeof live !== "object") return;
+    if (live.range) {
+      state.selection = String(live.range).toUpperCase();
+      state.scope = Planner.parseSelectionScope ? Planner.parseSelectionScope(state.selection) : {};
+      updateSelectionLabel();
+      updatePreview();
+    }
+    if (live.sheet) {
+      applyExtSheet(live.sheet);
+    }
+  }
+
+  function switchTargetInPlace(info) {
+    if (!info || !info.id) return;
+    var nextId = String(info.id).trim();
+    var nextKind = info.kind === "doc" ? "doc" : "sheet";
+    var nextSheet = String(info.sheet || "").trim();
+    var nextName = String(info.name || "").trim();
+    var nextRange = String(info.range || "").trim();
+    if (state.target && state.target.id === nextId && (state.target.kind || "sheet") === nextKind) {
+      if (nextName && !state.target.name) {
+        state.target.name = nextName;
+        els.targetNameLabel.textContent = nextName;
+      }
+      if (nextRange) applyLiveSelectionImmediate({ range: nextRange });
+      if (nextKind === "sheet" && nextSheet && applyExtSheet(nextSheet)) {
+        onLook(nextSheet, { silentSuccess: true, fast: true });
+      }
+      return;
+    }
+    if (typeof dropMacroPre === "function") dropMacroPre();
+    state.sheetSnapshot = {};
+    state.sheetIdMap = {};
+    state.sheetDimsMap = {};
+    state.directUndoStack = [];
+    state._userSelectedSheet = "";
+    state.lastServerSheet = "";
+    state.hasExtSheet = false;
+    state._pendingLookSheet = "";
+    state.table = null;
+    state.sheets = [];
+    state.curSheet = "";
+    state.selection = nextRange ? nextRange.toUpperCase() : "";
+    state.scope = (state.selection && Planner.parseSelectionScope) ? Planner.parseSelectionScope(state.selection) : {};
+    var nextUrl = nextKind === "doc"
+      ? ("https://docs.google.com/document/d/" + nextId + "/edit")
+      : ("https://docs.google.com/spreadsheets/d/" + nextId + "/edit");
+    state.target = { id: nextId, name: nextName, kind: nextKind, url: nextUrl, sheet: nextSheet };
+    els.targetNameLabel.textContent = nextName || (nextKind === "doc" ? "文書を読込中…" : "シートを読込中…");
+    updateAutoPanelMode();
+    syncSheetSelects();
+    updateSelectionLabel();
+    updatePreview();
+    if (typeof renderQuickCatBar === "function") renderQuickCatBar();
+    if (typeof renderQuickList === "function") renderQuickList();
+    if (nextSheet) applyExtSheet(nextSheet);
+
+    if (nextKind === "sheet" && state.oauthToken && typeof fetch === "function") {
+      var metaUrl = "https://sheets.googleapis.com/v4/spreadsheets/" + encodeURIComponent(nextId) +
+        "?fields=" + encodeURIComponent("properties.title,sheets.properties(sheetId,title,index,hidden,gridProperties(rowCount,columnCount))");
+      var fastStarted = false;
+      var fastGotTable = false;
+      var startFastTable = function(shName) {
+        if (!shName || fastStarted) return;
+        fastStarted = true;
+        fetchFastSheetTable(nextId, shName, function(fastRes) {
+          if (!state.target || state.target.id !== nextId) return;
+          if (fastRes && fastRes.table) {
+            fastGotTable = true;
+            applyServerState({
+              target: { id: nextId, name: state.target.name || nextName || "", kind: "sheet", url: nextUrl, sheet: shName },
+              table: fastRes.table
+            }, false, shName);
+          } else if (hasGasBridge()) {
+            callGas("comboLook", { targetId: nextId, sheet: shName, assumeActive: true, fast: true }, function(res) {
+              if (!res || res.ok === false || (state.target && state.target.id !== nextId)) return;
+              applyServerState(res, false, shName);
+            }, function() {});
+          }
+        });
+      };
+      if (nextSheet) startFastTable(nextSheet);
+      fetch(metaUrl, { method: "GET", cache: "no-store", headers: { "Authorization": "Bearer " + state.oauthToken } })
+        .then(function(r) { return r.ok ? r.json() : null; })
+        .catch(function() { return null; })
+        .then(function(js) {
+          if (!js || !Array.isArray(js.sheets) || !js.sheets.length || (state.target && state.target.id !== nextId)) return;
+          var props = js.sheets.map(function(s) { return (s && s.properties) || {}; })
+            .sort(function(a, b) { return (a.index || 0) - (b.index || 0); });
+          var names = props.map(function(p) { return String(p.title || ""); });
+          var first = props.filter(function(p) { return !p.hidden; })[0] || props[0];
+          var pick = (nextSheet && names.indexOf(nextSheet) >= 0) ? nextSheet : String(first.title || "");
+          var titleStr = String((js.properties && js.properties.title) || nextName || "");
+          var sInfos = props.map(function(p) {
+            var gp = p.gridProperties || {};
+            return { name: String(p.title || ""), sheetId: p.sheetId, rows: Number(gp.rowCount || 0), cols: Number(gp.columnCount || 0) };
+          });
+          applyServerState({
+            target: { id: nextId, name: titleStr, kind: "sheet", url: nextUrl, sheet: pick },
+            sheets: names,
+            sheetInfos: sInfos
+          }, true, pick);
+          if (!fastStarted || (pick && pick !== nextSheet)) {
+            fastStarted = false;
+            fastGotTable = false;
+            startFastTable(pick);
+          }
+        });
+      return;
+    }
+    if (hasGasBridge()) {
+      callGas("comboInit", {
+        targetId: nextId,
+        kind: nextKind,
+        sheet: nextSheet,
+        assumeActive: true,
+        includeQuick: false,
+        wantCodes: false,
+        includeLearned: false,
+        clientStamp: typeof quickClientStamp === "function" ? quickClientStamp() : ""
+      }, function(res) {
+        if (!res || res.ok === false || (state.target && state.target.id !== nextId)) return;
+        applyServerState(res, true, nextSheet);
+      }, function() {});
+    }
+  }
+
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("message", function(ev) {
       var d = ev && ev.data;
-      if (!d || d.type !== "GAS_COMBO_SHEET_PUSH" || !d.sheet) return;
-      if (applyExtSheet(d.sheet)) {
-        onLook(d.sheet, { silentSuccess: true, fast: true });
+      if (!d || typeof d !== "object") return;
+      if (d.type === "GAS_COMBO_SHEET_PUSH" && d.sheet) {
+        if (d.range) applyLiveSelectionImmediate({ range: d.range });
+        if (applyExtSheet(d.sheet)) {
+          onLook(d.sheet, { silentSuccess: true, fast: true });
+        }
+        return;
+      }
+      if (d.type === "GAS_COMBO_SEL_PUSH" && d.range) {
+        applyLiveSelectionImmediate({ range: d.range, sheet: d.sheet || "" });
+        return;
+      }
+      if (d.type === "GAS_COMBO_TARGET_PUSH" && d.id) {
+        if (d.reqId && ev.source) {
+          var tgtOrigin = (ev.origin && ev.origin !== "null") ? ev.origin : "*";
+          try { ev.source.postMessage({ type: "GAS_COMBO_TARGET_PUSH_ACK", reqId: d.reqId }, tgtOrigin); } catch (_eAck) {}
+        }
+        switchTargetInPlace(d);
       }
     });
   }

@@ -5388,8 +5388,8 @@ class GasClient(GasClientDiagMixin, GasClientRecipesMixin, GasClientUiMixin):
             return self._defer_deploy(sid, description, deployment_id)
         self._wait_pending_put(sid, force=True)
 
-        # 直前キャッシュ再利用判定（fast=True、または直前5秒以内に_content_cache更新がある場合）
-        use_c = bool(fast) or (sid in self._content_cache and (time.time() - self._content_cache[sid][0] < 5.0))
+        # 直前キャッシュ再利用判定（fast=True、または直前30秒以内に_content_cache更新がある場合）
+        use_c = bool(fast) or (sid in self._content_cache and (time.time() - self._content_cache[sid][0] < 30.0))
         head_content = self.get_content(sid, use_cache=use_c)
         has_runner = any(
             ("__gm_exec_" in f.get("source", "") or "__gm_run" in f.get("source", ""))
@@ -5554,8 +5554,11 @@ class GasClient(GasClientDiagMixin, GasClientRecipesMixin, GasClientUiMixin):
     def _deployed_same_content(self, sid, dep_id, fp):
         """入口 dep_id が中身 fp と同じ版を指していれば (版の番号, 番地) を返す。分からなければ None（＝版を作る）"""
         rec = self._cache_data.get("deploy_fp", {}).get(sid) or {}
-        if rec.get("dep") == dep_id and rec.get("fp") == fp and rec.get("ver"):
-            return rec["ver"], rec.get("url", "")
+        if rec.get("dep") == dep_id and rec.get("fp"):
+            if rec.get("fp") == fp and rec.get("ver"):
+                return rec["ver"], rec.get("url", "")
+            # 直前のデプロイ記録から中身が変わっていることが確実なら余計な API 往復を省く
+            return None
         try:
             for d in self.get_deployments(sid) or []:
                 if d.get("deploymentId") != dep_id:
@@ -6883,7 +6886,7 @@ class GasClient(GasClientDiagMixin, GasClientRecipesMixin, GasClientUiMixin):
                 "diff": st["diff"]
             }
 
-        current_content = self.get_content(sid, use_cache=False)
+        current_content = self.get_content(sid, use_cache=True)
         curr_files = current_content.get("files", [])
 
         ignore_dirs = {".git", "node_modules", "__pycache__", ".backups", ".pytest_cache"}

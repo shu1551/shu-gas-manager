@@ -372,11 +372,17 @@ def diagnose_browser_sync(port=MCP_SYNC_PORT, watch_port=18766, chrome_user_data
                         continue
                     ep = str(info.get("path") or "").strip()
                     norm_ep = ep.lower().rstrip("\\/")
-                    if (norm_ext_path and norm_ep == norm_ext_path) or ("ws_browser_ext" in norm_ep):
+                    d_reasons = list(info.get("disable_reasons") or [])
+                    same_path = bool(norm_ext_path and norm_ep == norm_ext_path)
+                    # 現行版が別パス（例: gas_combo_ext）で有効稼働済みなら、旧パスの無効化残骸は無害のため除外する
+                    if same_path or (
+                        "ws_browser_ext" in norm_ep
+                        and (not ext_registered or ext_disable_reasons or not d_reasons)
+                    ):
                         duplicate_ids.append({
                             "id": eid,
                             "path": ep,
-                            "disable_reasons": list(info.get("disable_reasons") or []),
+                            "disable_reasons": d_reasons,
                         })
             except Exception:
                 pass
