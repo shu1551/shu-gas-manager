@@ -457,6 +457,17 @@ def analyze_from_look_res(res, max_items=3):
     if m:
         start_c = _col_num(m.group(1))
         start_r = int(m.group(2))
+    # 表の一部だけを読んだとき（range で絞った look）は、読んでいない行が空に見えて「空行」などの偽の気づきが出る（12/4）。表全体を読んだときだけ見る
+    me = re.search(r"([A-Za-z]+)(\d+)$", rng)
+    md = re.fullmatch(r"(\d+)-(\d+)", str(tb.get("data") or ""))
+    if me and md:
+        end_c, end_r = _col_num(me.group(1)), int(me.group(2))
+        try:
+            fc, lc = _col_num(tb.get("first_col") or "A"), _col_num(tb.get("last_col") or me.group(1))
+        except Exception:
+            fc, lc = start_c, end_c
+        if start_r > int(tb.get("header_row") or 1) or end_r < int(md.group(2)) or start_c > fc or end_c < lc:
+            return []
     if start_r == 1 and start_c == 1:
         v_grid = vals
         f_grid = res.get("formulas") or []

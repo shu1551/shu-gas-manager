@@ -953,6 +953,8 @@
         valuesWritten: valuesDirty,
         loads: loads,
         logs: logs.slice(0, 50),
+        toasts: toasts.slice(0, 10),
+        retText: (ret !== undefined && ret !== null && ret !== "") ? String(ret).slice(0, 300) : "",
         ret: test ? ret : undefined
       };
     }

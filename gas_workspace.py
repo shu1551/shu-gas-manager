@@ -786,6 +786,7 @@ class WorkspaceManager:
             self._switch_sheet(target, sheet)
             tim.lap("シート")
             if not str(target or "").startswith("new:"):
+                self._start_script_pre(ops)          # script の速い道: 今のシートの中身を「前」の読みと同時に読む
                 self._prime_before()                 # 前→後の「前」を撃つ直前に取る
                 tim.lap("前の写し")
             if ask and not (ops if isinstance(ops, (list, dict)) else str(ops or "").strip()):
@@ -840,6 +841,24 @@ class WorkspaceManager:
             return r1, c1, r2, c2
         except Exception:
             return None
+
+    def _start_script_pre(self, ops):
+        self._script_pre = None
+        if os.environ.get("WS_NO_DIRECT"):
+            return
+        try:
+            p = self.parse_ops(ops)
+            if not (len(p) == 1 and isinstance(p[0], dict) and p[0].get("shelf") == "script"):
+                return
+            st = self._load()
+            tgt = st.get("target") or {}
+            sheet = p[0].get("sheet") or tgt.get("sheet")
+            if st.get("direct_off") or tgt.get("kind") != "sheet" or not tgt.get("id") or not sheet:
+                return
+            import gas_ws_direct
+            self._script_pre = gas_ws_direct.prefetch_script_pre(self, st, tgt["id"], sheet)
+        except Exception:
+            self._script_pre = None
 
     def _prime_before(self):
         """撃つ直前に、今の相手のシートの A1:Z60 を読んで前→後の「前」にする（Excel マネージャーの seiri が

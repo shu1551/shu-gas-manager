@@ -321,3 +321,59 @@ def test_direct_promoted_shelves_sheet_checkbox_validation_banding():
         {"userEnteredValue": {"boolValue": False}},
     ]
     assert "INVERT（2 件）" in chg_inv[0]
+
+
+def test_script_fast_path_runs_on_the_stand_in_and_falls_back(monkeypatch):
+    """script の速い道（12/4）: 代わりで走る本文は 1 回の batchUpdate で撃って控えを残す。走らない・消す本文は何も書かずにエンジンへ"""
+    import shutil
+    import pytest
+    if not shutil.which("node"):
+        pytest.skip("node が無い")
+    mgr = _DummyMgr()
+    runner = D.DirectRunner(mgr)
+    snap_json = _sample_snapshot_json()
+    snap_json["sheets"][0]["properties"]["gridProperties"].update(rowCount=100, columnCount=26)
+    posted = []
+
+    class _Resp:
+        def __init__(self, payload):
+            self.status_code, self._payload, self.text = 200, payload, json.dumps(payload)
+
+        def json(self):
+            return self._payload
+
+    class _Sess:
+        def request(self, method, url, headers=None, params=None, json=None, timeout=30):
+            if method == "GET":
+                return _Resp(snap_json)
+            posted.append(json)
+            return _Resp({"replies": []})
+
+    mgr.client = type("C", (), {"session": _Sess()})()
+    monkeypatch.setattr(runner, "_fp_later", lambda *a, **k: None)
+    st = mgr._load()
+    tgt = {"id": "SS_TEST_1", "name": "売上表", "kind": "sheet", "sheet": "売上"}
+    code = 'sheet.getRange("A1:C1").setBackground("#ffff00").setFontWeight("bold"); return sheet.getLastRow() + " 行";'
+    res = runner.try_do(st, tgt, [{"shelf": "script", "code": code}])
+    assert res and res["ok"] and res["direct"] and res.get("script_fast")
+    assert res["changed"] == ["A1:C1"]
+    assert any("script の返り値: 5 行" in n for n in res["notes"])
+    assert len(posted) == 1 and "repeatCell" in posted[0]["requests"][0]
+    led = st["direct_ledger"][-1]
+    assert led["undo"] and led["touched"] == [("売上", 1, 1, 1, 3)]
+    # 時刻・ほかのシート・消す手は書かずにエンジンへ
+    for bad in ['sheet.getRange("A2").setValue(new Date());',
+                'ss.getSheetByName("他").getRange("A1").setValue(1);',
+                'sheet.getRange("A2:C5").clearContent();']:
+        assert runner.try_do(st, tgt, [{"shelf": "script", "code": bad}]) is None
+    assert len(posted) == 1
+
+
+def test_look_insights_skip_partial_range():
+    """range で表の一部だけを読んだ look に、読んでいない行を「空行」と言わない（12/4）"""
+    import gas_ws_insights as I
+    tb = {"header_row": 1, "first_col": "A", "last_col": "B", "data": "2-9",
+          "columns": [{"col": "A", "name": "品名"}, {"col": "B", "name": "単価", "number": True}]}
+    vals = [["品名", "単価"]] + [[f"品{i}", i] for i in range(1, 4)]
+    res = {"ok": True, "target": {"kind": "sheet"}, "table": tb, "values": vals, "range": "A1:B4"}
+    assert not any("空行" in x for x in I.analyze_from_look_res(res))

@@ -13,6 +13,7 @@ gas_ws_direct.py - ws_do の直接の道（エンジンの往復を省いて She
 import copy
 import hashlib
 import json
+import os
 import re
 import unicodedata
 import threading
@@ -125,6 +126,79 @@ BORDER_COLOR = {"red": _BC255[0] / 255, "green": _BC255[1] / 255, "blue": _BC255
 COLOR_MAP = dict(_SHARED_DEFS["color_map"])
 NONE_WORDS = set(_SHARED_DEFS["none_words"])
 ERR_LABEL = dict(_SHARED_DEFS["err_label"])
+
+
+# ---- script の速い道（12/4）: AI が書いた GAS のコードを PC の node で SpreadsheetApp の代わりの上で走らせ、
+# 書く分を 1 回の batchUpdate で撃つ。代わりは GASコンボの操作窓でマイマクロを走らせている物（05a_mymacro_runner.js）と同じ。
+# 代わりが知らない命令・他のシートを読む・時刻を使う などは何も書かずに今のエンジンの道（ws_shelves/script.gs）へ回す。
+# 消す・外に届く手（エンジンが止める・承認を求める物）は、ここでは走らせずにエンジンの道で確かめる。
+_SCRIPT_DENY = re.compile(r"\b(DriveApp|DocumentApp|GmailApp|MailApp|UrlFetchApp|PropertiesService|CacheService|ScriptApp|CalendarApp|FormApp|SlidesApp|LockService|ContentService|HtmlService|Session|Sheets|eval|Function|setTimeout|globalThis|constructor|__proto__|Reflect|Proxy|import|require|XmlService|Jdbc|Maps|LanguageApp|CardService|AdminDirectory|BigQuery)\b|SpreadsheetApp\s*\.\s*(open|create)\w*|\.\s*(addEditor|addViewer|removeEditor|removeViewer|setSharing|makeCopy)\s*\(")
+_SCRIPT_DELETE = re.compile(r"\.\s*(delete\w*|clear\w*|remove\w*)\s*\(")
+_RUNNER_JS = Path(__file__).resolve().parent / "combo_ui_parts" / "05a_mymacro_runner.js"
+_CORE = {}
+
+
+def _script_core():
+    """代わり（comboMacroRunnerCore）を node で動かす入口のファイルと、先読みの fields を返す（中身が変わるまで作り直さない）"""
+    import tempfile
+    src = _RUNNER_JS.read_text(encoding="utf-8")
+    key = hashlib.sha1(src.encode("utf-8")).hexdigest()[:12]
+    if _CORE.get("key") == key:
+        return _CORE["path"], _CORE["fields"]
+    a = src.index("function comboMacroRunnerCore() {")
+    end_mark = "return { run: run, FIELDS: FIELDS };"
+    b = src.index("}", src.index(end_mark, a) + len(end_mark)) + 1
+    core = src[a:b]
+    m = re.search(r"var FIELDS = ((?:\s*\+?\s*\"[^\"]*\")+);", core)
+    if not m:
+        raise Skip("代わりの fields が読めない")
+    fields = "".join(re.findall(r"\"([^\"]*)\"", m.group(1)))
+    boot = (core + "\n"
+            "var core = comboMacroRunnerCore(), buf = [];\n"
+            "process.stdin.on('data', function (c) { buf.push(c); }).on('end', function () {\n"
+            "  var job = JSON.parse(Buffer.concat(buf).toString('utf8')), out;\n"
+            "  var io = { http: function () { throw new Error('この道では今のシートしか読まない'); } };\n"
+            "  try { out = core.run(job, io); } catch (e) { out = { kind: 'fallback', reason: '走り手の失敗: ' + ((e && e.message) || e) }; }\n"
+            "  process.stdout.write(JSON.stringify(out));\n"
+            "});\n")
+    path = Path(tempfile.gettempdir()) / f"gas_ws_script_core_{key}.js"
+    if not path.exists():
+        path.write_text(boot, encoding="utf-8")
+    _CORE.update(key=key, path=path, fields=fields)
+    return path, fields
+
+
+def prefetch_script_pre(mgr, st, sid, sheet):
+    """script の速い道の読み（今のシートの中身）を、前→後の「前」の読みと同時に走らせる"""
+    runner = DirectRunner(mgr)
+    runner._token(st)
+    _, fields = _script_core()
+    box = {"sid": sid, "sheet": sheet}
+
+    def go():
+        try:
+            box["json"] = runner._call(st, "GET", SHEETS + sid, params=[("ranges", q(sheet)), ("fields", fields)])
+        except Exception as e:
+            box["err"] = e
+    box["th"] = threading.Thread(target=go, daemon=True)
+    box["th"].start()
+    return box
+
+
+def run_script_core(job, timeout=20):
+    """代わりの上で 1 回走らせる（常駐させない。node の起き上がりは 0.1 秒ほど）"""
+    import shutil
+    import subprocess
+    node = shutil.which("node")
+    if not node:
+        raise Skip("node が無い")
+    path, _ = _script_core()
+    kw = {"creationflags": 0x08000000} if os.name == "nt" else {}
+    p = subprocess.run([node, str(path)], input=json.dumps(job, ensure_ascii=False).encode("utf-8"),
+                       capture_output=True, timeout=timeout, **kw)
+    if p.returncode != 0:
+        raise Skip("代わりが落ちた: " + p.stderr.decode("utf-8", "replace")[:150])
+    return json.loads(p.stdout.decode("utf-8"))
 
 
 class Skip(Exception):
@@ -1763,6 +1837,8 @@ class DirectRunner:
         self._fix_note = ""
         if st.get("direct_off") or tgt.get("kind") != "sheet" or not tgt.get("id") or tgt.get("new"):
             return None
+        if ops and len(ops) == 1 and ops[0].get("shelf") == "script":
+            return self._try_script(st, tgt, ops[0], tim)
         if not ops or any(o.get("shelf") not in DIRECT_SHELVES for o in ops):
             return None
         if any(o.get("shelf") == "write" for o in ops) and len(ops) > 1:
@@ -1990,6 +2066,114 @@ class DirectRunner:
             "verify": verify,
             **({"cols_shifted": True} if shaped else {}),
         }
+
+    # ------------------------------------------------------------ script の速い道
+    def _try_script(self, st, tgt, op, tim=None):
+        """AI が書いた GAS のコードを代わりの上で走らせ、書く分を 1 回で撃つ。乗らなければ None（エンジンの道へ。まだ何も書いていない）"""
+        code = str(op.get("code") or "")
+        if not code.strip():
+            return None
+        if _SCRIPT_DENY.search(code) or _SCRIPT_DELETE.search(code):
+            st["direct_last_skip"] = "script: 消す・外に届く手はエンジンの道で確かめる"
+            return None
+        tc = self.mgr._cached_table(st, tgt) or {}
+        shs = [s for s in (op.get("sheets") or []) if s]
+        sheet = op.get("sheet") or (shs[0] if shs else "") or tgt.get("sheet") or tc.get("sheet") or ""
+        if not sheet or any(s != sheet for s in shs):
+            st["direct_last_skip"] = "script: 複数のシート"
+            return None
+        try:
+            _, fields = _script_core()
+            pre, box = None, getattr(self.mgr, "_script_pre", None)
+            self.mgr._script_pre = None
+            if box and box.get("sid") == tgt["id"] and box.get("sheet") == sheet:
+                box["th"].join(30)
+                pre = box.get("json")
+            if pre is None:
+                pre = self._call(st, "GET", SHEETS + tgt["id"], params=[("ranges", q(sheet)), ("fields", fields)])
+            if tim:
+                tim.lap("直接:読む")
+            job = {"src": 'function __ws_script__() {\n"use strict";\nvar ss = SpreadsheetApp.getActive();\nvar sheet = ss.getActiveSheet();\n'
+                          + code + "\n}",
+                   "name": "__ws_script__", "ssId": tgt["id"], "sheetName": sheet, "selection": "", "pre": pre}
+            out = run_script_core(job)
+            if tim:
+                tim.lap("直接:代わりで走らせる")
+            if not isinstance(out, dict) or out.get("kind") != "done":
+                raise Skip("script: " + str((out or {}).get("reason") or "代わりで走らない"))
+            reqs = out.get("requests") or []
+            if reqs:
+                self._call(st, "POST", SHEETS + tgt["id"] + ":batchUpdate", json={"requests": reqs})
+            if tim:
+                tim.lap("直接:撃つ")
+        except (Skip, DirectError) as e:
+            st["direct_last_skip"] = str(e)[:200]
+            return None
+        except Exception as e:
+            st["direct_last_skip"] = f"script: {type(e).__name__}: {e}"[:200]
+            return None
+        # ここから先は書いた後。失敗してもエンジンの道へは回さない（二重に書かない）
+        out_t = {k: tgt[k] for k in ("id", "name", "kind", "url") if tgt.get(k)}
+        out_t["sheet"] = sheet
+        notes = []
+        if out.get("retText"):
+            notes.append("script の返り値: " + out["retText"])
+        if out.get("toasts"):
+            notes.append("script の知らせ: " + " / ".join(out["toasts"])[:300])
+        if out.get("logs"):
+            notes.append("script のログ: " + " / ".join(out["logs"][:10])[:300])
+        if not reqs:
+            notes.append("書き換える所はありませんでした（何も書いていません）")
+            return {"ok": True, "target": out_t, "changed": [], "notes": notes, "remaining": [], "backup": 0, "direct": True, "script_fast": True}
+        sid_of = {}
+        for shj in pre.get("sheets") or []:
+            pr = shj.get("properties") or {}
+            sid_of[pr.get("sheetId")] = pr.get("title")
+        touched, whole = [], False
+        for rq in reqs:
+            body = next(iter(rq.values())) if isinstance(rq, dict) and rq else {}
+            g = body.get("range") if isinstance(body, dict) else None
+            if isinstance(g, dict) and "startRowIndex" in g and "startColumnIndex" in g:
+                shn = sid_of.get(g.get("sheetId", 0), sheet)
+                touched.append((shn, g["startRowIndex"] + 1, g["startColumnIndex"] + 1,
+                                g.get("endRowIndex", g["startRowIndex"] + 1), g.get("endColumnIndex", g["startColumnIndex"] + 1)))
+            else:
+                whole = True
+        touched = sorted(set(touched))
+        if whole:
+            touched.append((sheet, 0, 0, 0, 0))
+        after_ranges = sorted({f"{q(s)}!{a1(r1, c1, r2, c2)}" for s, r1, c1, r2, c2 in touched if r1} | ({f"{q(sheet)}!A1:Z60"} if whole else set()))
+        led = st.setdefault("direct_ledger", [])
+        n = (max([x["n"] for x in led], default=0) + 1)
+        wrote = bool(out.get("valuesWritten"))
+        fp = None
+        if wrote:      # 値を書いたときは読み直して、新しいエラーを返事に入れる
+            try:
+                after = self._get(st, tgt["id"], after_ranges)
+                fp = self._fp(after, touched)
+                try:
+                    e0 = self._errors(Snapshot(pre), touched)
+                except Exception:
+                    e0 = {}
+                news = [f"{k} {v}" for k, v in self._errors(after, touched).items() if k not in e0]
+                if news:
+                    notes.append("新しいエラー: " + "・".join(news[:5]) + (f" ほか {len(news) - 5} 件" if len(news) > 5 else ""))
+                if tim:
+                    tim.lap("直接:読み直す")
+            except Exception as e:
+                notes.append(f"書いた後の読み直しに失敗しました（{type(e).__name__}）。戻すときは人の手直しを確かめられないので ok=True が要ります")
+        else:
+            fp = "pending"
+            self._fp_later(n, st["direct_token"]["token"], tgt["id"], after_ranges, touched)
+        changed = list(out.get("changed") or [])
+        led.append({"n": n, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ts": time.time(), "id": tgt["id"], "name": tgt.get("name", ""),
+                    "sheet": sheet, "what": ("script: " + (op.get("why") or " ／ ".join(changed)))[:120], "undo": out.get("undo") or [],
+                    "touched": touched, "fp": fp, "ranges": after_ranges, "shape": wrote})
+        del led[:-LEDGER_KEEP]
+        if wrote:
+            st.pop("table_cache", None)
+        return {"ok": True, "target": out_t, "changed": changed, "notes": notes, "remaining": [], "backup": f"D{n}",
+                "direct": True, "script_fast": True, "insights": [], "diff_cells": [], "verify": {"ok": True, "checks": [], "mismatch": []}}
 
     # ------------------------------------------------------------ 裏の指紋
     def _fp_later(self, n, token, sid, ranges, touched):
