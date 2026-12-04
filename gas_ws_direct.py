@@ -168,69 +168,8 @@ def _script_core():
     return path, fields
 
 
-RECENT_LOOK_TTL = 12.0          # ws_look 直後の ws_do で同じシートの読み直しを省く秒数
-_RECENT_SHEET_CACHE = {}        # (sid, sheet) -> {"ts": float, "resp": dict, "tb": dict|None, "max_r": int, "max_c": int, "whole": bool}
-_RECENT_CACHE_LOCK = threading.Lock()
-
-
-def _can_use_recent_cache(mgr):
-    if os.environ.get("WS_FAST_LOOK_CACHE") == "1":
-        return True
-    if os.environ.get("WS_FAST_LOOK_CACHE") == "0" or os.environ.get("PYTEST_CURRENT_TEST"):
-        return False
-    sess = getattr(getattr(mgr, "client", None), "session", None)
-    return isinstance(sess, requests.Session)
-
-
-def invalidate_recent_sheet_cache(sid=None):
-    with _RECENT_CACHE_LOCK:
-        if sid is None:
-            _RECENT_SHEET_CACHE.clear()
-        else:
-            for k in [k for k in _RECENT_SHEET_CACHE if k[0] == sid]:
-                _RECENT_SHEET_CACHE.pop(k, None)
-
-
-def put_recent_sheet_cache(mgr, sid, sheet, resp, tb=None, max_r=60, max_c=26, whole=False):
-    if not sid or not sheet or not isinstance(resp, dict) or not _can_use_recent_cache(mgr):
-        return
-    with _RECENT_CACHE_LOCK:
-        _RECENT_SHEET_CACHE[(sid, sheet)] = {
-            "ts": time.time(),
-            "resp": copy.deepcopy(resp),
-            "tb": copy.deepcopy(tb) if tb else None,
-            "max_r": int(max_r),
-            "max_c": int(max_c),
-            "whole": bool(whole),
-        }
-        if len(_RECENT_SHEET_CACHE) > 12:
-            oldest = sorted(_RECENT_SHEET_CACHE.items(), key=lambda kv: kv[1]["ts"])[:-12]
-            for k, _ in oldest:
-                _RECENT_SHEET_CACHE.pop(k, None)
-
-
-def get_recent_sheet_cache(mgr, sid, sheet, require_whole=False):
-    if not sid or not sheet or not _can_use_recent_cache(mgr):
-        return None
-    with _RECENT_CACHE_LOCK:
-        ent = _RECENT_SHEET_CACHE.get((sid, sheet))
-        if not ent:
-            return None
-        if time.time() - ent["ts"] > RECENT_LOOK_TTL:
-            _RECENT_SHEET_CACHE.pop((sid, sheet), None)
-            return None
-        if require_whole and not ent.get("whole"):
-            return None
-        return copy.deepcopy(ent)
-
-
 def prefetch_script_pre(mgr, st, sid, sheet):
-    """script の速い道の読み（今のシートの中身）を走らせる。直前の ws_look の控えがあれば通信せずそれを使う"""
-    hit = get_recent_sheet_cache(mgr, sid, sheet, require_whole=True)
-    if hit and isinstance(hit.get("resp"), dict):
-        th_noop = threading.Thread(target=lambda: None, daemon=True)
-        th_noop.start()
-        return {"sid": sid, "sheet": sheet, "json": hit["resp"], "th": th_noop, "from_cache": True}
+    """script の速い道の読み（今のシートの中身）を、前→後の「前」の読みと同時に走らせる"""
     runner = DirectRunner(mgr)
     runner._token(st)
     _script_core()
@@ -461,7 +400,6 @@ class DirectRunner:
         sess = self.mgr.client.session
         if method != "GET":
             self.mgr._diag_pref = None   # 書いたら、まとめ読みした健診の材料も古い
-            invalidate_recent_sheet_cache()
         memo = getattr(self.mgr, "_look_memo", None)
         if method != "GET" and isinstance(memo, dict):
             memo.clear()      # 書いたら、覚えた表の読みは古い
@@ -542,26 +480,6 @@ class DirectRunner:
                     break
             if ok_all:
                 return lf[2]["snap"]
-        rc = get_recent_sheet_cache(self.mgr, tgt.get("id"), sheet) if allow_light else None
-        if rc and isinstance(rc.get("resp"), dict):
-            lim_r, lim_c = int(rc.get("max_r") or 60), int(rc.get("max_c") or 26)
-            is_whole = bool(rc.get("whole"))
-            ok_rc = True
-            for rg in ranges:
-                m = re.fullmatch(r"(?:'((?:[^']|'')*)'|([^!]+))!(.+)", rg)
-                if not m or (m.group(1) or m.group(2)).replace("''", "'") != sheet:
-                    ok_rc = False
-                    break
-                try:
-                    r1, c1, r2, c2 = parse_a1(m.group(3))
-                except Exception:
-                    ok_rc = False
-                    break
-                if not is_whole and (r2 > lim_r or c2 > lim_c):
-                    ok_rc = False
-                    break
-            if ok_rc:
-                return Snapshot(rc["resp"])
         return self._get(st, tgt["id"], ranges)
 
     # ------------------------------------------------------------ 場所を決める
@@ -2517,11 +2435,6 @@ class DirectRunner:
             tb = _find_table_direct(row_data, merges=d_sh.get("merges") or [])
             if tb:
                 out["table"] = tb
-            whole_loaded = (grid_r <= max_r and grid_c <= max_c and not grid_data.get("startRow") and not grid_data.get("startColumn"))
-            put_recent_sheet_cache(
-                self.mgr, sid, sh_name, detail_resp, tb=tb,
-                max_r=max_r, max_c=max_c, whole=whole_loaded,
-            )
             side = _build_side_direct(meta_resp, sh_meta, grid_data)
             if side:
                 out["side"] = side
@@ -3059,16 +2972,6 @@ def fetch_sheet_snapshot_light(mgr, st, sid, sheet_name, range_str="A1:Z60"):
     """気づき分析・確認用に 1 シートの値・数式・表構造を軽量（1 リクエスト）で取得する。"""
     if not sid or not sheet_name or st.get("direct_off"):
         return None
-    if range_str == "A1:Z60":
-        rc = get_recent_sheet_cache(mgr, sid, sheet_name)
-        if rc and isinstance(rc.get("resp"), dict) and (rc.get("whole") or (rc.get("max_r", 0) >= 60 and rc.get("max_c", 0) >= 26)):
-            tb_rc = rc.get("tb")
-            if not tb_rc:
-                d_sh0 = (rc["resp"].get("sheets") or [{}])[0]
-                rd0 = ((d_sh0.get("data") or [{}])[0]).get("rowData") or []
-                tb_rc = _find_table_direct(rd0, merges=d_sh0.get("merges") or [])
-            if tb_rc:
-                return {"snap": Snapshot(rc["resp"]), "table": tb_rc, "sheet": sheet_name}
     try:
         runner = DirectRunner(mgr)
         fields = _FULL_FIELDS     # 直の道の撃つ前の読みと同じ欄（撃つ前にもう一度読まずに使い回す）

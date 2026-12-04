@@ -405,12 +405,6 @@ class WorkspaceManager:
     def _post(self, body, timeout=90):
         if isinstance(getattr(self, "_look_memo", None), dict):
             self._look_memo.clear()      # エンジンが書くかもしれないので、覚えた表の読みは捨てる
-        if str((body or {}).get("action") or "") not in ("token", "look", "list", "find", "ping", "render", "props"):
-            try:
-                import gas_ws_direct
-                gas_ws_direct.invalidate_recent_sheet_cache()
-            except Exception:
-                pass
         tim = self._tim
         if getattr(self, "lane", "") and "lane" not in body:
             body = dict(body, lane=self.lane)       # 並べて回すとき（試験用のエンジンだけが読む）

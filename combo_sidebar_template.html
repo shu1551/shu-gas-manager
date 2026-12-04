@@ -4098,7 +4098,7 @@
 
   // ブラウザから Sheets API で直接シートの表構造（見出し・明細・合計・列）を 0.2 秒で読み取り、GAS の comboLook 往復を省く
   var _FOOTER_RE_JS = /^(合計|総計|小計|税込合計|税抜合計|消費税|外税|内税|税額|値引き?|割引|計|平均|最大値?|最小値?|件数|total|subtotal|tax|sum)/i;
-  function detectTableFromRowData(rowData) {
+  function detectTableFromRowData(rowData, sheetRows) {
     if (!Array.isArray(rowData) || !rowData.length) return null;
     var disp = function(cell) {
       if (!cell || typeof cell !== "object") return "";
@@ -4137,6 +4137,8 @@
     if (hRow < 0) return null;
     var lastDataR = hRow;
     var totalR = null;
+    var ended = false;
+    var firsts = [];
     for (var dr = hRow + 1; dr < rowData.length; dr++) {
       var dvs = (rowData[dr] && rowData[dr].values) || [];
       var anyVal = false, firstTxt = "";
@@ -4148,14 +4150,18 @@
         }
       }
       if (!anyVal) {
-        if (dr > hRow + 1) break;
+        if (dr > hRow + 1) { ended = true; break; }
         continue;
       }
-      if (_FOOTER_RE_JS.test(firstTxt)) {
-        totalR = dr + 1;
-        break;
-      }
+      firsts[dr] = firstTxt;
       lastDataR = dr;
+    }
+    // 読んだ 60 行の端まで続く表は、先があるかもしれない＝使わない
+    if (!ended && rowData.length >= 60 && !(sheetRows && sheetRows <= rowData.length)) return null;
+    // 合計らしい行は下の端からだけ外す（途中の「計測器」「平均台」は明細）
+    while (lastDataR > hRow && (firsts[lastDataR] === undefined || _FOOTER_RE_JS.test(firsts[lastDataR]))) {
+      if (firsts[lastDataR] !== undefined) totalR = lastDataR + 1;
+      lastDataR--;
     }
     var hVals = (rowData[hRow] && rowData[hRow].values) || [];
     var cols = [];
@@ -4206,7 +4212,11 @@
         var sh = js && js.sheets && js.sheets[0];
         if (!sh) { onDone(null); return; }
         var rd = (sh.data && sh.data[0] && sh.data[0].rowData) || [];
-        onDone({ table: detectTableFromRowData(rd), props: sh.properties || {} });
+        var gp = (sh.properties && sh.properties.gridProperties) || {};
+        var tbl = detectTableFromRowData(rd, Number(gp.rowCount || 0));
+        // Z 列まで埋まっていて右にまだ列があるときも、切れているかもしれないので GAS の読みへ回す
+        if (tbl && tbl.last_col === "Z" && Number(gp.columnCount || 0) > 26) tbl = null;
+        onDone({ table: tbl, props: sh.properties || {} });
       });
   }
 

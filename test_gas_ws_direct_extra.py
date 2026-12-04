@@ -2,6 +2,8 @@
 """Phase 3: Sheets API 直結拡大棚 (format.negred / font.unify / clear.values / clear.format / sort / rows.insert / cols.insert / cf.clear) の単体テスト。"""
 
 import json
+
+import pytest
 import subprocess
 from pathlib import Path
 
@@ -420,44 +422,31 @@ def test_batch_update_inline_after_skips_second_get(monkeypatch):
     assert getattr(mgr, "_after_light", None) is not None
 
 
-def test_recent_look_cache_skips_before_get_and_invalidates_on_write(monkeypatch):
-    """ws_look 直後のキャッシュが有効な間は撃つ前の GET を省き、書き込みが走ると破棄される"""
-    monkeypatch.setenv("WS_FAST_LOOK_CACHE", "1")
-    D.invalidate_recent_sheet_cache()
+def test_before_is_read_fresh_every_call():
+    """前の呼び出しの読みは使い回さない（間に人が手で直した値を、撃つ前の読みと「戻す」に必ず入れる）"""
     mgr = _DummyMgr()
     runner = D.DirectRunner(mgr)
     snap_json = _sample_snapshot_json()
-    snap_json["sheets"][0]["properties"]["gridProperties"].update(rowCount=100, columnCount=26)
-    D.put_recent_sheet_cache(mgr, "SS_CACHE_1", "売上", snap_json, tb=mgr._cached_table({}, {})["table"], max_r=60, max_c=26, whole=True)
     calls = []
 
     class _Resp:
-        def __init__(self, payload):
-            self.status_code, self._payload, self.text = 200, payload, json.dumps(payload)
+        status_code, text = 200, json.dumps(snap_json)
 
         def json(self):
-            return self._payload
+            return snap_json
 
     class _Sess:
         def request(self, method, url, headers=None, params=None, json=None, timeout=30):
             calls.append(method)
-            if method == "GET":
-                return _Resp(snap_json)
-            return _Resp({"replies": [], "updatedSpreadsheet": snap_json})
+            return _Resp()
 
     mgr.client = type("C", (), {"session": _Sess()})()
     st = mgr._load()
-    tgt = {"id": "SS_CACHE_1", "name": "売上表", "kind": "sheet", "sheet": "売上"}
-
-    # prefetch_script_pre も _before もキャッシュに当たり、通信は POST 1 回のみになる
-    box = D.prefetch_script_pre(mgr, st, "SS_CACHE_1", "売上")
-    assert box.get("from_cache") is True
-    mgr._script_pre = box
-    res = runner.try_do(st, tgt, [{"shelf": "script", "code": 'sheet.getRange("A1:C1").setBackground("#ffff00");'}])
-    assert res and res["ok"]
-    assert calls == ["POST"]
-    # POST によりキャッシュは破棄済み
-    assert D.get_recent_sheet_cache(mgr, "SS_CACHE_1", "売上") is None
+    tgt = {"id": "SS_FRESH_1", "name": "売上表", "kind": "sheet", "sheet": "売上"}
+    runner._token(st)
+    runner._before(st, tgt, "売上", ["'売上'!A1:C3"])
+    runner._before(st, tgt, "売上", ["'売上'!A1:C3"])
+    assert calls == ["GET", "GET"]
 
 
 def test_large_sheet_partial_range_macro_and_switch_target():
@@ -577,7 +566,7 @@ def test_local_window_ui_cache_gate_and_embed(tmp_path, monkeypatch):
     import gas_ws_combo as gwc
     monkeypatch.setattr(gwc.ComboLocalWatcher, "UI_CACHE_PATH", tmp_path / ".combo_ui_cache.json")
     dummy_client = type("DC", (), {"session": None})()
-    w = gwc.ComboLocalWatcher(dummy_client)
+    w = gwc.ComboLocalWatcher("", client=dummy_client)
     assert w._has_ui_cache() is False
     w._save_ui_cache({
         "quick": {"ok": True, "my": [{"name": "テスト", "src": "my"}], "myId": "M1", "myStamp": "S1"},
@@ -589,3 +578,48 @@ def test_local_window_ui_cache_gate_and_embed(tmp_path, monkeypatch):
     assert '"myId":"M1"' in html
     assert '"aiModel":"sonnet"' in html
 
+
+
+@pytest.mark.parametrize("fn,reply,reruns", [
+    ("comboUndo", TimeoutError("35s"), False),
+    ("comboRunOps", {"status_code": 500, "text": "error"}, False),
+    ("comboUndo", {"status_code": 200, "data": {"rpcOk": True, "result": None}}, False),
+    ("comboRunOps", {"status_code": 200, "text": "Script function not found: doPost"}, True),
+    ("comboLook", TimeoutError("35s"), True),
+])
+def test_local_rpc_never_runs_a_write_twice(monkeypatch, fn, reply, reruns):
+    """doPost に届いたかもしれない書き込みは、別の道で撃ち直さない"""
+    import gas_ws_combo as gwc
+    ran = []
+
+    class _C:
+        session = None
+
+        def call_webapp(self, *a, **k):
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        def run_function(self, sid, name, params):
+            ran.append(name)
+            return {"ok": True, "result": {"ok": True}}
+
+    monkeypatch.setattr(gwc, "_load_combo_state", lambda: ({"addon_webapp_dep": "D", "addon_sid": "S"}, None))
+    gwc.ComboLocalWatcher("", client=_C()).handle_local_rpc({"fnName": fn, "arg": {}})
+    assert ran == ([fn] if reruns else [])
+
+
+def test_browser_table_detect_keeps_data_rows_and_rejects_truncated():
+    """合計らしい名前の明細で表を切らない。読んだ範囲の端まで続く表は使わない（GAS の読みへ回す）"""
+    src = (HERE / "combo_ui_parts" / "04_actions_events.js").read_text(encoding="utf-8")
+    js = src[src.index("var _FOOTER_RE_JS"):src.index("function fetchFastSheetTable")]
+    harness = "function num0ToCol(n){return String.fromCharCode(65+n);}\n" + js + r"""
+const cell = v => ({formattedValue: String(v), effectiveValue: typeof v === "number" ? {numberValue: v} : {stringValue: v}});
+const mk = rows => rows.map(r => ({values: r.map(cell)}));
+const mid = detectTableFromRowData(mk([["name","qty"],["A",1],["\u8a08\u6e2c\u5668",2],["B",3],["\u5408\u8a08",6]]));
+const long = [["name","qty"]]; for (let i = 0; i < 59; i++) long.push(["x" + i, i]);
+process.stdout.write(JSON.stringify({data: mid.data, total: mid.total_row, full: detectTableFromRowData(mk(long), 200)}));
+"""
+    p = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=20, encoding="utf-8")
+    assert p.returncode == 0, p.stderr
+    assert json.loads(p.stdout) == {"data": "2-4", "total": 5, "full": None}

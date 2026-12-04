@@ -1895,8 +1895,12 @@ class ComboLocalWatcher:
         dep_id = str(st_c.get("addon_webapp_dep") or "").strip()
         addon_sid = str(st_c.get("addon_sid") or "").strip()
         res = None
+        got = False
+        # 読むだけの呼び出し。これ以外は、doPost に届いたかもしれないときに撃ち直さない（二重に書かない・二重に戻さない）
+        read_only = fn_name in ("comboInit", "comboLook", "comboFind", "comboGetConfig", "comboQuickList", "comboQuickGetFn")
         # まず doPost（call_webapp）で一時コード注入なし・高速呼び出しを試みる
         if dep_id and hasattr(self.client, "call_webapp"):
+            not_run = False
             try:
                 w_url = f"https://script.google.com/macros/s/{dep_id}/exec"
                 w_resp = self.client.call_webapp(
@@ -1905,16 +1909,24 @@ class ComboLocalWatcher:
                     method="POST",
                     use_auth=True,
                     no_rerun=True,
-                    timeout=35,
-                )
-                w_data = (w_resp or {}).get("data")
+                    timeout=35 if read_only else 360,
+                ) or {}
+                w_data = w_resp.get("data")
                 if isinstance(w_data, dict) and "rpcOk" in w_data:
                     if not w_data.get("rpcOk"):
                         return {"rpcOk": False, "error": str(w_data.get("error") or "GAS RPC エラー")}
                     res = w_data.get("result")
+                    got = True
+                else:
+                    # 入口で断られた・doPost がまだ無い版 ＝ 走っていないと分かる
+                    text = str(w_resp.get("text") or "")
+                    not_run = w_resp.get("status_code") in (401, 403, 404) or (
+                        "doPost" in text and ("not found" in text or "見つかりません" in text))
             except Exception:
-                res = None
-        if res is None:
+                pass
+            if not got and not read_only and not not_run:
+                return {"rpcOk": False, "error": "返事を受け取れず、実行されたか分かりません。二重に走らせないため撃ち直していません。シートを確かめてください"}
+        if not got:
             if not addon_sid:
                 return {"rpcOk": False, "error": "GASコンボ操作窓の Script ID（addon_sid）が未設定です"}
             try:
