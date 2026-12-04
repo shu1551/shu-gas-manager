@@ -1808,6 +1808,8 @@ def _handle_combo_command(args_list: list, client: GasClient) -> str:
             "=== gas combo 使い方 ===\n"
             "  combo push [--ask <頼み> ...]  元（combo_*_template）を直したら 1 回＝頼みを棚当てに通して並べ・公開前の点検・大元と操作窓へ同時に送る（版は上げない）\n"
             "  combo phrase <頼みの文> [ops_json] [--no-deploy]  当たらなかった言い方を表に足して大元と操作窓へ送る\n"
+            "  combo plan <頼みの文> [<頼みの文> ...]  撃たずに、棚当てがどう読むか（撃つ棚・ops／撃たない理由）だけを返す\n"
+            "  combo watch [<script_id>]  PC の受け手を起こし直す（省くと操作窓の id）\n"
             "  combo window [--id <script_id>] [--force]  操作窓（Chrome 拡張のサイドパネルが開く /exec）と PC の受け手を入れる\n"
             "  combo install <script_id> [--ss <ss_id>] [--preserve]\n"
             "  combo look <script_id> [--ss <ss_id>] [--sheet <sheet>] [--range <range>]\n"
@@ -1815,7 +1817,6 @@ def _handle_combo_command(args_list: list, client: GasClient) -> str:
             "  combo ops <script_id> <ops_json> [--ss <ss_id>] [--sheet <sheet>] [--ok] [--backup]\n"
             "  combo undo <script_id> [--ss <ss_id>] [--ok] [--to <num>]\n"
             "  combo quick <script_id> <list|run> [macro_name] [--ss <ss_id>] [--sheet <sheet>] [--sel <A1>] [--force] [--no-backup]\n"
-            "  combo watch <script_id> --once [--model <model>]"
         )
 
     action = args_list[0].lower()
@@ -1830,6 +1831,34 @@ def _handle_combo_command(args_list: list, client: GasClient) -> str:
             gas_ws_combo.add_combo_phrase(rest[0], ops=(rest[1] if len(rest) > 1 else None),
                                           deploy="--no-deploy" not in args_list, client=client),
             ensure_ascii=False, indent=2)
+    if action == "plan":
+        # 頼みを棚当て（JS）に通すだけ＝撃たない。棚当てを直した後の確かめに（node 1 回・1 秒前後）
+        asks = [a for a in args_list[1:] if a.strip()]
+        if not asks:
+            return "使い方: combo plan <頼みの文> [<頼みの文> ...]（撃たずに、棚当てがどう読むかだけを返す）"
+        out = []
+        for x in gas_ws_combo._planner_eval_many(asks):
+            if x.get("fire"):
+                ops = x.get("ops") or []
+                shelves = ", ".join(str(o.get("shelf", "?")) for o in ops if isinstance(o, dict))
+                out.append(f"「{x['ask']}」→ 撃つ: {shelves}\n    ops: {json.dumps(ops, ensure_ascii=False)[:400]}")
+            else:
+                why = "; ".join(map(str, x.get("reasons") or [])) or "棚に当たらない"
+                sug = f" / 候補: {json.dumps(x['suggest'], ensure_ascii=False)[:200]}" if x.get("suggest") else ""
+                out.append(f"「{x['ask']}」→ 撃たない（{why}）{sug}")
+        return "\n".join(out)
+    if action == "watch":
+        # PC の受け手を起こし直す（窓を出さず切り離して起こすので、MCP の返事は待たされない）
+        sid = ""
+        rest_w = [a for a in args_list[1:] if a not in ("--restart", "--once")]
+        if rest_w and rest_w[0] == "--id" and len(rest_w) > 1:
+            sid = rest_w[1]
+        elif rest_w:
+            sid = rest_w[0]
+        sid = sid or str(gas_ws_combo._load_combo_state()[0].get("addon_sid") or "").strip()
+        if not sid:
+            return "操作窓がまだ入っていません。先に combo window を 1 回撃ってください。"
+        return gas_ws_combo.install_watch_autostart(sid, restart=True).get("text", "")
     if action in ("window", "addon"):
         aid = ""
         if len(args_list) >= 3 and args_list[1] == "--id":
@@ -1927,9 +1956,6 @@ def _handle_combo_command(args_list: list, client: GasClient) -> str:
         res = gas_ws_combo._unwrap_run_result(client.run_function(sid, "comboUndo", [req]))
         return res.get("text") or json.dumps(res, ensure_ascii=False, indent=2)
 
-    if action == "watch":
-        return "MCP からは受け手を起こせません。`py gas.py combo watch <script_id> --autostart` を 1 回撃つと、ログオンのたびに窓を出さずに自分で起きます（combo window でも入ります）。"
-
     if action == "quick":
         q_act = (pos[0].lower() if pos else "list")
         if q_act == "list":
@@ -1976,6 +2002,32 @@ def _handle_combo_command(args_list: list, client: GasClient) -> str:
         return "使い方: combo quick <script_id> <list|run> [macro_name] [--ss <ss_id>] [--sheet <sheet>] [--sel <A1>] [--force] [--no-backup]"
 
     return f"不明な combo サブコマンドです: '{action}'。'combo help' を確認してください。"
+
+def _run_repo_check(cmd: list, label: str, timeout: int = 900) -> str:
+    """道具のフォルダで試験・点検を別の手で回し、要点（結果の行・落ちた所）だけを返す。
+    MCP の中で回せば、台本を書かずに直す → reload → 撃つ → 試験 が 1 か所で回る（2026-12-04）。"""
+    import subprocess
+    import time
+    t0 = time.perf_counter()
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    try:
+        r = subprocess.run(cmd, cwd=str(Path(__file__).resolve().parent), capture_output=True, timeout=timeout, env=env,
+                           stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        return f"[NG] {label}が {timeout} 秒で終わらなかったので止めました。"
+    sec = time.perf_counter() - t0
+    out = (r.stdout + r.stderr).decode("utf-8", "replace").replace("\r\n", "\n")
+    lines = [ln for ln in out.split("\n") if ln.strip()]
+    head = f"[{'OK' if r.returncode == 0 else 'NG'}] {label}（{sec:.1f} 秒）"
+    if r.returncode == 0:
+        keep = [ln for ln in lines if re.search(r"passed|failed|error|skipped|slowest|^\s*[\d.]+s (call|setup|teardown)|\[NG\]|合格|公開", ln)]
+        return head + "\n" + "\n".join((keep or lines)[-25:])
+    # 落ちたとき: 短い traceback を含めて末尾を返す（長すぎる分は頭を切る）
+    body = "\n".join(lines)
+    if len(body) > 6000:
+        body = "…（前略）\n" + body[-6000:]
+    return head + "\n" + body
+
 
 def _split_gas_command(command: str) -> list:
     """Windows パスのバックスラッシュを失わずにコマンド文字列を分割する"""
@@ -2058,6 +2110,8 @@ def _gas_dispatch(command: str) -> str:
             "  py-outline <file>                 - Pythonコード内関数一覧取得\n"
             "  py-func <file> <func>             - Pythonコード内関数定義抽出\n"
             "  py-patch <file> <func> <t> <r>    - Pythonコード内安全ピンポイント置換\n"
+            "  test [ファイル|-k 語|--durations=N] - 道具の試験（pytest・並べて回す・通信なし）。引数なしで全部\n"
+            "  publish-check                     - 公開前の点検（公開物の検査＋全部の試験）。push の前に 1 回\n"
         )
 
     if sub == "setup":
@@ -2854,8 +2908,21 @@ def _gas_dispatch(command: str) -> str:
         return res.get("markdown_report", "")
 
     if sub == "combo":
-        wants_help = len(parts) < 2 or parts[1].lower() in ("help", "-h", "--help")
+        wants_help = len(parts) < 2 or parts[1].lower() in ("help", "-h", "--help", "plan", "watch")
         return _handle_combo_command(parts[1:], None if wants_help else get_client())
+
+    if sub in ("test", "tests"):
+        return _run_repo_check([sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider",
+                                "--tb=short"] + parts[1:], "試験")
+
+    if sub in ("publish-check", "publish_check"):
+        # publish_check.py は公開物の検査だけ（試験は回さない）。push の前の 1 回で済むよう、全部の試験も続けて回す
+        chk = _run_repo_check([sys.executable, str(Path(__file__).resolve().parent / "publish_check.py")] + parts[1:],
+                              "公開物の検査")
+        if not chk.startswith("[OK]"):
+            return chk
+        return chk + "\n" + _run_repo_check([sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider",
+                                             "--tb=short"], "全部の試験")
 
     if sub in ("ws-check", "ws_check"):
         import gas_ws_catalog

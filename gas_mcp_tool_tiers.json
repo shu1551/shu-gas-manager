@@ -359,6 +359,10 @@
     "ws_now",
     "ws-recent",
     "ws_recent",
+    "test",
+    "tests",
+    "publish-check",
+    "publish_check",
     "reload",
     "reload-tools",
     "reload_tools",
@@ -381,5 +385,5 @@
     "clean_dead": { "forbidden_flags": ["--apply", "-a", "--deploy", "-d", "--force", "--no-dry-run"] },
     "cleandead": { "forbidden_flags": ["--apply", "-a", "--deploy", "-d", "--force", "--no-dry-run"] }
   },
-  "gas_combo_read_only_actions": ["help", "-h", "--help"]
+  "gas_combo_read_only_actions": ["help", "-h", "--help", "plan"]
 }

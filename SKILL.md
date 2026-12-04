@@ -87,6 +87,7 @@ Google Apps Script (GAS) および Google スプレッドシート／ドキュ�
 | **別名・環境点検** | `gas('alias <名> <id>')` / `gas('aliases')` / `gas('setup --open')` | コンテナバインド紐付け・認証点検 |
 | **GASコンボ＆マイマクロ** | `gas('combo window')` / `gas('combo quick <id> list|run <名>')` | 配備・マイマクロ一覧/実行・言い方登録 (`combo phrase`) |
 | **Workspace 棚育成・検査** | `gas('ws-check')` / `gas('ws-misses [limit]')` | 全 182 棚の札/ガード検査・外れ/api逃げ集計 |
+| **道具を直す（直す→読み直し→撃つ→試験）** | `gas('py-func <file> <fn>')` / `gas('py-patch ...')` → `reload_tools` → `ws_do` / `gas('combo plan "頼み" ...')` → `gas('test [ファイル|-k 語]')` / `gas('publish-check')` | 台本を書かずに MCP の中で回す。`combo plan` は撃たずに棚当ての読みだけ・`combo watch` で受け手の起こし直し・push の前に `publish-check` を 1 回 |
 | **ブラウザ連動・最近一覧** | `gas('ws-active [--recent]')` / `gas('ws-recent [limit]')` | 拡張・ウィンドウ検知の診断、Drive の最近開いたファイル一覧 |
 
 #### Workspace 最速 1 発直撃ルール（長考・無駄な往復の禁止）
