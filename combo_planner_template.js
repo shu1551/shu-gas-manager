@@ -48,6 +48,8 @@ var ComboPlanner = (function () {
   var ROWSPAN_RE_G = new RegExp(ROWSPAN_RE.source, "g");
   var ROW_RE_G = /(?<![0-9])([0-9]+)\s*行目/g;
   var QUOTE_RE_G = /[「『"“]([^」』"”]+)[」』"”]/g;
+  // 見出しの「かっこよく・おしゃれに・見栄えよく」（12/4・Python の STYLISH_RE と同じ）
+  var STYLISH_RE = /かっこ(?:よ|良|い)|カッコ(?:よ|良|い)|格好(?:よ|良)|おしゃれ|オシャレ|お洒落|見栄え|映える|それっぽ/;
   var PAREN_RE_G = /[（(][^）)]*[）)]/g;
   var NUM_RE_G = /(?<![A-Za-z0-9.])([0-9]+(?:\.[0-9]+)?)(?![0-9])/g;
 
@@ -1853,7 +1855,7 @@ var ComboPlanner = (function () {
       addMiss("頼みに無い操作（all_sheets）が混入しています");
     }
     if (shN === "format") {
-      if (opObj.bold === true && !/太字|太く|ボールド/i.test(tFullN)) {
+      if (opObj.bold === true && !/太字|太く|ボールド/i.test(tFullN) && !((opObj.header || opObj.title) && STYLISH_RE.test(tFullN))) {
         addMiss("頼みに無い操作（bold）が混入しています");
       }
       if (opObj.italic === true && !/斜体|イタリック/i.test(tFullN)) {
@@ -2213,6 +2215,13 @@ var ComboPlanner = (function () {
       var fmtFirstR = table.header_row || 1;
       var fmtLastR = table.total_row || (table.data ? String(table.data).split("-").slice(-1)[0] : fmtFirstR);
       op.range = table.first_col + fmtFirstR + ":" + table.last_col + fmtLastR;
+    }
+    // 「見出しをかっこよく・おしゃれに・見栄えよく」＝紺の背景・白の太字・中央（AI が組んでいた形を道具で・12/4・Python と同じ）
+    if (shelf.name === "format" && (op.header || op.title) && STYLISH_RE.test(nfkc(text))) {
+      if (!_hasOwn(op, "bold")) op.bold = true;
+      if (!_hasOwn(op, "bg")) op.bg = "#1F4E79";
+      if (!_hasOwn(op, "color")) op.color = "#FFFFFF";
+      if (!_hasOwn(op, "align")) op.align = "center";
     }
     if (shelf.name === "format") {
       // 連続する複数列が列挙された書式設定（例: 予算額・実績額・差異に3桁カンマ）を範囲へ統合

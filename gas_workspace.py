@@ -31,6 +31,17 @@ ENGINE_SOURCE = HERE / ".ws_engine_all.gs"        # 共通部＋Catalog＋棚を
 ENGINE_TITLE = "shu-workspace-engine"
 RETRY_MAX = 3
 
+# 「直前の変更を戻して」「さっきのを取り消して」だけの頼み（ほかの手が混ざる頼みは棚当てに回す）
+PURE_UNDO_RE = re.compile(r"^(?:さっきの?|直前の?|1つ前の?|ひとつ前の?|一つ前の?|今の?)?(?:変更|操作|手|直し|作業)?を?"
+                          r"(?:元に戻して|もとに戻して|戻して|取り消して|取消して|アンドゥ|undo)(?:ください|下さい|ほしい|欲しい)?[。.!！]*$",
+                          re.IGNORECASE)
+
+
+def _nfkc_text(s):
+    import unicodedata
+    return unicodedata.normalize("NFKC", str(s or ""))
+
+
 MIME_SHEET = "application/vnd.google-apps.spreadsheet"
 MIME_DOC = "application/vnd.google-apps.document"
 
@@ -776,6 +787,9 @@ class WorkspaceManager:
         self._look(target=target, sheet=sheet)
 
     def do(self, ops="", target="", ok=False, ask="", sheet=""):
+        # 「直前の変更を戻して」だけの頼み＝棚ではなく控えからの戻し（12/4・外れの記録から）
+        if ask and not (ops if isinstance(ops, (list, dict)) else str(ops or "").strip()) and PURE_UNDO_RE.match(_nfkc_text(ask).strip()):
+            return self.undo()
         tim = _Timer()
         self._tim = tim
         self._after_light = None

@@ -179,6 +179,9 @@ def test_combo_planner_parity_with_python_across_35_prompts():
         ("GASマネージャー速度検証_部門別売上表 シートのタイトル（A1）の文字色を青に変えてください。", TITLE_TABLE, ["GASマネージャー速度検証_部門別売上表", "集計"], "集計", None),
         # 見出し・書式・2文補足
         ("見出しを太字にして青い背景にして", URIAGE, ["売上"], "売上", None),
+        # 12/4 外れの記録から: 「かっこよく」が太字の混入と見られた・読めない節の見出しが次の節に混ざった
+        ("見出しをかっこよくして", URIAGE, ["売上"], "売上", None),
+        ("見出しをかっこよくして、単価を桁区切りにして", URIAGE, ["売上"], "売上", None),
         ("タイトルの文字の色を変えてください。赤にしてください。", TITLE_TABLE, ["売上"], "売上", None),
         ("見出しの背景の色を変えてください。薄い青にしてください。", TITLE_TABLE, ["売上"], "売上", None),
         # 列幅・固定・縞・整える
@@ -3313,3 +3316,29 @@ process.stdout.write(JSON.stringify({
     assert res["runAsk"] == "見出しを太字にして"
 
 
+
+
+# ---- 12/4 外れの記録から ----
+@needs_node
+def test_stylish_header_fires_and_does_not_leak_into_next_clause():
+    """「見出しをかっこよく」は紺の背景・白の太字・中央で撃ち、次の節（単価を桁区切り）に見出しが混ざらない"""
+    got = {x["ask"]: x for x in combo_mod._planner_eval_many(["見出しをかっこよくして", "見出しをかっこよくして、単価を桁区切りにして",
+                                                             "H2に担当者一覧のプルダウンを付けて"])}
+    one = got["見出しをかっこよくして"]
+    assert one["fire"] and one["ops"][0]["header"] and one["ops"][0]["bg"] == "#1F4E79" and one["ops"][0]["bold"] is True
+    two = got["見出しをかっこよくして、単価を桁区切りにして"]
+    assert two["fire"] and len(two["ops"]) == 2
+    assert "header" not in two["ops"][1] and two["ops"][1]["number_format"] == "#,##0"
+    pd = got["H2に担当者一覧のプルダウンを付けて"]
+    assert pd["fire"] and pd["ops"][0]["from"] == "C4:C8" and pd["ops"][0]["range"] == "H2"
+
+
+def test_pure_undo_ask_goes_to_ws_undo():
+    """ws_do(ask="直前の変更を戻して") は棚当てをせず ws_undo に回す。ほかの手が混ざる頼みは回さない"""
+    ws = gw.WorkspaceManager.__new__(gw.WorkspaceManager)
+    ws.undo = MagicMock(return_value="戻しました")
+    assert ws.do(ask="直前の変更を戻して") == "戻しました"
+    assert ws.do(ask="１つ前の操作を元に戻してください。") == "戻しました"
+    assert ws.undo.call_count == 2
+    for a in ("見出しを赤に戻して", "シートを戻して", "直前の変更を戻して、見出しを太字に"):
+        assert not gw.PURE_UNDO_RE.match(gw._nfkc_text(a).strip())

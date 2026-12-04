@@ -66,6 +66,8 @@ COL_RE = re.compile(r"(?<![A-Za-z])([A-Z]{1,3})列")
 ROWSPAN_RE = re.compile(r"([0-9]+)行目?" + _SEP + r"([0-9]+)行目?(?:まで)?")
 ROW_RE = re.compile(r"(?<![0-9])([0-9]+)\s*行目")
 QUOTE_RE = re.compile(r"[「『\"“]([^」』\"”]+)[」』\"”]")
+# 見出しの「かっこよく・おしゃれに・見栄えよく」（12/4・JS の STYLISH_RE と同じ）
+STYLISH_RE = re.compile(r"かっこ(?:よ|良|い)|カッコ(?:よ|良|い)|格好(?:よ|良)|おしゃれ|オシャレ|お洒落|見栄え|映える|それっぽ")
 NUM_RE = re.compile(r"(?<![A-Za-z0-9.])([0-9]+(?:\.[0-9]+)?)(?![0-9])")
 
 # 色の言い方 → エンジンの色の名前（rgb_ が読む物）。長い順に当てる（ws_ask_rules.json から共通読込）
@@ -1705,7 +1707,7 @@ def _audit_built_op(shelf, op, text, scan, table, color_hits, missing):
     if op.get("all_sheets") is True and not re.search(r"全シート|すべてのシート|全てのシート|ブック全体", t_full_n):
         _add_miss("頼みに無い操作（all_sheets）が混入しています")
     if sh_name == "format":
-        if op.get("bold") is True and not re.search(r"太字|太く|ボールド", t_full_n, re.IGNORECASE):
+        if op.get("bold") is True and not re.search(r"太字|太く|ボールド", t_full_n, re.IGNORECASE) and not ((op.get("header") or op.get("title")) and STYLISH_RE.search(t_full_n)):
             _add_miss("頼みに無い操作（bold）が混入しています")
         if op.get("italic") is True and not re.search(r"斜体|イタリック", t_full_n, re.IGNORECASE):
             _add_miss("頼みに無い操作（italic）が混入しています")
@@ -2029,6 +2031,12 @@ def build_op(shelf, text, table=None, sheets=None, cur_sheet=""):
         fmt_first_r = table.get("header_row") or 1
         fmt_last_r = table.get("total_row") or (str(table["data"]).split("-")[-1] if table.get("data") else fmt_first_r)
         op["range"] = f"{table['first_col']}{fmt_first_r}:{table['last_col']}{fmt_last_r}"
+    # 「見出しをかっこよく・おしゃれに・見栄えよく」＝紺の背景・白の太字・中央（AI が組んでいた形を道具で・12/4・JS と同じ）
+    if shelf["name"] == "format" and (op.get("header") or op.get("title")) and STYLISH_RE.search(nfkc(text)):
+        op.setdefault("bold", True)
+        op.setdefault("bg", "#1F4E79")
+        op.setdefault("color", "#FFFFFF")
+        op.setdefault("align", "center")
     if shelf["name"] == "format":
         if not any(k in op for k in ("range", "col", "header", "title")):
             m_top_r = re.search(r"(?:上から|先頭|最初(?:の)?)\s*([0-9]+)\s*行", nfkc(text))
