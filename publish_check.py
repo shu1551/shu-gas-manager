@@ -40,6 +40,7 @@ PUBLIC_FILES = [
     "gas_mcp_tiers.py",
     "gas_mcp_tool_tiers.json",
     "test_gas_mcp_tiers.py",
+    "test_gas_py_fix.py",
     "gas_workspace.py",
     "gas_workspace_view.py",
     "workspace_engine.gs",

@@ -51,7 +51,7 @@ def test_manifest_matches_registered_tools():
     all_names = list(gas_mcp_server._INITIAL_TOOL_SNAPSHOT.keys())
     problems = gas_mcp_tiers.validate_manifest(all_names)
     assert problems == [], f"マニフェスト不整合: {problems}"
-    assert len(all_names) in (58, 59)
+    assert len(all_names) in (59, 60)
 
 
 def test_core_matches_legacy_core_constant():
@@ -61,7 +61,7 @@ def test_core_matches_legacy_core_constant():
         name for name, meta in manifest["tools"].items() if meta["tier"] == "core"
     }
     assert core_in_manifest == set(gas_mcp_server.CORE_MCP_TOOLS)
-    assert len(core_in_manifest) == 10
+    assert len(core_in_manifest) == 11
 
 
 def test_tier_cumulative_counts():
@@ -73,9 +73,9 @@ def test_tier_cumulative_counts():
     ext_set = gas_mcp_tiers.resolve_allowed_tools(all_names, gas_mcp_tiers.TierConfig(tier="extended"))
     comp_set = gas_mcp_tiers.resolve_allowed_tools(all_names, gas_mcp_tiers.TierConfig(tier="complete"))
 
-    assert len(core_set) == 10
-    assert len(ext_set) == 31
-    assert len(comp_set) == (59 if has_optional else 58)
+    assert len(core_set) == 11
+    assert len(ext_set) == 32
+    assert len(comp_set) == (60 if has_optional else 59)
     assert core_set < ext_set < comp_set
 
 
@@ -335,7 +335,7 @@ def test_layer4_instructions_banner_toggles():
 @pytest.mark.parametrize(
     "cli_args,expected_count_str,expected_present,expected_absent",
     [
-        (["--tool-tier", "core", "--list-tools"], "公開ツール数: 10 /", ["patch_function", "ws_do"], ["list_files"]),
+        (["--tool-tier", "core", "--list-tools"], "公開ツール数: 11 /", ["patch_function", "ws_do"], ["list_files"]),
         (["--tool-tier", "core", "--read-only", "--list-tools"], "公開ツール数: 6 /", ["get_function", "ws_look"], ["patch_function", "ws_do"]),
         (["--tool-tier", "extended", "--read-only", "--list-tools"], "公開ツール数: 21 /", ["diagnose", "list_files"], ["patch_code", "push_project"]),
         (["--tools", "ws", "--read-only", "--list-tools"], "公開ツール数: 2 /", ["ws_look", "ws_find"], ["ws_do", "get_function"]),

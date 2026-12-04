@@ -35,6 +35,11 @@
       "domain": "system",
       "access": "read"
     },
+    "py_fix": {
+      "tier": "core",
+      "domain": "system",
+      "access": "write"
+    },
     "ws_look": {
       "tier": "core",
       "domain": "ws",

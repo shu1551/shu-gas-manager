@@ -58,9 +58,9 @@ Google Apps Script (GAS) および Google スプレッドシート／ドキュ�
 
 ## 4. 主要ツール一覧（標準露出 10 ツール＋統合窓口 `gas`）
 
-標準起動時はトークン節約のため下記 **10 本** が MCP ツールとして直接露出しています（`GAS_MCP_ALL_TOOLS=1` で全機能個別露出）。
+標準起動時はトークン節約のため下記 **11 本** が MCP ツールとして直接露出しています（`GAS_MCP_ALL_TOOLS=1` で全機能個別露出）。
 
-### 直接 MCP ツール（10 本）
+### 直接 MCP ツール（11 本）
 
 | カテゴリ | MCP ツール | 役割・主な引数 |
 | :--- | :--- | :--- |
@@ -70,6 +70,7 @@ Google Apps Script (GAS) および Google スプレッドシート／ドキュ�
 | **GAS 1号機** | `patch_function` | `(project, filename, func_name, target, replacement, deploy=False)` で構文検査付きピンポイント置換 |
 | **GAS 1号機** | `deploy` | `(project, description, deployment_id=...)` で本番 Web アプリを更新デプロイ |
 | **GAS 1号機** | `reload_tools` | 常駐 MCP サーバーのコードをメモリ上で再読込 |
+| **道具の直し** | `py_fix` | `(edits=[{file, old, new}], test="")` 道具の .py 等を直し、構文の確かめ・読み直し・直したモジュールの試験まで 1 回で回す。`undo=True` で戻す |
 | **Workspace 2号機** | `ws_look` | **状態確認＋棚引き** (`target="", sheet="", range="", image=False, ask=""`)。`target="browser"` でブラウザ強制取得、`"recent"` で最近開いた一覧 |
 | **Workspace 2号機** | `ws_find` | **棚札の検索 (通信なし)** (`ask="", kind="sheet"|"doc"`) |
 | **Workspace 2号機** | `ws_do` | **作成・修正の実行** (`ask="", ops="", target="", ok=False`)。まず `ask` に頼み文そのままを渡す |

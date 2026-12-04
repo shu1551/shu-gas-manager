@@ -3027,6 +3027,210 @@ def _gas_dispatch(command: str) -> str:
 
     return f"不明なコマンドです: '{sub}'。'help' で使い方を確認してください。"
 
+def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_tests=None):
+    """直す・構文の確かめ・読み直し・当たる試験までを 1 回で回す（2026-12-04）。
+
+    edits: [{"file": 道具のフォルダからの相対パス, "old": 直す前の文, "new": 直した後の文}, ...]（JSON 文字列でも可）。
+      old は 1 か所に決まる長さで。old を "" にして無いファイルを名指しすると新しく作る。
+      どれか 1 本でも当たらない・構文が壊れるなら、1 文字も書かずに理由を返す。
+    test: ""=直したモジュールを読み込む試験だけ回す / "all"=全部 / "none"=回さない / それ以外=pytest に渡す引数。
+    undo: True で直前の py_fix を元に戻す（読み直しまでする）。
+    """
+    import difflib
+    import shlex as _shlex
+    import shutil
+    import tempfile
+    import time as _time
+    import json as _json
+    import os as _os
+    import re as _re
+    from pathlib import Path as _P
+
+    root = _P(root).resolve()
+    text_ext = {".py", ".json", ".md", ".js", ".gs", ".html", ".txt", ".yml", ".yaml", ".ini", ".toml", ".css", ".tsv"}
+    bak_base = _P(tempfile.gettempdir()) / "py_fix_backup" / _re.sub(r"[^\w.-]", "_", root.name)
+    last_file = bak_base / "last.json"
+    t0 = _time.perf_counter()
+
+    def _reload():
+        if reload_fn is None:
+            return ""
+        try:
+            r = str(reload_fn())
+            return "読み直し: " + ("済み" if ("SUCCESS" in r or "読み直しました" in r) else r.splitlines()[0][:120])
+        except Exception as e:
+            return f"読み直し: 失敗（{e}）"
+
+    if undo:
+        if not last_file.exists():
+            return "[NG] 戻せる py_fix がありません。"
+        info = _json.loads(last_file.read_text(encoding="utf-8"))
+        back = []
+        for item in info.get("files", []):
+            p = _P(item["path"])
+            if item.get("created"):
+                if p.exists():
+                    p.unlink()
+                back.append(f"- {p.relative_to(root)}（作ったファイルを消した）")
+            else:
+                shutil.copy2(item["backup"], p)
+                back.append(f"- {p.relative_to(root)}")
+        last_file.unlink()
+        return "[OK] 直前の py_fix を戻しました\n" + "\n".join(back) + "\n" + _reload()
+
+    if isinstance(edits, str):
+        edits = _json.loads(edits) if edits.strip() else []
+    if isinstance(edits, dict):
+        edits = [edits]
+    if not edits:
+        return "使い方: py_fix(edits=[{\"file\": \"相対パス\", \"old\": \"直す前\", \"new\": \"直した後\"}], test=\"\")"
+
+    plan = {}     # path -> {"orig", "cur", "nl", "bom", "created"}
+    errs = []
+    for i, e in enumerate(edits, 1):
+        f = e.get("file") or e.get("path")
+        old = e.get("old", e.get("target"))
+        new = e.get("new", e.get("replacement"))
+        if not f or old is None or new is None:
+            errs.append(f"{i} 本目: file・old・new が要ります")
+            continue
+        p = _P(f) if _os.path.isabs(f) else (root / f)
+        p = p.resolve()
+        if root not in p.parents:
+            errs.append(f"{i} 本目: 道具のフォルダの外は直しません: {f}")
+            continue
+        if p.suffix.lower() not in text_ext:
+            errs.append(f"{i} 本目: {p.suffix} は直しません（.bas 等の CP932 のファイルは VBA の手で）: {f}")
+            continue
+        if p not in plan:
+            if p.exists():
+                raw = p.read_bytes()
+                bom = raw.startswith(b"\xef\xbb\xbf")
+                try:
+                    txt = raw.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    errs.append(f"{i} 本目: UTF-8 で読めないので直しません: {f}")
+                    continue
+                plan[p] = {"orig": txt, "cur": txt, "nl": "\r\n" if "\r\n" in txt else "\n", "bom": bom, "created": False}
+            elif old == "":
+                plan[p] = {"orig": "", "cur": "", "nl": "\n", "bom": False, "created": True}
+            else:
+                errs.append(f"{i} 本目: ファイルがありません: {f}")
+                continue
+        st = plan[p]
+        nl = st["nl"]
+        o = old.replace("\r\n", "\n").replace("\n", nl)
+        n = new.replace("\r\n", "\n").replace("\n", nl)
+        if o == "":
+            if st["cur"]:
+                errs.append(f"{i} 本目: old が空なのは新しいファイルを作るときだけです: {f}")
+            else:
+                st["cur"] = n
+            continue
+        c = st["cur"].count(o)
+        if c != 1:
+            hint = ""
+            if c == 0:
+                key = next((ln.strip() for ln in old.splitlines() if ln.strip()), "")
+                hits = [str(k) for k, ln in enumerate(st["cur"].split(nl), 1) if key and key in ln][:5]
+                hint = f"（1 行目「{key[:40]}」は {', '.join(hits)} 行目にある）" if hits else "（1 行目も見つからない）"
+            errs.append(f"{i} 本目 {f}: 直す前の文が {c} か所{hint}。1 か所に決まるよう前後を足してください")
+            continue
+        st["cur"] = st["cur"].replace(o, n, 1)
+    if errs:
+        return "[NG] 1 文字も書いていません\n" + "\n".join(f"- {x}" for x in errs)
+
+    for p, st in plan.items():
+        if p.suffix == ".py":
+            try:
+                compile(st["cur"], str(p), "exec")
+            except SyntaxError as se:
+                ln = (st["cur"].split(st["nl"]) + [""])[max(0, (se.lineno or 1) - 1)]
+                return (f"[NG] 1 文字も書いていません（構文が壊れる）\n- {p.relative_to(root)}:{se.lineno}: {se.msg}\n"
+                        f"    {ln.strip()[:160]}")
+        elif p.suffix == ".json":
+            try:
+                _json.loads(st["cur"])
+            except ValueError as je:
+                return f"[NG] 1 文字も書いていません（JSON が壊れる）\n- {p.relative_to(root)}: {je}"
+
+    bak_dir = bak_base / _time.strftime("%Y%m%d_%H%M%S")
+    bak_dir.mkdir(parents=True, exist_ok=True)
+    rec = []
+    report = []
+    for k, (p, st) in enumerate(plan.items()):
+        if st["created"]:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            rec.append({"path": str(p), "created": True})
+        else:
+            b = bak_dir / f"{k}_{p.name}"
+            shutil.copy2(p, b)
+            rec.append({"path": str(p), "backup": str(b)})
+        data = st["cur"].encode("utf-8")
+        p.write_bytes((b"\xef\xbb\xbf" if st["bom"] else b"") + data)
+        a, b2 = st["orig"].split(st["nl"]), st["cur"].split(st["nl"])
+        ops = difflib.SequenceMatcher(None, a, b2, autojunk=False).get_opcodes()
+        plus = sum(j2 - j1 for tag, i1, i2, j1, j2 in ops if tag != "equal")
+        minus = sum(i2 - i1 for tag, i1, i2, j1, j2 in ops if tag != "equal")
+        rows = []
+        for tag, i1, i2, j1, j2 in ops:
+            if tag != "equal":
+                rows.append(f"{j1 + 1}" if j2 - j1 <= 1 else f"{j1 + 1}-{j2}")
+        report.append(f"- {p.relative_to(root)}: {', '.join(rows[:8]) or '-'} 行目（+{plus} −{minus}）" + ("（新しく作った）" if st["created"] else ""))
+    last_file.write_text(_json.dumps({"files": rec}, ensure_ascii=False), encoding="utf-8")
+
+    out = [f"[OK] 直しました（{len(plan)} ファイル・{len(edits)} か所）"] + report
+    if any(p.suffix == ".py" for p in plan):
+        out.append(_reload())
+
+    t = (test or "").strip()
+    if t.lower() in ("none", "no", "-", "回さない"):
+        args = None
+    elif t.lower() in ("all", "全部"):
+        args = []
+    elif t:
+        args = _shlex.split(t, posix=False)
+    else:
+        stems = {p.stem for p in plan if p.suffix == ".py"}
+        tests = []
+        for tf in sorted(root.glob("test_*.py")):
+            if tf.stem in stems:
+                tests.append(tf.name)
+                continue
+            try:
+                src = tf.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            if any(_re.search(rf"^\s*(import|from)\s+[\w., ]*\b{_re.escape(s)}\b", src, _re.M) for s in stems):
+                tests.append(tf.name)
+        args = tests or None
+        if not tests:
+            out.append("試験: 直したモジュールを読み込む試験が無いので回していません（全部なら test=\"all\"）")
+    if args is not None and run_tests is not None:
+        out.append(run_tests(args))
+    out.append(f"（全体 {_time.perf_counter() - t0:.1f} 秒・戻すなら py_fix(undo=True)）")
+    return "\n".join(x for x in out if x)
+
+
+@mcp.tool()
+@safe_tool
+def py_fix(edits: list | str = "", test: str = "", undo: bool = False) -> str:
+    """道具（この gas-manager の .py・.json・.md・.js 等）を直して、構文の確かめ・読み直し・当たる試験まで 1 回で回す。
+
+    edits=[{"file": "gas_ws_ask.py", "old": "直す前の文", "new": "直した後の文"}, ...]（何ファイル・何か所でも 1 回に。
+    old は 1 か所に決まる長さ。1 本でも外れる・構文が壊れるなら何も書かない）。
+    test: 省略=直したモジュールを読み込む試験だけ / "all"=全部 / "none"=回さない / "test_x.py -k 語" 等はそのまま pytest へ。
+    undo=True で直前の py_fix を戻す。直した後の確かめは ws_do 等を撃つ（読み直しは済んでいる）。
+    """
+    return _py_fix_core(edits, test=test, undo=undo, root=Path(__file__).resolve().parent,
+                        reload_fn=reload_tools, run_tests=_py_fix_run_tests)
+
+
+def _py_fix_run_tests(args):
+    return _run_repo_check([sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", "--tb=short"] + list(args),
+                           "試験")
+
+
 @mcp.tool()
 @safe_tool
 def py_outline(file_path: str) -> str:
@@ -3169,7 +3373,7 @@ def ws_agent(request: str = "", target: str = "", sheet: str = "", model: str = 
 
 # 表を直すだけの人向けの起こし方: GAS_MCP_ONLY=ws または --tools ws で ws の 4 本だけを出す
 WS_TOOLS = ("ws_do", "ws_look", "ws_find", "ws_undo")
-# 標準露出を厳選 10 本に絞る（他機能は gas(command) 窓口または --tool-tier extended|complete / GAS_MCP_ALL_TOOLS=1 で利用可能）
+# 標準露出を厳選 11 本に絞る（他機能は gas(command) 窓口または --tool-tier extended|complete / GAS_MCP_ALL_TOOLS=1 で利用可能）
 CORE_MCP_TOOLS = (
     "gas_shelf",
     "gas",
@@ -3177,6 +3381,7 @@ CORE_MCP_TOOLS = (
     "patch_function",
     "deploy",
     "reload_tools",
+    "py_fix",
     "ws_look",
     "ws_find",
     "ws_do",
