@@ -328,6 +328,16 @@ def test_layer4_instructions_banner_toggles():
     assert gas_mcp_server.mcp.instructions == gas_mcp_server.GAS_MANAGER_INSTRUCTIONS
 
 
+def test_py_fix_hidden_unless_env(monkeypatch):
+    """py_fix は既定で出さず、GAS_MCP_PY_FIX=1 のときだけ出ること"""
+    monkeypatch.delenv("GAS_MCP_PY_FIX", raising=False)
+    assert "py_fix" not in gas_mcp_server.apply_runtime_config(gas_mcp_tiers.TierConfig(tier="core"))
+    monkeypatch.setenv("GAS_MCP_PY_FIX", "1")
+    assert "py_fix" in gas_mcp_server.apply_runtime_config(gas_mcp_tiers.TierConfig(tier="core"))
+    monkeypatch.delenv("GAS_MCP_PY_FIX")
+    gas_mcp_server.apply_runtime_config(gas_mcp_tiers.TierConfig(tier="core"))
+
+
 # ----------------------------------------------------------------
 # 4. CLI サブプロセス動作確認
 # ----------------------------------------------------------------
@@ -335,7 +345,7 @@ def test_layer4_instructions_banner_toggles():
 @pytest.mark.parametrize(
     "cli_args,expected_count_str,expected_present,expected_absent",
     [
-        (["--tool-tier", "core", "--list-tools"], "公開ツール数: 11 /", ["patch_function", "ws_do"], ["list_files"]),
+        (["--tool-tier", "core", "--list-tools"], "公開ツール数: 10 /", ["patch_function", "ws_do"], ["list_files", "py_fix"]),
         (["--tool-tier", "core", "--read-only", "--list-tools"], "公開ツール数: 6 /", ["get_function", "ws_look"], ["patch_function", "ws_do"]),
         (["--tool-tier", "extended", "--read-only", "--list-tools"], "公開ツール数: 21 /", ["diagnose", "list_files"], ["patch_code", "push_project"]),
         (["--tools", "ws", "--read-only", "--list-tools"], "公開ツール数: 2 /", ["ws_look", "ws_find"], ["ws_do", "get_function"]),
@@ -349,6 +359,7 @@ def test_cli_list_tools_subprocess(cli_args, expected_count_str, expected_presen
     env.pop("GAS_MCP_TOOL_TIER", None)
     env.pop("GAS_MCP_TOOLS", None)
     env.pop("GAS_MCP_READ_ONLY", None)
+    env.pop("GAS_MCP_PY_FIX", None)
 
     proc = subprocess.run(
         [sys.executable, str(ROOT / "gas_mcp_server.py"), *cli_args],

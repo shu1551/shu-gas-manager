@@ -70,7 +70,7 @@ Google Apps Script (GAS) および Google スプレッドシート／ドキュ�
 | **GAS 1号機** | `patch_function` | `(project, filename, func_name, target, replacement, deploy=False)` で構文検査付きピンポイント置換 |
 | **GAS 1号機** | `deploy` | `(project, description, deployment_id=...)` で本番 Web アプリを更新デプロイ |
 | **GAS 1号機** | `reload_tools` | 常駐 MCP サーバーのコードをメモリ上で再読込 |
-| **道具の直し** | `py_fix` | `(edits=[{file, old, new}], test="")` 道具の .py 等を直し、構文の確かめ・読み直し・直したモジュールの試験まで 1 回で回す。`undo=True` で戻す |
+| **道具の直し** | `py_fix` | `(edits=[{file, old, new}], test="")` 道具の .py 等を直し、構文の確かめ・読み直し・直したモジュールの試験まで 1 回で回す。`undo=True` で戻す。既定では出ていない（MCP の登録で環境変数 `GAS_MCP_PY_FIX=1` を渡したときだけ出る） |
 | **Workspace 2号機** | `ws_look` | **状態確認＋棚引き** (`target="", sheet="", range="", image=False, ask=""`)。`target="browser"` でブラウザ強制取得、`"recent"` で最近開いた一覧 |
 | **Workspace 2号機** | `ws_find` | **棚札の検索 (通信なし)** (`ask="", kind="sheet"|"doc"`) |
 | **Workspace 2号機** | `ws_do` | **作成・修正の実行** (`ask="", ops="", target="", ok=False`)。まず `ask` に頼み文そのままを渡す |
