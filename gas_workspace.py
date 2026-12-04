@@ -2009,7 +2009,9 @@ class WorkspaceManager:
             elif (target or "").strip() and (target or "").strip().lower() not in BROWSER_TARGET_ALIASES:
                 st["target_set_at"] = time.time()
             tim.lap("相手")
-            if tgt.get("kind") and tgt["kind"] != kind:
+            # 「対象: 両方」の棚（drive.trash 等）だけの頼みは、相手が文書でもシートでも通す
+            all_shared = all(self.catalog.by_name[o["shelf"]].get("shared") for o in remote_ops)
+            if tgt.get("kind") and tgt["kind"] != kind and not all_shared:
                 raise WorkspaceError("今の相手は" + ("文書" if tgt["kind"] == "doc" else "スプレッドシート")
                                      + "ですが、頼みの棚は" + ("文書" if kind == "doc" else "シート") + "用です。target を替えてください。")
             # やり直しは 3 回まで（同じ相手での失敗が続いたとき）

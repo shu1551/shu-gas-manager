@@ -5957,6 +5957,11 @@ def test_ws_resolve_url_id_and_kind_mismatch(ws_env):
     fc.script = [{"ok": True, "target": {"id": SID_B, "name": "議事録", "kind": "doc", "url": "u"}, "changed": ["段落 3 番目 x"], "backup": 1}]
     mgr.do([{"shelf": "doc.style"}], target=SID_B)
     assert fc.posts[n]["target"]["kind"] == "doc"
+    # 「対象: 両方」の棚（drive.trash）は相手が文書でも断らない
+    n = len(fc.posts)
+    fc.script = [{"ok": True, "target": {"id": SID_B, "name": "議事録", "kind": "doc", "url": "u"}, "changed": ["文書「議事録」をゴミ箱に入れました"], "backup": 0}]
+    mgr.do([{"shelf": "drive.trash"}], target=SID_B, ok=True)
+    assert fc.posts[n]["target"]["kind"] == "doc"
 
 
 def test_ws_name_search_two_hits_stops_without_writing(ws_env):
