@@ -2009,6 +2009,46 @@ def _handle_combo_command(args_list: list, client: GasClient) -> str:
 
     return f"不明な combo サブコマンドです: '{action}'。'combo help' を確認してください。"
 
+def _pytest_worker_args(extra_args: list) -> list:
+    """Windows の空きコミットメモリが少ないときだけ pytest-xdist の並列数を抑え、MemoryError を防ぐ。"""
+    if os.name != "nt":
+        return []
+    if any(
+        a == "-n"
+        or (a.startswith("-n") and not a.startswith("--"))
+        or a.startswith("--maxprocesses")
+        for a in extra_args
+    ):
+        return []
+    try:
+        import ctypes
+
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        st = _MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(st)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            avail_gb = st.ullAvailPageFile / (1024 ** 3)
+            if avail_gb < 1.5:
+                return ["-n", "6", "--maxprocesses=6"]
+            if avail_gb < 3.5:
+                return ["-n", "8", "--maxprocesses=8"]
+    except Exception:
+        pass
+    return []
+
+
 def _run_repo_check(cmd: list, label: str, timeout: int = 900) -> str:
     """道具のフォルダで試験・点検を別の手で回し、要点（結果の行・落ちた所）だけを返す。
     MCP の中で回せば、台本を書かずに直す → reload → 撃つ → 試験 が 1 か所で回る（2026-12-04）。"""
@@ -2079,6 +2119,7 @@ def _gas_dispatch(command: str) -> str:
             "  tools                             - 現在の階層 (Tier) ・読み取り専用状態・有効ツール一覧を表示\n"
             "  setup [--open]                    - 環境点検・初期設定案内（未導入時も安全実行）\n"
             "  list [limit]                      - プロジェクト一覧取得\n"
+            "  alias [list|<名前> <ID>|delete <名前>] - プロジェクト別名の一覧・登録・解除\n"
             "  files <project>                   - プロジェクト内ファイル一覧\n"
             "  outline <project> [file]          - 関数一覧・構造マップ（funcs でも可）\n"
             "  diagnose <project>                - プロジェクト健康診断（diag でも可）\n"
@@ -2136,8 +2177,16 @@ def _gas_dispatch(command: str) -> str:
         limit = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 20
         return list_projects(limit=limit)
 
-    if sub in ("aliases", "list-aliases"):
+    if sub in ("aliases", "list-aliases") or (sub == "alias" and (len(parts) == 1 or parts[1] in ("list", "ls"))):
         return list_aliases()
+
+    if sub == "alias" and parts[1] in ("delete", "del", "remove", "rm", "unset"):
+        if len(parts) < 3:
+            return "解除する別名を指定してください: alias delete <name>"
+        return delete_alias(parts[2])
+
+    if sub == "alias" and parts[1] in ("set", "add") and len(parts) >= 4:
+        return set_alias(parts[2], parts[3])
 
     if sub in ("alias", "set-alias"):
         if len(parts) < 3:
@@ -2918,8 +2967,9 @@ def _gas_dispatch(command: str) -> str:
         return _handle_combo_command(parts[1:], None if wants_help else get_client())
 
     if sub in ("test", "tests"):
+        extra = parts[1:]
         return _run_repo_check([sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider",
-                                "--tb=short"] + parts[1:], "試験")
+                                "--tb=short"] + _pytest_worker_args(extra) + extra, "試験")
 
     if sub in ("publish-check", "publish_check"):
         # publish_check.py は公開物の検査だけ（試験は回さない）。push の前の 1 回で済むよう、全部の試験も続けて回す
@@ -2928,7 +2978,7 @@ def _gas_dispatch(command: str) -> str:
         if not chk.startswith("[OK]"):
             return chk
         return chk + "\n" + _run_repo_check([sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider",
-                                             "--tb=short"], "全部の試験")
+                                             "--tb=short"] + _pytest_worker_args([]), "全部の試験")
 
     if sub in ("ws-check", "ws_check"):
         import gas_ws_catalog
