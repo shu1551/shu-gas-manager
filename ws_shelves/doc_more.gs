@@ -570,12 +570,16 @@ SHELF['doc.link'] = docKind_(function (ctx, op) {
 // 触る: 値 書式
 SHELF['doc.from.sheet'] = docKind_(function (ctx, op) {
   var ss = op.sheet_id ? SpreadsheetApp.openById(op.sheet_id) : (ctx.ss || null);
-  if (!ss) {
-    var files = DriveApp.getFilesByName(op.sheet_name ? ('WS試験_' + op.sheet_name) : 'WS試験_150_グラフ2本');
-    if (files.hasNext()) ss = SpreadsheetApp.open(files.next());
+  var byFile = false;
+  if (!ss && op.sheet_name) {
+    // 文書から撃つときは、sheet_name と同じ名前のスプレッドシートを Drive から探す（「売上の表を報告書に」→ ファイル「売上」）
+    var q = "title = '" + String(op.sheet_name).replace(/\\/g, '\\\\').replace(/'/g, "\\'") + "' and mimeType = '" + MimeType.GOOGLE_SHEETS + "' and trashed = false";
+    var files = DriveApp.searchFiles(q);
+    if (files.hasNext()) { ss = SpreadsheetApp.open(files.next()); byFile = true; }
   }
-  if (!ss) throw new ArgError('参照元のスプレッドシートが見つかりません');
+  if (!ss) throw new ArgError('参照元のスプレッドシートが見つかりません（sheet_id か、スプレッドシートの名前を sheet_name で指定してください）');
   var sh = op.sheet_name ? ss.getSheetByName(op.sheet_name) : ss.getSheets()[0];
+  if (!sh && byFile) sh = ss.getSheets()[0];
   if (!sh) throw new ArgError('シート「' + op.sheet_name + '」が見つかりません');
   var rg = op.range ? sh.getRange(op.range) : sh.getDataRange();
   var vals = rg.getDisplayValues();
@@ -602,8 +606,7 @@ SHELF['doc.from.sheet'] = docKind_(function (ctx, op) {
 SHELF['doc.template'] = docKind_(function (ctx, op) {
   need_(op, ['vars']);
   var doc = ctx.doc;
-  var title = op.title || ('WS試験_' + doc.getName().replace(/^WS試験_/, '') + '_作成');
-  if (title.indexOf('WS試験_') !== 0) title = 'WS試験_' + title;
+  var title = op.title || (doc.getName() + '_作成');
   var newDoc = DocumentApp.create(title);
   var srcBody = doc.getBody(), dstBody = newDoc.getBody();
   for (var i = 0; i < srcBody.getNumChildren(); i++) {
@@ -636,8 +639,7 @@ SHELF['doc.template'] = docKind_(function (ctx, op) {
 // 触る: シート構成
 SHELF['doc.copy'] = docKind_(function (ctx, op) {
   var doc = ctx.doc;
-  var title = op.title || ('WS試験_' + doc.getName().replace(/^WS試験_/, '') + '_コピー');
-  if (title.indexOf('WS試験_') !== 0) title = 'WS試験_' + title;
+  var title = op.title || (doc.getName() + '_コピー');
   var newDoc = DocumentApp.create(title);
   var srcBody = doc.getBody(), dstBody = newDoc.getBody();
   for (var i = 0; i < srcBody.getNumChildren(); i++) {
