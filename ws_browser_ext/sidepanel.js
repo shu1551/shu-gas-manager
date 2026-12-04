@@ -2,6 +2,19 @@
 // 窓の番地は py gas.py combo addon が combo_window.json に書く（人ごとに違う）。タブを替えたら相手も替える。
 const frame = document.getElementById("combo");
 const msg = document.getElementById("msg");
+const loading = document.getElementById("loading");
+// 窓の中身が届くまで（GAS の返事を待つ間は真っ白になる）、読み込み中を出しておく
+let loadingTimer = 0;
+function showLoading() {
+  loading.style.display = "flex";
+  clearTimeout(loadingTimer);
+  loadingTimer = setTimeout(hideLoading, 20000);
+}
+function hideLoading() {
+  clearTimeout(loadingTimer);
+  loading.style.display = "none";
+}
+frame.addEventListener("load", hideLoading);
 let curId = "";
 let curFileId = "";
 let curUrlGid = "";
@@ -64,6 +77,7 @@ function show(text) {
   msg.textContent = text;
   msg.style.display = "block";
   frame.style.display = "none";
+  hideLoading();
 }
 
 async function base() {
@@ -100,6 +114,7 @@ async function refresh() {
   curFileId = fileId;
   curUrlGid = gid;
   lastPushedSheet = "";
+  showLoading();
   frame.src = b + (b.indexOf("?") >= 0 ? "&" : "?") + "id=" + encodeURIComponent(fileId) + "&kind=" + encodeURIComponent(kind) + "&z=1";
   msg.style.display = "none";
   frame.style.display = "block";
