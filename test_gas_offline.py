@@ -7052,3 +7052,37 @@ def test_deploy_skips_new_version_when_content_unchanged(mock_client):
     mock_client._request_with_retry = MagicMock(return_value=MagicMock(status_code=200, content=b"{}", json=lambda: {}))
     res2 = mock_client.deploy("dummy_id", deployment_id="dep1", fast=True)
     assert res2["versionNumber"] == 8 and not res2.get("unchanged")
+
+
+def test_ws_look_diagnoses_in_background_like_production(ws_env, monkeypatch):
+    """本番と同じ道: ブック健診は ws_look を待たせず裏で走り、結果は状態に残る（試験だけの分岐を作らない）"""
+    import gas_ws_direct
+    import gas_ws_insights
+    import threading
+    mgr, fc, _ = ws_env
+    monkeypatch.delenv("GAS_WS_SYNC_DIAG", raising=False)
+    release, done = threading.Event(), threading.Event()
+
+    def _payload(*a, **k):
+        release.wait(5)
+        return {"sheets": []}
+
+    def _diagnose(payload):
+        done.set()
+        return [{"text": "裏の健診の気づき", "tag": "x", "sheet": "名簿"}]
+
+    monkeypatch.setattr(gas_ws_direct, "fetch_workbook_payload_for_diagnosis", _payload)
+    monkeypatch.setattr(gas_ws_insights, "diagnose_workbook", _diagnose)
+    res = {"ok": True, "target": {"id": SID_A, "name": "名簿", "kind": "sheet", "url": "https://x/a", "sheet": "名簿"},
+           "sheets": [{"name": "名簿", "rows": 3, "cols": 2}], "range": "A1:B2", "values": [["No", "氏名"], ["1", "佐藤"]],
+           "formulas": [["", ""], ["", ""]]}
+    monkeypatch.setattr(gas_ws_direct.DirectRunner, "look", lambda *a, **k: res)
+    fc.meta[SID_A] = {"id": SID_A, "name": "名簿", "mimeType": gw.MIME_SHEET}
+    out = mgr.look(target=SID_A, range="A1:B2")
+    assert "裏の健診の気づき" not in out and not done.is_set()
+    release.set()
+    for _ in range(200):
+        if SID_A in (mgr._load().get("book_diagnosis") or {}):
+            break
+        time.sleep(0.02)
+    assert mgr._load()["book_diagnosis"][SID_A]["findings"][0]["text"] == "裏の健診の気づき"

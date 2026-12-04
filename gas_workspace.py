@@ -1870,10 +1870,7 @@ class WorkspaceManager:
         insights = res.get("insights")
         diff_cells = [] if keeps_shape else list(res.get("diff_cells") or [])
         verify = res.get("verify") or {"ok": True, "checks": [], "mismatch": []}
-        sync_diag = (
-            os.environ.get("GAS_WS_SYNC_DIAG", "0").strip() == "1"
-            or bool(os.environ.get("PYTEST_CURRENT_TEST"))
-        )
+        sync_diag = os.environ.get("GAS_WS_SYNC_DIAG", "0").strip() == "1"
         op_cats = {(self.catalog.by_name.get(o.get("shelf")) or {}).get("cat") for o in (ops or []) if isinstance(o, dict)}
         want_tags = set()
         if op_cats & {"集計", "計算"}:
@@ -2424,7 +2421,7 @@ class WorkspaceManager:
                 import gas_ws_insights
                 ins = []
                 # 初回ブック健診（全シート総当たり）。通常はバックグラウンド非同期で走らせて ws_look() を即返却し、
-                # 次回以降にキャッシュ済み診断を即座に返す（GAS_WS_SYNC_DIAG=1 または pytest 時は同期実行）
+                # 次回以降にキャッシュ済み診断を即座に返す（GAS_WS_SYNC_DIAG=1 のときだけ同期実行）
                 diag_map = st.setdefault("book_diagnosis", {})
                 needs_diag = bool(
                     sid_lk
@@ -2435,10 +2432,7 @@ class WorkspaceManager:
                     )
                     and not st.get("direct_off")
                 )
-                sync_diag = (
-                    os.environ.get("GAS_WS_SYNC_DIAG", "0").strip() == "1"
-                    or bool(os.environ.get("PYTEST_CURRENT_TEST"))
-                )
+                sync_diag = os.environ.get("GAS_WS_SYNC_DIAG", "0").strip() == "1"
                 if needs_diag and sync_diag:
                     import gas_ws_direct
                     t0 = time.perf_counter()
