@@ -573,7 +573,21 @@ def test_local_window_ui_cache_gate_and_embed(tmp_path, monkeypatch):
         "config": {"aiModel": "sonnet"},
     })
     assert w._has_ui_cache() is True
+    # 鍵は偽の控えから取る（本物の控え .ws_state に試験の鍵を書かない）
+    saved = []
+
+    class _Mgr:
+        def _load(self):
+            return {"direct_token": {"token": "TOK_WIN", "until": 9999999999}}
+
+        def _save(self, st):
+            saved.append(st)
+
+    monkeypatch.setattr(w, "_get_ws_manager", lambda: _Mgr())
+    monkeypatch.setattr(D, "_ensure_keeper", lambda mgr: None)
     html = w.render_local_window_html("SS_FAST_1", "sheet", 18766)
+    assert '"oauthToken":"TOK_WIN"' in html
+    assert saved and saved[-1]["direct_token"]["token"] == "TOK_WIN"
     assert "window.__comboLocalBridge=" in html
     assert '"myId":"M1"' in html
     assert '"aiModel":"sonnet"' in html

@@ -36,3 +36,13 @@ def _offline_request(self, method, url, *args, **kwargs):
 def _no_outside_network(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", _local_only_getaddrinfo)
     monkeypatch.setattr(requests.Session, "request", _offline_request)
+
+
+# 2026-12-05: 前の試験が分け合う鍵（gas_ws_direct._TOK）に偽の鍵を残し、後の試験がそれを本物の控えへ書いて、
+# 受け手が偽の鍵で Sheets API に断られていた。試験ごとに分け合う鍵を空に戻す。
+@pytest.fixture(autouse=True)
+def _fresh_direct_token():
+    import gas_ws_direct
+    gas_ws_direct._TOK.update(token="", until=0.0, last_use=0.0)
+    yield
+    gas_ws_direct._TOK.update(token="", until=0.0, last_use=0.0)
