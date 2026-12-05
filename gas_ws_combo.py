@@ -1760,14 +1760,6 @@ class ComboLocalWatcher:
         cfg = c.get("config")
         return bool(isinstance(q, dict) and q.get("ok") and isinstance(cfg, dict))
 
-    def _ws_mgr(self):
-        mgr = getattr(self, "_cached_ws_mgr", None)
-        if mgr is None:
-            import gas_workspace
-            mgr = gas_workspace.WorkspaceManager(client=self.client)
-            self._cached_ws_mgr = mgr
-        return mgr
-
     def _cached_sidebar_html(self):
         here = Path(__file__).resolve().parent
         deps = [
@@ -1793,7 +1785,7 @@ class ComboLocalWatcher:
         oauth_tok = ""
         try:
             import gas_ws_direct
-            mgr = self._ws_mgr()
+            mgr = self._get_ws_manager()
             st_ws = mgr._load()
             oauth_tok = gas_ws_direct.DirectRunner(mgr)._token(st_ws)
             if st_ws.get("direct_token"):
@@ -1857,7 +1849,7 @@ class ComboLocalWatcher:
         if fn_name in ("comboLook", "comboInit") and kind != "doc" and tid:
             try:
                 import gas_ws_direct
-                mgr = self._ws_mgr()
+                mgr = self._get_ws_manager()
                 st_ws = mgr._load()
                 if not st_ws.get("direct_off"):
                     runner = gas_ws_direct.DirectRunner(mgr)
