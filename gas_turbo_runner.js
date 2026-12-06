@@ -33,6 +33,10 @@ function createOptionalFormulaEval(HF) {
         if (sid === undefined) return { ok: false };
         const val = hf.getCellValue({ sheet: sid, row: req.row, col: req.col });
         if (val && typeof val === "object" && typeof val.value === "string") {
+          // HyperFormula が未対応関数（#NAME?）や解析不能（#ERROR!）を返した場合は実機 GAS へフォールバックする
+          if (val.type === "NAME" || val.type === "ERROR" || val.type === "LIC" || val.value === "#NAME?" || val.value === "#ERROR!" || val.value === "#LIC!") {
+            return { ok: false };
+          }
           return { ok: true, value: val.value };
         }
         if (val === null || val === undefined) return { ok: true, value: "" };

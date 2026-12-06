@@ -2132,6 +2132,234 @@ def test_phase3_6_sheet_getrange_cross_sheet_and_get_selection():
     assert out["retText"] == "合計先|B2:C3|B2|データ"
 
 
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase4_1_worker_structured_clone_and_comment_guard():
+    """Worker.postMessage 相当の structuredClone が通り、コメント内 async 等で誤フォールバックしないこと"""
+    import subprocess
+    js = r"""
+const { comboMacroRunnerCore } = require("./gas_turbo_core.js");
+const core = comboMacroRunnerCore();
+const out = core.run({
+  src: '// async Function() eval()\nfunction m() { var s = "async await"; var sh = SpreadsheetApp.getActiveSheet(); sh.getRange("A1").setFontColor("#ff0000"); return "赤に変更しました"; }',
+  name: "m", ssId: "S1", sheetName: "Sheet1",
+  pre: { properties: { title: "T" }, sheets: [{ properties: { sheetId: 0, title: "Sheet1", gridProperties: { rowCount: 10, columnCount: 5 } }, data: [{ startRow: 0, startColumn: 0, rowData: [{ values: [{ userEnteredValue: { stringValue: "タイトル" } }] }] }] }] }
+});
+if (out.kind !== "done") throw new Error("expected done: " + out.reason);
+if (Object.keys(out.requests).includes("push")) throw new Error("requests has own push");
+structuredClone(out);
+console.log("OK:" + out.retText);
+"""
+    p = subprocess.run(["node", "-e", js], cwd=str(HERE), capture_output=True, text=True, encoding="utf-8")
+    assert p.returncode == 0, p.stderr
+    assert "OK:赤に変更しました" in p.stdout
+
+
+def test_phase4_2_regex_literal_strip_and_guards():
+    """正規表現リテラル内の //・'・/* でコメント/文字列除去や削除・禁止ガードが破られないこと"""
+    c1 = r'var re = /https:\/\//; sheet.deleteSheet(sheet);'
+    assert D._check_script_delete_guard(c1) is not None
+    c2 = """var re = /'/; sheet.deleteSheet(sheet); var q = "'";"""
+    assert D._check_script_delete_guard(c2) is not None
+    c3 = r'var re = /a\/\*b/; sheet.getRange("A1").setValue("Session");'
+    no_comm, bare = D._strip_script_comments_and_strings(c3)
+    assert 'sheet.getRange("A1").setValue("Session")' in no_comm
+    assert 'sheet.getRange("").setValue("")' in bare
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase4_3_shift_errors_and_fp_detection(tmp_path, monkeypatch):
+    """行挿入・行削除でシフトした先の新規数式エラー検知と指紋による手修正検知が働くこと"""
+    monkeypatch.setattr(D, "TURBO_LOG_FILE", tmp_path / ".ws_turbo_fallbacks.tsv")
+
+    class DummyMgr:
+        _script_pre = None
+
+        def _cached_table(self, st, tgt):
+            return {"sheet": "データ", "sheets": ["データ"]}
+
+    def mk_pre():
+        return _sample_sheet("データ")
+
+    post_ins = mk_pre()
+    post_ins["sheets"][0]["properties"]["gridProperties"]["rowCount"] = 21
+    post_ins["sheets"][0]["data"][0]["rowData"].insert(0, {"values": []})
+    post_ins["sheets"][0]["data"][0]["rowData"][2]["values"][1] = {
+        "userEnteredValue": {"formulaValue": "=1/0"},
+        "effectiveValue": {"errorValue": {"type": "DIVIDE_BY_ZERO", "message": "div0"}},
+        "formattedValue": "#DIV/0!",
+    }
+    runner = D.DirectRunner(DummyMgr())
+    runner._call = lambda st, method, url, params=None, json=None: mk_pre() if method == "GET" else {"replies": [], "updatedSpreadsheet": post_ins}
+    st = {"direct_token": {"token": "tok"}}
+    res = runner._try_script(st, {"id": "SS1", "kind": "sheet", "sheet": "データ"}, {
+        "shelf": "script", "code": 'sheet.getRange("B2").setFormula("=1/0");\nsheet.insertRowBefore(1);',
+    })
+    assert res and res["ok"] is True
+    assert any("新しいエラー" in n and "B3" in n for n in res["notes"])
+
+    fp_before = st["direct_ledger"][-1]["fp"]
+    post_edited = mk_pre()
+    post_edited["sheets"][0]["properties"]["gridProperties"]["rowCount"] = 21
+    post_edited["sheets"][0]["data"][0]["rowData"].insert(0, {"values": []})
+    post_edited["sheets"][0]["data"][0]["rowData"][2]["values"][1] = {"userEnteredValue": {"numberValue": 999}}
+    assert runner._fp(D.Snapshot(post_edited), st["direct_ledger"][-1]["touched"]) != fp_before
+
+
+def test_phase4_4_try_do_partial_write_ledger_backup(monkeypatch):
+    """try_do の書き込み途中失敗＋ロールバック失敗時に direct_ledger へ D番号が記録されること"""
+    class DummyMgr:
+        _light_seen = None
+        _light_full = None
+
+        def _cached_table(self, st, tgt):
+            return {"sheet": "データ"}
+
+    runner = D.DirectRunner(DummyMgr())
+    calls = {"n": 0}
+
+    def fake_call(st, method, url, params=None, json=None):
+        if method == "GET":
+            return _sample_sheet("データ")
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"updatedCells": 1}
+        raise ConnectionError("net down")
+
+    monkeypatch.setattr(runner, "_call", fake_call)
+    st = {"direct_token": {"token": "tok"}}
+    tgt = {"id": "SS1", "kind": "sheet", "sheet": "データ"}
+    res = runner.try_do(st, tgt, [
+        {"shelf": "format", "range": "A1", "bg": "#ffff00"},
+        {"shelf": "write", "cells": {"B2": 999}},
+    ])
+    assert res and res["ok"] is False and res["partial_write"] is True and res["rolled_back"] is False
+    assert str(res.get("backup", "")).startswith("D")
+    assert len(st.get("direct_ledger") or []) == 1
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase4_5_formulas_and_hf_error_fallback():
+    """COUNT/SUMIF/MOD/INDEX/COUNTIF の互換修正と HyperFormula の #NAME? フォールバック"""
+    import subprocess
+    pre = _sample_sheet("データ")
+    pre["sheets"][0]["data"][0]["rowData"] = [
+        {"values": [
+            {"userEnteredValue": {"numberValue": 1}, "effectiveValue": {"numberValue": 1}, "formattedValue": "1"},
+            {"userEnteredValue": {"formulaValue": "=1/0"}, "effectiveValue": {"errorValue": {"type": "DIVIDE_BY_ZERO"}}, "formattedValue": "#DIV/0!"},
+            {"userEnteredValue": {"numberValue": 2}, "effectiveValue": {"numberValue": 2}, "formattedValue": "2"},
+            {"userEnteredValue": {"numberValue": 10}, "effectiveValue": {"numberValue": 10}, "formattedValue": "10"},
+            {"userEnteredValue": {"numberValue": 20}, "effectiveValue": {"numberValue": 20}, "formattedValue": "20"},
+            {"userEnteredValue": {"numberValue": 30}, "effectiveValue": {"numberValue": 30}, "formattedValue": "30"},
+        ]},
+        {"values": [
+            {"userEnteredValue": {"numberValue": 0.5}, "effectiveValue": {"numberValue": 0.5}, "formattedValue": "0.5"},
+            {"userEnteredValue": {"numberValue": 10}, "effectiveValue": {"numberValue": 10}, "formattedValue": "10"},
+            {"userEnteredValue": {"numberValue": 20}, "effectiveValue": {"numberValue": 20}, "formattedValue": "20"},
+        ]},
+    ]
+    out = D.run_script_core({
+        "src": (
+            'function __ws_script__() {\n'
+            '  var sh = SpreadsheetApp.getActiveSheet();\n'
+            '  var r1 = sh.getRange("A3").setFormula("=COUNT(A1:C1)").getValue();\n'
+            '  var r2 = sh.getRange("B3").setFormula("=SUMIF(D1:F1, \\">0\\", A1:C1)").getValue();\n'
+            '  var r3 = sh.getRange("C3").setFormula("=MOD(0.3, 0.1)").getValue();\n'
+            '  var r4 = sh.getRange("D3").setFormula("=INDEX(A2:C2, 2)").getValue();\n'
+            '  var r5 = sh.getRange("E3").setFormula("=COUNTIF(A2:C2, \\">.5\\")").getValue();\n'
+            '  var r6 = sh.getRange("F3").setFormula("=COUNTIF(A2:C2, \\"010\\")").getValue();\n'
+            '  return [r1, r2, r3, r4, r5, r6].join("|");\n'
+            '}\n'
+        ),
+        "name": "__ws_script__", "ssId": "S1", "sheetName": "データ", "pre": pre,
+    })
+    assert out["kind"] == "done"
+    assert out["retText"] == "2|#DIV/0!|0|10|2|1"
+
+    out_idx0 = D.run_script_core({
+        "src": 'function __ws_script__() { var sh = SpreadsheetApp.getActiveSheet(); return sh.getRange("A3").setFormula("=INDEX(A1:C2, 0, 2)").getValue(); }',
+        "name": "__ws_script__", "ssId": "S1", "sheetName": "データ", "pre": pre,
+    })
+    assert out_idx0["kind"] == "fallback"
+
+    # HyperFormula が #NAME? を返す場合は ok:false でフォールバックすること
+    hf_js = r"""
+const fs = require("fs");
+const src = fs.readFileSync("gas_turbo_runner.js", "utf8");
+const m = src.match(/function createOptionalFormulaEval[\s\S]*?\n\}/);
+const fn = new Function(m[0] + "; return createOptionalFormulaEval;")();
+const ev = fn({
+  buildFromSheets: () => ({
+    getSheetId: () => 0,
+    getCellValue: () => ({ type: "NAME", value: "#NAME?" }),
+    destroy: () => {}
+  })
+});
+const r = ev({ sheets: { S1: [["=QUERY()"]] }, sheet: "S1", row: 0, col: 0 });
+if (r.ok !== false) throw new Error("expected ok:false, got " + JSON.stringify(r));
+console.log("HF_OK");
+"""
+    p = subprocess.run(["node", "-e", hf_js], cwd=str(HERE), capture_output=True, text=True, encoding="utf-8")
+    assert p.returncode == 0 and "HF_OK" in p.stdout, p.stderr
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase4_6_text_format_runs_and_cell_parity():
+    """textFormatRuns の sort/delete ガード、insertRowBefore書式、書式後@変換、空白付TRUE、結合部分消去、partial _bounds"""
+    pre_runs = _sample_sheet("データ")
+    pre_runs["sheets"][0]["data"][0]["rowData"].pop()  # 数式行を除く
+    pre_runs["sheets"][0]["data"][0]["rowData"][1]["values"][0]["textFormatRuns"] = [{"startIndex": 0, "format": {"bold": True}}]
+
+    for body in ('sh.getRange("A1:B2").sort({column: 1, ascending: true});', 'sh.deleteRow(2);', 'sh.deleteColumn(1);'):
+        out_r = D.run_script_core({
+            "src": f'function __ws_script__() {{ var sh = SpreadsheetApp.getActiveSheet(); {body} }}',
+            "name": "__ws_script__", "ssId": "S1", "sheetName": "データ", "guardDelete": False, "pre": pre_runs,
+        })
+        assert out_r["kind"] == "fallback"
+
+    # setNumberFormat("0.00") 直後の setNumberFormat("@") は古い formattedValue を使わずフォールバックすること
+    out_nf = D.run_script_core({
+        "src": 'function __ws_script__() { var sh = SpreadsheetApp.getActiveSheet(); var r = sh.getRange("B2"); r.setNumberFormat("0.00"); r.setNumberFormat("@"); return r.getValue(); }',
+        "name": "__ws_script__", "ssId": "S1", "sheetName": "データ", "pre": _sample_sheet("データ"),
+    })
+    assert out_nf["kind"] == "fallback"
+
+    # " TRUE " が boolValue: true になること
+    out_bool = D.run_script_core({
+        "src": 'function __ws_script__() { var sh = SpreadsheetApp.getActiveSheet(); sh.getRange("A2").setValue(" TRUE "); }',
+        "name": "__ws_script__", "ssId": "S1", "sheetName": "データ", "pre": _sample_sheet("データ"),
+    })
+    assert out_bool["kind"] == "done"
+    assert out_bool["requests"][0]["updateCells"]["rows"][0]["values"][0]["userEnteredValue"] == {"boolValue": True}
+
+    # 結合範囲 D1:F1 の非左上 E1 への clearContent() がフォールバックすること
+    pre_mg = _sample_sheet("データ")
+    pre_mg["sheets"][0]["merges"] = [{"sheetId": 101, "startRowIndex": 0, "endRowIndex": 1, "startColumnIndex": 3, "endColumnIndex": 6}]
+    out_mg = D.run_script_core({
+        "src": 'function __ws_script__() { var sh = SpreadsheetApp.getActiveSheet(); sh.getRange("E1").clearContent(); }',
+        "name": "__ws_script__", "ssId": "S1", "sheetName": "データ", "guardDelete": False, "pre": pre_mg,
+    })
+    assert out_mg["kind"] == "fallback"
+
+    # _prime_before で partial_range の _bounds が正しく保存されること
+    import threading
+    import gas_workspace as W
+    mgr = W.WorkspaceManager()
+    saved = {}
+    st_fake = {"target": {"id": "SS_LG", "kind": "sheet", "sheet": "大表"}}
+    mgr._load = lambda: dict(st_fake)
+    mgr._save = lambda s: saved.update(s)
+    th = threading.Thread(target=lambda: None)
+    th.start()
+    th.join()
+    mgr._script_pre = {
+        "sid": "SS_LG", "sheet": "大表", "partial_range": "A200:B205", "th": th,
+        "json": {"sheets": [{"properties": {"sheetId": 1, "title": "大表"}, "data": [{"startRow": 199, "startColumn": 0, "rowData": [{"values": [{"userEnteredValue": {"stringValue": "項目"}, "formattedValue": "項目"}]}]}]}]},
+    }
+    mgr._prime_before()
+    assert saved["last_sheet_values"]["SS_LG:大表"]["_bounds"] == "200,1,205,2"
+
+
+
 
 
 

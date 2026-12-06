@@ -182,10 +182,10 @@ _CORE = {}
 
 
 def _strip_script_comments_and_strings(code):
-    """JS のコメント・文字列リテラル・テンプレートリテラル（${...} 補間対応）を文字単位で分離する。
+    """JS のコメント・文字列・正規表現・テンプレートリテラル（${...} 補間対応）を文字単位で分離する。
     戻り値: (no_comments, bare)
-      - no_comments: コメントのみ空白化し、単純文字列リテラルは残した文字列（角括弧アクセス検査用）
-      - bare: コメントを空白化・文字列リテラル部分を "" に潰した文字列（禁止語・ドット呼び出し検査用）
+      - no_comments: コメントのみ空白化し、単純文字列・正規表現リテラルは残した文字列（角括弧アクセス検査用）
+      - bare: コメントを空白化・文字列を ""、正規表現を /(?:)/ に潰した文字列（禁止語・ドット呼び出し検査用）
     """
     src = str(code or "")
     n = len(src)
@@ -194,6 +194,14 @@ def _strip_script_comments_and_strings(code):
     no_comm = []
     bare = []
     tpl_braces = []
+    # 直前トークンがこれらなら '/' は除算ではなく正規表現リテラル開始とみなす
+    regex_prev = {
+        "", "(", "[", "{", ",", ";", ":", "=", "?", "!", "&", "|", "^", "~",
+        "+", "-", "*", "/", "%", "<", ">",
+        "return", "case", "throw", "in", "instanceof", "typeof", "void",
+        "delete", "new", "yield", "await", "of", "else", "do",
+    }
+    prev_tok = ""
     i = 0
 
     def _scan_tpl(pos):
@@ -227,6 +235,34 @@ def _strip_script_comments_and_strings(code):
             bare.append(nl)
             i = j
             continue
+        if ch == "/" and prev_tok in regex_prev:
+            j = i + 1
+            in_cls = False
+            closed = False
+            while j < n:
+                c2 = src[j]
+                if c2 == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c2 in "\r\n":
+                    break
+                if c2 == "[":
+                    in_cls = True
+                elif c2 == "]" and in_cls:
+                    in_cls = False
+                elif c2 == "/" and not in_cls:
+                    j += 1
+                    while j < n and src[j].isalpha():
+                        j += 1
+                    closed = True
+                    break
+                j += 1
+            if closed:
+                no_comm.append(src[i:j])
+                bare.append("/(?:)/")
+                prev_tok = "lit"
+                i = j
+                continue
         if ch in ("'", '"'):
             j = i + 1
             while j < n:
@@ -242,6 +278,7 @@ def _strip_script_comments_and_strings(code):
             lit = src[i:j]
             no_comm.append(lit)
             bare.append('""')
+            prev_tok = "lit"
             i = j
             continue
         if ch == "`":
@@ -250,10 +287,12 @@ def _strip_script_comments_and_strings(code):
                 lit = src[i:end_pos]
                 no_comm.append(lit)
                 bare.append('""')
+                prev_tok = "lit"
             else:
                 no_comm.append('""+(')
                 bare.append('""+(')
                 tpl_braces.append(0)
+                prev_tok = "("
             i = end_pos
             continue
         if tpl_braces:
@@ -269,13 +308,34 @@ def _strip_script_comments_and_strings(code):
                         no_comm.append(')+(')
                         bare.append(')+(')
                         tpl_braces.append(0)
+                        prev_tok = "("
                     else:
                         no_comm.append(')+""')
                         bare.append(')+""')
+                        prev_tok = "lit"
                     i = end_pos
                     continue
+        if ch.isalpha() or ch in ("_", "$"):
+            j = i + 1
+            while j < n and (src[j].isalnum() or src[j] in ("_", "$")):
+                j += 1
+            ident = src[i:j]
+            no_comm.append(ident)
+            bare.append(ident)
+            prev_tok = ident
+            i = j
+            continue
+        if ch in ("+", "-") and i + 1 < n and src[i + 1] == ch:
+            tok = ch + ch
+            no_comm.append(tok)
+            bare.append(tok)
+            prev_tok = tok
+            i += 2
+            continue
         no_comm.append(ch)
         bare.append(ch)
+        if not ch.isspace():
+            prev_tok = "0" if ch.isdigit() else ch
         i += 1
     return "".join(no_comm), "".join(bare)
 
@@ -2250,10 +2310,14 @@ class DirectRunner:
             ent = snap.sheets.get(shn) or {}
             p = ent.get("props") or {}
             if r1 == 0:
+                cells = ent.get("cells") or {}
                 parts.append([shn, p.get("title"), p.get("hidden"), p.get("tabColorStyle"), p.get("gridProperties"), ent.get("filter"),
                               ent.get("cf_rules"),
                               sorted(ent.get("colpx", {}).items()), sorted(ent.get("rowpx", {}).items()),
-                              sorted(ent.get("colhid", {}).items()), sorted(ent.get("rowhid", {}).items())])
+                              sorted(ent.get("colhid", {}).items()), sorted(ent.get("rowhid", {}).items()),
+                              [[rc, (c_obj or {}).get("userEnteredValue"), clean_format((c_obj or {}).get("userEnteredFormat")),
+                                (c_obj or {}).get("note") or "", (c_obj or {}).get("dataValidation")]
+                               for rc, c_obj in sorted(cells.items())]])
             else:
                 parts.append([shn, [[(ent.get("cells") or {}).get((r, c), {}).get("userEnteredValue"),
                                      clean_format((ent.get("cells") or {}).get((r, c), {}).get("userEnteredFormat")),
@@ -2266,9 +2330,13 @@ class DirectRunner:
     def _errors(snap, touched):
         out = {}
         for shn, r1, c1, r2, c2 in touched:
-            if r1 == 0:
-                continue
             cells = (snap.sheets.get(shn) or {}).get("cells") or {}
+            if r1 == 0:
+                for (r, c), cell_obj in cells.items():
+                    ev = ((cell_obj or {}).get("effectiveValue") or {}).get("errorValue")
+                    if ev and ERR_LABEL.get(ev.get("type"), "x") != "":
+                        out[f"{shn}!{col_letter(c)}{r}"] = ERR_LABEL.get(ev.get("type")) or "#" + str(ev.get("type"))
+                continue
             for r in range(r1, r2 + 1):
                 for c in range(c1, c2 + 1):
                     ev = ((cells.get((r, c)) or {}).get("effectiveValue") or {}).get("errorValue")
@@ -2592,8 +2660,9 @@ class DirectRunner:
         except PartialBatchWriteError as pe:
             out_t_pe = {k: tgt[k] for k in ("id", "name", "kind", "url") if tgt.get(k)}
             out_t_pe["sheet"] = sheet
-            safe_u = [u for u in (undo if locals().get("undo") else []) if isinstance(u, dict) and ("updateCells" in u or "repeatCell" in u)]
-            has_struct_u = bool(locals().get("undo")) and len(safe_u) != len(undo)
+            undo_all = list(locals().get("undo") or [])
+            safe_u = [u for u in undo_all if isinstance(u, dict) and ("updateCells" in u or "repeatCell" in u)]
+            has_struct_u = bool(undo_all) and len(safe_u) != len(undo_all)
             rb_ok = False
             if safe_u and not has_struct_u:
                 try:
@@ -2602,41 +2671,91 @@ class DirectRunner:
                     rb_ok = True
                 except Exception:
                     rb_ok = False
-            msg_pe = f"{pe}（" + ("先行分を自動ロールバックしました" if rb_ok else "二重実行防止のため再実行せず停止しました") + "）"
+            backup_pe = 0
+            if not rb_ok and undo_all:
+                led_pe = st.setdefault("direct_ledger", [])
+                n_pe = max([x["n"] for x in led_pe], default=0) + 1
+                led_pe.append({
+                    "n": n_pe, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ts": time.time(),
+                    "id": tgt["id"], "name": tgt.get("name", ""), "sheet": sheet,
+                    "what": f"direct(分割途中失敗の控え): {pe.sent}/{pe.total}",
+                    "undo": undo_all, "touched": list(locals().get("touched_pre") or []),
+                    "fp": None, "ranges": list(locals().get("after_ranges_pre") or []), "shape": bool(locals().get("wrote")),
+                })
+                del led_pe[:-LEDGER_KEEP]
+                backup_pe = f"D{n_pe}"
+            msg_pe = f"{pe}（" + ("先行分を自動ロールバックしました" if rb_ok else ("二重実行防止のため再実行せず停止しました" + (f"。復旧後に ws_undo(backup='{backup_pe}', ok=True) で戻せます" if backup_pe else ""))) + "）"
             st["direct_last_skip"] = msg_pe[:200]
-            return {"ok": False, "partial_write": True, "rolled_back": rb_ok, "target": out_t_pe, "error": msg_pe, "direct": True}
+            ret_pe = {"ok": False, "partial_write": True, "rolled_back": rb_ok, "target": out_t_pe, "error": msg_pe, "direct": True}
+            if backup_pe:
+                ret_pe["backup"] = backup_pe
+            return ret_pe
         except (Skip, DirectError) as e:
             if locals().get("wrote_phase"):
                 out_t_w = {k: tgt[k] for k in ("id", "name", "kind", "url") if tgt.get(k)}
                 out_t_w["sheet"] = sheet
+                undo_w = list(locals().get("undo") or [])
                 rb_w = False
-                if locals().get("undo"):
+                if undo_w:
                     try:
-                        for u_ch in chunk_batch_requests(undo):
+                        for u_ch in chunk_batch_requests(undo_w):
                             self._call(st, "POST", SHEETS + tgt["id"] + ":batchUpdate", json={"requests": u_ch})
                         rb_w = True
                     except Exception:
                         rb_w = False
-                msg_w = f"書き込み途中で通信失敗: {e}（" + ("先行分を自動ロールバックしました" if rb_w else "二重実行防止のため停止しました") + "）"
+                backup_w = 0
+                if not rb_w and undo_w:
+                    led_w = st.setdefault("direct_ledger", [])
+                    n_w = max([x["n"] for x in led_w], default=0) + 1
+                    led_w.append({
+                        "n": n_w, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ts": time.time(),
+                        "id": tgt["id"], "name": tgt.get("name", ""), "sheet": sheet,
+                        "what": "direct(書き込み途中失敗の控え)",
+                        "undo": undo_w, "touched": list(locals().get("touched_pre") or []),
+                        "fp": None, "ranges": list(locals().get("after_ranges_pre") or []), "shape": bool(locals().get("wrote")),
+                    })
+                    del led_w[:-LEDGER_KEEP]
+                    backup_w = f"D{n_w}"
+                msg_w = f"書き込み途中で通信失敗: {e}（" + ("先行分を自動ロールバックしました" if rb_w else ("二重実行防止のため停止しました" + (f"。復旧後に ws_undo(backup='{backup_w}', ok=True) で戻せます" if backup_w else ""))) + "）"
                 st["direct_last_skip"] = msg_w[:200]
-                return {"ok": False, "partial_write": True, "rolled_back": rb_w, "target": out_t_w, "error": msg_w, "direct": True}
+                ret_w = {"ok": False, "partial_write": True, "rolled_back": rb_w, "target": out_t_w, "error": msg_w, "direct": True}
+                if backup_w:
+                    ret_w["backup"] = backup_w
+                return ret_w
             st["direct_last_skip"] = str(e)[:200]
             return None
         except Exception as e:     # まだ何も書いていない場合のみエンジンの道へ回す（書いた後は二重実行防止のため止める）
             if locals().get("wrote_phase"):
                 out_t_w2 = {k: tgt[k] for k in ("id", "name", "kind", "url") if tgt.get(k)}
                 out_t_w2["sheet"] = sheet
+                undo_w2 = list(locals().get("undo") or [])
                 rb_w2 = False
-                if locals().get("undo"):
+                if undo_w2:
                     try:
-                        for u_ch in chunk_batch_requests(undo):
+                        for u_ch in chunk_batch_requests(undo_w2):
                             self._call(st, "POST", SHEETS + tgt["id"] + ":batchUpdate", json={"requests": u_ch})
                         rb_w2 = True
                     except Exception:
                         rb_w2 = False
-                msg_w2 = f"書き込み途中で失敗（{type(e).__name__}: {e}・" + ("先行分を自動ロールバックしました" if rb_w2 else "二重実行防止のため停止しました") + "）"
+                backup_w2 = 0
+                if not rb_w2 and undo_w2:
+                    led_w2 = st.setdefault("direct_ledger", [])
+                    n_w2 = max([x["n"] for x in led_w2], default=0) + 1
+                    led_w2.append({
+                        "n": n_w2, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ts": time.time(),
+                        "id": tgt["id"], "name": tgt.get("name", ""), "sheet": sheet,
+                        "what": "direct(書き込み途中失敗の控え)",
+                        "undo": undo_w2, "touched": list(locals().get("touched_pre") or []),
+                        "fp": None, "ranges": list(locals().get("after_ranges_pre") or []), "shape": bool(locals().get("wrote")),
+                    })
+                    del led_w2[:-LEDGER_KEEP]
+                    backup_w2 = f"D{n_w2}"
+                msg_w2 = f"書き込み途中で失敗（{type(e).__name__}: {e}・" + ("先行分を自動ロールバックしました" if rb_w2 else ("二重実行防止のため停止しました" + (f"。復旧後に ws_undo(backup='{backup_w2}', ok=True) で戻せます" if backup_w2 else ""))) + "）"
                 st["direct_last_skip"] = msg_w2[:200]
-                return {"ok": False, "partial_write": True, "rolled_back": rb_w2, "target": out_t_w2, "error": msg_w2, "direct": True}
+                ret_w2 = {"ok": False, "partial_write": True, "rolled_back": rb_w2, "target": out_t_w2, "error": msg_w2, "direct": True}
+                if backup_w2:
+                    ret_w2["backup"] = backup_w2
+                return ret_w2
             st["direct_last_skip"] = f"{type(e).__name__}: {e}"[:200]
             return None
         # ここから先は書いた後。失敗してもエンジンの道へは回さない（二重に書かない）
@@ -2897,8 +3016,8 @@ class DirectRunner:
         if not partial_range and len(fetch_sheets) == 1:
             dims_map = tc.get("sheet_dims") or {}
             d_sh = dims_map.get(sheet) if isinstance(dims_map, dict) else None
-            est_r = int((d_sh or {}).get("rows") or 0)
-            est_c = int((d_sh or {}).get("cols") or 0)
+            est_r = int((d_sh or {}).get("maxRows") or (d_sh or {}).get("rows") or 0)
+            est_c = int((d_sh or {}).get("maxCols") or (d_sh or {}).get("cols") or 0)
             if est_r * est_c > TURBO_LARGE_CELLS:
                 partial_range = infer_large_sheet_partial_range(code, max_rows=est_r, max_cols=est_c)
         fb_logged = False

@@ -906,10 +906,29 @@ class WorkspaceManager:
                 sp_box["th"].join(30)
                 pre_j = sp_box.get("json")
                 if isinstance(pre_j, dict) and pre_j.get("sheets"):
+                    pr_str = str(sp_box.get("partial_range") or "").strip().upper()
+                    pr_bounds = None
+                    if pr_str:
+                        m_pr = re.fullmatch(r"([A-Z]+)(\d+):([A-Z]+)(\d+)", pr_str)
+                        if m_pr:
+                            def _col_i(col_s):
+                                v = 0
+                                for ch in col_s:
+                                    v = v * 26 + (ord(ch) - 64)
+                                return v
+                            pr_bounds = (int(m_pr.group(2)), _col_i(m_pr.group(1)), int(m_pr.group(4)), _col_i(m_pr.group(3)))
                     d_sh0 = pre_j["sheets"][0]
                     rd0 = ((d_sh0.get("data") or [{}])[0]).get("rowData") or []
-                    tb0 = gas_ws_direct._find_table_direct(rd0, merges=d_sh0.get("merges") or [])
                     snap0 = gas_ws_direct.Snapshot(pre_j)
+                    if pr_bounds is not None:
+                        _, _, a_map0 = gas_ws_direct.snapshot_to_grids(snap0, tgt["sheet"], None)
+                        st_now0 = self._load()
+                        if st.get("direct_token"):
+                            st_now0["direct_token"] = st["direct_token"]
+                        self._save_sheet_vals(st_now0, tgt["id"], tgt["sheet"], a_map0, bounds=pr_bounds)
+                        self._save(st_now0)
+                        return
+                    tb0 = gas_ws_direct._find_table_direct(rd0, merges=d_sh0.get("merges") or [])
                     if tb0:
                         light = {"snap": snap0, "table": tb0, "sheet": tgt["sheet"]}
                     else:
