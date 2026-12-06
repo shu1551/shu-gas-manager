@@ -912,8 +912,14 @@
       if (tryRunMyMacroInBrowser(item, state.curSheet || "", runViaGasQuick)) return;
       runViaGasQuick();
     };
+    if (state.busy || state._quickStarting) {
+      appendLog(els.chatLog, "is-err", "⚠ 別の処理を実行中です", "完了までお待ちください。");
+      return;
+    }
     if (els.chkSync && els.chkSync.checked) {
+      state._quickStarting = true;
       requestLiveSelection(function(live) {
+        state._quickStarting = false;
         applyLiveSelectionResult(live);
         invokeQuickRun(it);
       });
@@ -1922,6 +1928,16 @@
       var it = state.quick.items[state.quick.sel];
       if (it) { quickRunItem(it); return; }
       if (!quickRunFromInput() && (els.askInput.value || "").trim()) onRunAsk();
+    });
+  }
+  if (els.btnQuickPreview) {
+    els.btnQuickPreview.addEventListener("click", function() {
+      var it = state.quick.items[state.quick.sel];
+      if (!it || it.src !== "my") {
+        if (els.quickNote) els.quickNote.textContent = "試し見はマイマクロを選んでから押してください";
+        return;
+      }
+      tryRunMyMacroInBrowser(it, state.curSheet || "", function() {}, { dryRun: true });
     });
   }
   if (els.btnQuickReload) {

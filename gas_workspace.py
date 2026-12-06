@@ -786,12 +786,13 @@ class WorkspaceManager:
             return
         self._look(target=target, sheet=sheet)
 
-    def do(self, ops="", target="", ok=False, ask="", sheet=""):
+    def do(self, ops="", target="", ok=False, ask="", sheet="", dry_run=False):
         # 「直前の変更を戻して」だけの頼み＝棚ではなく控えからの戻し（12/4・外れの記録から）
         if ask and not (ops if isinstance(ops, (list, dict)) else str(ops or "").strip()) and PURE_UNDO_RE.match(_nfkc_text(ask).strip()):
             return self.undo()
         tim = _Timer()
         self._tim = tim
+        self._dry_run = bool(dry_run)
         self._after_light = None
         self._light_seen = None
         self._look_memo = {}      # この呼び出しの中だけの表の読みの覚え（書いたら捨てる）
@@ -799,7 +800,7 @@ class WorkspaceManager:
         try:
             self._switch_sheet(target, sheet)
             tim.lap("シート")
-            if not str(target or "").startswith("new:"):
+            if not str(target or "").startswith("new:") and not self._dry_run:
                 self._start_script_pre(ops)          # script の速い道: 今のシートの中身を「前」の読みと同時に読む
                 self._prime_before()                 # 前→後の「前」を撃つ直前に取る
                 tim.lap("前の写し")
@@ -809,6 +810,7 @@ class WorkspaceManager:
                 out = self._do(ops, target, ok, tim)
         finally:
             self._tim = None
+            self._dry_run = False
         tim.lap("返事")
         self.last_timing = tim
         return out + ("\n" + format_timing(tim) if self.timing else "")
@@ -864,13 +866,23 @@ class WorkspaceManager:
             p = self.parse_ops(ops)
             if not (len(p) == 1 and isinstance(p[0], dict) and p[0].get("shelf") == "script"):
                 return
+            op0 = p[0]
+            if op0.get("dry_run") or op0.get("commit_token"):
+                return
             st = self._load()
             tgt = st.get("target") or {}
-            sheet = p[0].get("sheet") or tgt.get("sheet")
+            sheet = op0.get("sheet") or tgt.get("sheet")
             if st.get("direct_off") or tgt.get("kind") != "sheet" or not tgt.get("id") or not sheet:
                 return
             import gas_ws_direct
-            self._script_pre = gas_ws_direct.prefetch_script_pre(self, st, tgt["id"], sheet)
+            p_rng = str(op0.get("partial_range") or "").strip().upper()
+            if not p_rng:
+                tc = self._cached_table(st, tgt) or {}
+                d_sh = (tc.get("sheet_dims") or {}).get(sheet) if isinstance(tc.get("sheet_dims"), dict) else None
+                er, ec = int((d_sh or {}).get("rows") or 0), int((d_sh or {}).get("cols") or 0)
+                if er * ec > gas_ws_direct.TURBO_LARGE_CELLS:
+                    p_rng = gas_ws_direct.infer_large_sheet_partial_range(op0.get("code") or "", er, ec)
+            self._script_pre = gas_ws_direct.prefetch_script_pre(self, st, tgt["id"], sheet, partial_range=p_rng)
         except Exception:
             self._script_pre = None
 
@@ -1859,7 +1871,7 @@ class WorkspaceManager:
 
     def _enrich_do_res(self, st2, res, ops, cur_sh, keeps_shape=False):
         """ws_do(ask/ops) 共通で検算・変更前→後差分・健診のずれ持ち越しを res に付与する。"""
-        if not res.get("ok") or res.get("local_only"):
+        if not res.get("ok") or res.get("local_only") or res.get("dry_run"):
             return
         tgt_out = res.get("target") or res.get("created") or {}
         sid_out = tgt_out.get("id")
@@ -2119,6 +2131,8 @@ class WorkspaceManager:
                     lowered = None
             _dr = gas_ws_direct.DirectRunner(self)
             _dr.ok = bool(ok)      # 映している式のセルへの上書きは承認（ok）で通す
+            _is_dry = bool(getattr(self, "_dry_run", False)) or any(isinstance(o, dict) and o.get("dry_run") for o in (remote_ops or []))
+            _dr.dry_run = _is_dry
             dres = _dr.try_do(st, dt, lowered[0] if lowered else remote_ops, tim)
             if dres is not None and lowered and lowered[1]:
                 dres["changed"] = lowered[1]
@@ -2131,6 +2145,10 @@ class WorkspaceManager:
                         break
                 tim.last = time.perf_counter()
                 return st, dres, key
+            if _is_dry:
+                tim.last = time.perf_counter()
+                return st, {"ok": False, "dry_run": True, "blocked": True, "target": dt,
+                            "error": "ドライランは現在 GASターボ対象のスクリプト操作のみ対応しています（何も書かずに止めました）"}, key
             self._save(st)          # 鍵・乗らなかった理由を残す
         # 呼び直しで二重にならない番号：時間切れで終わった同じ頼みは同じ番号で撃つ
         if extra or not backup:
@@ -2235,6 +2253,22 @@ class WorkspaceManager:
     def format_do(self, res, backup=False):
         tgt = res.get("target") or res.get("created") or {}
         lines = [self._title(tgt)]
+        if res.get("ok") and res.get("dry_run"):
+            pv = res.get("preview") or {}
+            ms_s = f"（{res['dry_run_ms']}ms）" if res.get("dry_run_ms") is not None else ""
+            lines.append(f"【ドライラン（試し撃ち・本番へは書いていません）】{ms_s}")
+            shs = pv.get("sheets") or []
+            sh_txt = f"対象シート: {'・'.join(shs)} ／ " if shs else ""
+            lines.append(
+                f"変更予定: {sh_txt}計 {pv.get('totalCells', 0)} セル"
+                f"（値変更 {pv.get('valueCells', 0)}・うち上書き {pv.get('overwriteCells', 0)}・消去 {pv.get('clearedCells', 0)}・書式 {pv.get('formatCells', 0)}）"
+            )
+            if res.get("diff_cells"):
+                lines.append("変更前→後（抜粋）: " + " ／ ".join(res["diff_cells"][:8]))
+            if res.get("notes"):
+                lines.append("メモ: " + " ／ ".join(res["notes"][:3]))
+            lines.append("このまま本番へ反映するには dry_run を外して実行してください。")
+            return "\n".join(lines[:7])
         if res.get("ok"):
             ch = res.get("changed") or []
             for c in ch[:2]:
@@ -2279,7 +2313,12 @@ class WorkspaceManager:
             lines.append("何も変えていません。ok=True でも撃ちません（式の映しの範囲には書かない）。元のシートの同じ値を直す手に組み直してください。")
         elif res.get("blocked"):
             lines.append("止めました: " + err)
-            lines.append("何も変えていません。消える物をユーザーに見せて確認し、ユーザーの承認の言葉があるときだけ ok=True で撃ち直してください。")
+            if res.get("diff_cells"):
+                lines.append("変更予定（抜粋）: " + " ／ ".join(res["diff_cells"][:6]))
+            if res.get("dry_run"):
+                lines.append("ドライランのため本番シートへは何も書いていません。")
+            else:
+                lines.append("何も変えていません。消える物をユーザーに見せて確認し、ユーザーの承認の言葉があるときだけ ok=True で撃ち直してください。")
         elif res.get("busy"):
             lines.append("失敗: " + err)
         else:
@@ -2292,7 +2331,7 @@ class WorkspaceManager:
                 lines.append(f"やり直し: {res['_fail_count']}/{RETRY_MAX} 回目" + ("（次は止めます）" if res["_fail_count"] >= RETRY_MAX else ""))
         if res.get("created") and not res.get("ok"):
             lines.append("作ったファイルは今の相手として覚えました。やり直しは同じファイルに書きます: " + (res["created"].get("url") or ""))
-        return "\n".join(lines[:5])
+        return "\n".join(lines[:6 if res.get("diff_cells") else 5])
 
     # ------------------------------------------------------------ ws_look
     def _cur_kind(self):

@@ -94,6 +94,7 @@
         </div>
         <div class="pane-footer">
           <button id="btnQuickRun" class="btn btn-primary" type="button">実行</button>
+          <button id="btnQuickPreview" class="btn" type="button" title="本番シートへ書き込まず、変更予定セルと前後差分だけを試し見（ドライラン）します">試し見</button>
           <button id="btnQuickAi" class="btn btn-ai-primary" type="button" title="日本語で頼むと AI がコードを作成し、画面で確認してからマイマクロへ保存します">✨AI作成</button>
           <button id="btnQuickEdit" class="btn" type="button">編集</button>
           <button id="btnQuickAdd" class="btn" type="button" title="コードを直接貼り付けて追加">＋手動</button>
@@ -214,6 +215,16 @@
     </div>
   </div>
 
+  <!-- 進捗＆中断バー（実行中のみ表示） -->
+  <div id="turboProgressBar" style="display:none;align-items:center;gap:4px;padding:3px 6px;background:#eef6ff;border-top:1px solid #bfdbfe;font-size:11px;color:#1e3a8a;box-sizing:border-box;">
+    <span id="turboProgressText" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">処理中…</span>
+    <button id="btnTurboCancel" class="btn" type="button" style="padding:1px 6px;font-size:11px;flex-shrink:0;">中断</button>
+  </div>
+  <!-- Undoスタック可視化バー（幅300px収まり） -->
+  <div id="turboUndoBar" style="display:flex;align-items:center;justify-content:space-between;gap:4px;padding:2px 6px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:10px;color:#475569;box-sizing:border-box;">
+    <span id="turboUndoCount" style="font-weight:bold;flex-shrink:0;">Undo: 0件</span>
+    <span id="turboUndoSummary" style="flex:1;min-width:0;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">履歴なし</span>
+  </div>
   <!-- 下部固定バー -->
   <div class="bottom-bar">
     <button id="btnUndo" class="btn" type="button">↶ 直前を取り消す</button>

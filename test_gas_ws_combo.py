@@ -2636,7 +2636,8 @@ console.log(JSON.stringify(out));
     vals = v["requests"][0]["updateCells"]["rows"]
     assert [r["values"][0]["userEnteredValue"] for r in vals] == [{"numberValue": 123}, {"stringValue": "第1回"}, {"boolValue": True}]
 
-    for k in ["外のサービス", "握りつぶし", "日付", "日付の文字", "棚", "今", "式を読む"]:
+    assert res["式を読む"]["kind"] == "done" and len(res["式を読む"]["requests"]) == 1
+    for k in ["外のサービス", "握りつぶし", "日付", "日付の文字", "棚", "今"]:
         assert res[k]["kind"] == "fallback", (k, res[k])
         assert res[k]["requests"] == []
     assert res["noSrc"] is False and res["backupOn"] is False

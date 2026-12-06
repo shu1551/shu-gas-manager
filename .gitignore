@@ -34,6 +34,7 @@ queue/
 ws_trial/
 ws_trial/runs/
 .ws_api_uses.tsv
+.ws_turbo_fallbacks.tsv
 
 # 試験用ハーネス・採点・対象テスト（公開しない）
 gas_ws_trial.py

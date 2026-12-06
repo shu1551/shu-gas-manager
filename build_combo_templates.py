@@ -18,6 +18,7 @@ UI_PARTS = [
     "02_body.html",
     "03_state_direct.js",
     "04_actions_events.js",
+    "../gas_turbo_core.js",
     "05a_mymacro_runner.js",
     "05_mymacro_init.js",
 ]

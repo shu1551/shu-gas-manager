@@ -73,7 +73,7 @@ Google Apps Script (GAS) および Google スプレッドシート／ドキュ�
 | **道具の直し** | `py_fix` | `(edits=[{file, old, new}], test="")` 道具の .py 等を直し、構文の確かめ・読み直し・直したモジュールの試験まで 1 回で回す。`undo=True` で戻す。既定では出ていない（MCP の登録で環境変数 `GAS_MCP_PY_FIX=1` を渡したときだけ出る） |
 | **Workspace 2号機** | `ws_look` | **状態確認＋棚引き** (`target="", sheet="", range="", image=False, ask=""`)。`target="browser"` でブラウザ強制取得、`"recent"` で最近開いた一覧 |
 | **Workspace 2号機** | `ws_find` | **棚札の検索 (通信なし)** (`ask="", kind="sheet"|"doc"`) |
-| **Workspace 2号機** | `ws_do` | **作成・修正の実行** (`ask="", ops="", target="", ok=False`)。まず `ask` に頼み文そのままを渡す |
+| **Workspace 2号機** | `ws_do` | **作成・修正の実行** (`ask="", ops="", target="", ok=False, dry_run=False`)。まず `ask` に頼み文そのままを渡す。`dry_run=True`（または `ops` 内 `dry_run: true`）で本番へ書かずに差分試し見 |
 | **Workspace 2号機** | `ws_undo` | **直前・過去へ巻き戻し** (`to="", list=False, ok=False`) |
 
 ### `gas(command)` 経由の主な機能
@@ -87,7 +87,7 @@ Google Apps Script (GAS) および Google スプレッドシート／ドキュ�
 | **実行・ベンチ・復元** | `gas('run <p> <fn>')` / `gas('bench <p> <fn>')` / `gas('diff-prod <p>')` / `gas('restore-version <p> <v>')` | リモート実行・速度計測・本番差分・バージョン復元 |
 | **別名・環境点検** | `gas('alias <名> <id>')` / `gas('aliases')` / `gas('setup --open')` | コンテナバインド紐付け・認証点検 |
 | **GASコンボ＆マイマクロ** | `gas('combo window')` / `gas('combo quick <id> list|run <名>')` | 配備・マイマクロ一覧/実行・言い方登録 (`combo phrase`) |
-| **Workspace 棚育成・検査** | `gas('ws-check')` / `gas('ws-misses [limit]')` | 全 182 棚の札/ガード検査・外れ/api逃げ集計 |
+| **Workspace 棚育成・検査** | `gas('ws-check')` / `gas('ws-misses [limit]')` / `gas('ws-turbo-stats [limit]')` | 全 182 棚の札/ガード検査・外れ/api逃げ集計・GASターボ成功率とフォールバック理由集計 |
 | **道具を直す（直す→読み直し→撃つ→試験）** | `gas('py-func <file> <fn>')` / `gas('py-patch ...')` → `reload_tools` → `ws_do` / `gas('combo plan "頼み" ...')` → `gas('test [ファイル|-k 語]')` / `gas('publish-check')` | 台本を書かずに MCP の中で回す。`combo plan` は撃たずに棚当ての読みだけ・`combo watch` で受け手の起こし直し・push の前に `publish-check` を 1 回 |
 | **ブラウザ連動・最近一覧** | `gas('ws-active [--recent]')` / `gas('ws-recent [limit]')` | 拡張・ウィンドウ検知の診断、Drive の最近開いたファイル一覧 |
 

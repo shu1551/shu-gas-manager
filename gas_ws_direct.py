@@ -128,57 +128,390 @@ NONE_WORDS = set(_SHARED_DEFS["none_words"])
 ERR_LABEL = dict(_SHARED_DEFS["err_label"])
 
 
-# ---- script の速い道（12/4）: AI が書いた GAS のコードを PC の node で SpreadsheetApp の代わりの上で走らせ、
-# 書く分を 1 回の batchUpdate で撃つ。代わりは GASコンボの操作窓でマイマクロを走らせている物（05a_mymacro_runner.js）と同じ。
+# ---- GASターボ・エンジン（script の速い道）: AI が書いた GAS のコードを PC の node で
+# 純JS正本コア（gas_turbo_core.js）上で走らせ、書く分を 1 回の batchUpdate で撃つ。
+# ブラウザ操作窓（GASコンボ）も同じ gas_turbo_core.js を正本として使用する。
 # 代わりが知らない命令・他のシートを読む・時刻を使う などは何も書かずに今のエンジンの道（ws_shelves/script.gs）へ回す。
 # 消す・外に届く手（エンジンが止める・承認を求める物）は、ここでは走らせずにエンジンの道で確かめる。
 _SCRIPT_DENY = re.compile(r"\b(DriveApp|DocumentApp|GmailApp|MailApp|UrlFetchApp|PropertiesService|CacheService|ScriptApp|CalendarApp|FormApp|SlidesApp|LockService|ContentService|HtmlService|Session|Sheets|eval|Function|setTimeout|globalThis|constructor|__proto__|Reflect|Proxy|import|require|XmlService|Jdbc|Maps|LanguageApp|CardService|AdminDirectory|BigQuery)\b|SpreadsheetApp\s*\.\s*(open|create)\w*|\.\s*(addEditor|addViewer|removeEditor|removeViewer|setSharing|makeCopy)\s*\(")
 _SCRIPT_DELETE = re.compile(r"\.\s*(delete\w*|clear\w*|remove\w*)\s*\(")
-_RUNNER_JS = Path(__file__).resolve().parent / "combo_ui_parts" / "05a_mymacro_runner.js"
+_SCRIPT_HARD_DELETE = re.compile(r"\.\s*(delete\w*|remove\w*)\s*\(")
+_SCRIPT_CLEAR_ANY = re.compile(r"\.\s*(clear\w*)\s*\(")
+_SAFE_CLEAR_NO_VALUE = frozenset({"clearFormat", "clearNote"})
+_SAFE_CLEAR_WITH_OK = frozenset({"clear", "clearContent"})
+_SAFE_DIM_DELETE_WITH_OK = frozenset({"deleteRow", "deleteRows", "deleteColumn", "deleteColumns"})
+TURBO_BATCH_MAX_BYTES = 1_800_000      # Sheets API 推奨 2MB 上限に対する安全チャンク閾値
+TURBO_MAX_PREFETCH_SHEETS = 8          # 1 往復で先読みする同一ブック内シートの上限数
+TURBO_LARGE_CELLS = 30_000             # これを超えるシートでは部分読み範囲推定を優先する
+TURBO_SAFE_OVERWRITE_LIMIT = 500       # 未承認（ok=False）で自動ブレーキをかける既存値上書きセル数上限
+TURBO_SAFE_CLEARED_LIMIT = 50          # 未承認（ok=False）で自動ブレーキをかける既存値消去セル数上限
+TURBO_DRYRUN_CACHE_TTL = 15.0          # ドライラン連続試し見用の先読みキャッシュ有効秒数
+TURBO_COMMIT_PLAN_TTL = 60.0           # ドライラン2段階確定（commit_token）の有効秒数
+_TURBO_DRYRUN_CACHE = {}
+_TURBO_DRYRUN_PLANS = {}
+_TURBO_DRYRUN_LOCK = threading.Lock()
+_RE_GET_SHEET_BY_NAME = re.compile(r"\bgetSheetByName\s*\(\s*(['\"])([^'\"\\]+)\1\s*\)")
+_RE_RANGE_WITH_SHEET = re.compile(r"\bgetRange\s*\(\s*(['\"])(?:'((?:[^']|'')+)'|([^'\"!\\]+))![^'\"]+\1\s*\)")
+_RE_GET_SHEETS_CALL = re.compile(r"\.\s*getSheets\s*\(")
+_RE_PARTIAL_BLOCKERS = re.compile(
+    r"\b(getDataRange|getLastRow|getLastColumn|appendRow|getDataRegion|getNextDataCell|"
+    r"getSheetByName|getSheets|sort|createFilter|insertRow\w*|deleteRow\w*|insertColumn\w*|deleteColumn\w*)\s*\("
+)
+_RE_A1_GETRANGE = re.compile(r"\.\s*getRange\s*\(\s*['\"]([^'\"]+)['\"]\s*\)")
+_RE_NUM_GETRANGE = re.compile(r"\.\s*getRange\s*\(\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*(\d+))?(?:\s*,\s*(\d+))?\s*\)")
+_RE_A1_RECT = re.compile(r"^([A-Z]{1,3})(\d+)(?::([A-Z]{1,3})(\d+))?$")
+TURBO_CORE_JS = Path(__file__).resolve().parent / "gas_turbo_core.js"
+TURBO_RUNNER_JS = Path(__file__).resolve().parent / "gas_turbo_runner.js"
+_DEFAULT_TURBO_LOG_FILE = Path(__file__).resolve().parent / ".ws_turbo_fallbacks.tsv"
+TURBO_LOG_FILE = _DEFAULT_TURBO_LOG_FILE
+_TURBO_LOG_LOCK = threading.Lock()
 _CORE = {}
 
 
+def _check_script_delete_guard(code, ok=False):
+    """消去・破壊系命令のガード判定。遮断すべきならマッチ語を返し、ターボ許可なら None を返す。
+    - deleteSheet 等・未知の delete*/remove* は常に遮断（本物 GAS 側へ）
+    - deleteRow/Rows/Column/Columns は承認済み（ok=True）のみターボ許可（完全 Undo あり）
+    - Filter.remove()（getFilter() を含むコードの .remove()）は値を消さないためターボ許可
+    - clearFormat / clearNote（値を消さない・Undo あり）はターボ許可
+    - clear / clearContent（値を消すが Undo あり）は承認済み（ok=True）のみターボ許可
+    - その他未知の clear* は遮断
+    """
+    has_filter_call = bool(re.search(r"\.\s*(?:getFilter|createFilter)\s*\(", code or ""))
+    for m_hard in _SCRIPT_HARD_DELETE.finditer(code or ""):
+        nm = m_hard.group(1)
+        if nm in _SAFE_DIM_DELETE_WITH_OK and ok:
+            continue
+        if nm == "remove" and has_filter_call:
+            continue
+        return m_hard.group(0)
+    for m in _SCRIPT_CLEAR_ANY.finditer(code or ""):
+        nm = m.group(1)
+        if nm in _SAFE_CLEAR_NO_VALUE:
+            continue
+        if nm in _SAFE_CLEAR_WITH_OK and ok:
+            continue
+        return m.group(0)
+    return None
+
+
+def infer_large_sheet_partial_range(code, max_rows=0, max_cols=0):
+    """3万セル超の大きいシートで、固定の狭い範囲しか触らない script なら部分読み A1 範囲を返す。
+    全体参照・構造変更・範囲が 3万セル超になる場合は空文字を返す。"""
+    src = str(code or "")
+    if not src or _RE_PARTIAL_BLOCKERS.search(src):
+        return ""
+    box = None
+
+    def _add_rect(r1, c1, r2, c2):
+        nonlocal box
+        a, b, c, d = min(r1, r2), min(c1, c2), max(r1, r2), max(c1, c2)
+        if box is None:
+            box = [a, b, c, d]
+        else:
+            box[0] = min(box[0], a)
+            box[1] = min(box[1], b)
+            box[2] = max(box[2], c)
+            box[3] = max(box[3], d)
+
+    def _add_a1(raw):
+        t = str(raw or "").strip().upper()
+        if "!" in t:
+            t = t.split("!", 1)[1].strip()
+        m = _RE_A1_RECT.match(t)
+        if not m:
+            return False
+        c1 = col_num(m.group(1))
+        r1 = int(m.group(2))
+        c2 = col_num(m.group(3)) if m.group(3) else c1
+        r2 = int(m.group(4)) if m.group(4) else r1
+        if not c1 or not c2 or r1 < 1 or r2 < 1:
+            return False
+        _add_rect(r1, c1, r2, c2)
+        return True
+
+    for m_s in _RE_A1_GETRANGE.finditer(src):
+        if not _add_a1(m_s.group(1)):
+            return ""
+    for m_n in _RE_NUM_GETRANGE.finditer(src):
+        rr, cc = int(m_n.group(1)), int(m_n.group(2))
+        hh = int(m_n.group(3)) if m_n.group(3) else 1
+        ww = int(m_n.group(4)) if m_n.group(4) else 1
+        if rr < 1 or cc < 1 or hh < 1 or ww < 1:
+            return ""
+        _add_rect(rr, cc, rr + hh - 1, cc + ww - 1)
+    if not box:
+        return ""
+    if max_rows > 0:
+        box[2] = min(box[2], int(max_rows))
+    if max_cols > 0:
+        box[3] = min(box[3], int(max_cols))
+    if box[2] < box[0] or box[3] < box[1]:
+        return ""
+    if (box[2] - box[0] + 1) * (box[3] - box[1] + 1) > TURBO_LARGE_CELLS:
+        return ""
+    return f"{col_letter(box[1])}{box[0]}:{col_letter(box[3])}{box[2]}"
+
+
+def _json_utf8_bytes(obj):
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _split_update_cells_req(req, max_bytes):
+    """単一の updateCells リクエストが max_bytes を超える場合、行単位に安全分割する"""
+    if not isinstance(req, dict) or "updateCells" not in req or len(req) != 1:
+        return [req]
+    uc = req.get("updateCells")
+    if not isinstance(uc, dict):
+        return [req]
+    rows = uc.get("rows")
+    gr = uc.get("range")
+    if not isinstance(rows, list) or len(rows) <= 1 or not isinstance(gr, dict) or "startRowIndex" not in gr:
+        return [req]
+    base_r = int(gr["startRowIndex"])
+    fields = uc.get("fields")
+    overhead = _json_utf8_bytes({"requests": [{"updateCells": {"range": gr, "rows": [], "fields": fields}}]}) + 64
+    limit = max(256, max_bytes - overhead)
+    out = []
+    cur_rows = []
+    cur_start = 0
+    cur_bytes = 0
+    for idx, row in enumerate(rows):
+        rb = _json_utf8_bytes(row) + 1
+        if cur_rows and cur_bytes + rb > limit:
+            sub_gr = dict(gr, startRowIndex=base_r + cur_start, endRowIndex=base_r + idx)
+            out.append({"updateCells": {"range": sub_gr, "rows": cur_rows, "fields": fields}})
+            cur_rows = [row]
+            cur_start = idx
+            cur_bytes = rb
+        else:
+            cur_rows.append(row)
+            cur_bytes += rb
+    if cur_rows:
+        sub_gr = dict(gr, startRowIndex=base_r + cur_start, endRowIndex=base_r + len(rows))
+        out.append({"updateCells": {"range": sub_gr, "rows": cur_rows, "fields": fields}})
+    return out
+
+
+def chunk_batch_requests(requests_list, max_bytes=None):
+    """batchUpdate の requests 配列が max_bytes（既定 1.8MB）を超える場合のみ安全に分割する"""
+    if not requests_list:
+        return []
+    lim = int(max_bytes if max_bytes is not None else TURBO_BATCH_MAX_BYTES)
+    if _json_utf8_bytes({"requests": requests_list}) <= lim:
+        return [list(requests_list)]
+    expanded = []
+    for req in requests_list:
+        if _json_utf8_bytes({"requests": [req]}) > lim:
+            expanded.extend(_split_update_cells_req(req, lim))
+        else:
+            expanded.append(req)
+    chunks = []
+    cur = []
+    cur_bytes = 16  # {"requests":[]}
+    for req in expanded:
+        rb = _json_utf8_bytes(req) + 1
+        if cur and cur_bytes + rb > lim:
+            chunks.append(cur)
+            cur = [req]
+            cur_bytes = 16 + rb
+        else:
+            cur.append(req)
+            cur_bytes += rb
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def extract_script_sheets(code, primary_sheet, extra_sheets=None, known_sheets=None):
+    """script 本文と op.sheets から、先読み対象となる同一ブック内シート名の重複排除リストを返す"""
+    want = []
+
+    def _add(name):
+        s = str(name or "").strip()
+        if s and s not in want:
+            want.append(s)
+
+    _add(primary_sheet)
+    for s in (extra_sheets or []):
+        _add(s)
+    for m in _RE_GET_SHEET_BY_NAME.finditer(code or ""):
+        _add(m.group(2))
+    for m in _RE_RANGE_WITH_SHEET.finditer(code or ""):
+        raw = m.group(2) if m.group(2) is not None else m.group(3)
+        if raw:
+            _add(raw.replace("''", "'"))
+    if _RE_GET_SHEETS_CALL.search(code or "") and known_sheets and len(known_sheets) <= TURBO_MAX_PREFETCH_SHEETS:
+        for s in known_sheets:
+            _add(s)
+    return want
+
+
+def _invalidate_dryrun_cache(sid):
+    """対象スプレッドシートへ本番書き込みを行った直後にドライランキャッシュと確定プランを破棄する"""
+    if not sid:
+        return
+    with _TURBO_DRYRUN_LOCK:
+        for k in [k for k in _TURBO_DRYRUN_CACHE if k[0] == sid]:
+            _TURBO_DRYRUN_CACHE.pop(k, None)
+        for tk in [tk for tk, pl in _TURBO_DRYRUN_PLANS.items() if pl.get("sid") == sid]:
+            _TURBO_DRYRUN_PLANS.pop(tk, None)
+
+
+def _save_dryrun_plan(sid, sheet, plan):
+    """ドライラン実行結果（requests / undo / preview 等）を短時間トークンで保持し、2段階確定に備える"""
+    now = time.time()
+    token = hashlib.sha1(f"{sid}:{sheet}:{now}:{len(plan.get('reqs') or [])}".encode("utf-8")).hexdigest()[:8]
+    entry = dict(plan, sid=sid, sheet=sheet, ts=now)
+    with _TURBO_DRYRUN_LOCK:
+        # 期限切れを掃除し最大 20 件まで保持
+        for k in [k for k, v in _TURBO_DRYRUN_PLANS.items() if now - v.get("ts", 0) > TURBO_COMMIT_PLAN_TTL]:
+            _TURBO_DRYRUN_PLANS.pop(k, None)
+        _TURBO_DRYRUN_PLANS[token] = entry
+        if len(_TURBO_DRYRUN_PLANS) > 20:
+            oldest = sorted(_TURBO_DRYRUN_PLANS.items(), key=lambda x: x[1].get("ts", 0))[0][0]
+            _TURBO_DRYRUN_PLANS.pop(oldest, None)
+    return token
+
+
+def _pop_dryrun_plan(token, sid, sheet):
+    """有効な確定トークンであればプランを 1 回限りで取り出す（期限切れ・対象不一致なら None）"""
+    tk = str(token or "").strip()
+    if not tk:
+        return None
+    with _TURBO_DRYRUN_LOCK:
+        ent = _TURBO_DRYRUN_PLANS.get(tk)
+        if not ent:
+            return None
+        if (time.time() - ent.get("ts", 0)) > TURBO_COMMIT_PLAN_TTL or ent.get("sid") != sid or ent.get("sheet") != sheet:
+            return None
+        return _TURBO_DRYRUN_PLANS.pop(tk)
+
+
+def format_preview_diff_cells(preview, primary_sheet="", max_items=10):
+    """コアが返した preview.samples を人間・AI が一目で読める前後差分リストへ整形する"""
+    if not isinstance(preview, dict):
+        return []
+    out = []
+    for sp in (preview.get("samples") or [])[:max_items]:
+        sh = sp.get("sheet") or ""
+        a1_s = sp.get("a1") or ""
+        loc = f"{sh}!{a1_s}" if (sh and primary_sheet and sh != primary_sheet) else a1_s
+        out.append(f"{loc}: {sp.get('before', '')} → {sp.get('after', '')}")
+    return out
+
+
 def _script_core():
-    """代わり（comboMacroRunnerCore）を node で動かす入口のファイルと、先読みの fields を返す（中身が変わるまで作り直さない）"""
-    import tempfile
-    src = _RUNNER_JS.read_text(encoding="utf-8")
+    """正本コア（gas_turbo_core.js）と Node.js ランナー（gas_turbo_runner.js）、および先読みの fields を返す"""
+    if not TURBO_CORE_JS.is_file() or not TURBO_RUNNER_JS.is_file():
+        raise Skip("GASターボのコアまたはランナーが見つかりません")
+    src = TURBO_CORE_JS.read_text(encoding="utf-8")
     key = hashlib.sha1(src.encode("utf-8")).hexdigest()[:12]
     if _CORE.get("key") == key:
         return _CORE["path"], _CORE["fields"]
-    a = src.index("function comboMacroRunnerCore() {")
-    end_mark = "return { run: run, FIELDS: FIELDS };"
-    b = src.index("}", src.index(end_mark, a) + len(end_mark)) + 1
-    core = src[a:b]
-    m = re.search(r"var FIELDS = ((?:\s*\+?\s*\"[^\"]*\")+);", core)
+    m = re.search(r"var FIELDS = ((?:\s*\+?\s*\"[^\"]*\")+);", src)
     if not m:
         raise Skip("代わりの fields が読めない")
     fields = "".join(re.findall(r"\"([^\"]*)\"", m.group(1)))
-    boot = (core + "\n"
-            "var core = comboMacroRunnerCore(), buf = [];\n"
-            "process.stdin.on('data', function (c) { buf.push(c); }).on('end', function () {\n"
-            "  var job = JSON.parse(Buffer.concat(buf).toString('utf8')), out;\n"
-            "  var io = { http: function () { throw new Error('この道では今のシートしか読まない'); } };\n"
-            "  try { out = core.run(job, io); } catch (e) { out = { kind: 'fallback', reason: '走り手の失敗: ' + ((e && e.message) || e) }; }\n"
-            "  process.stdout.write(JSON.stringify(out));\n"
-            "});\n")
-    path = Path(tempfile.gettempdir()) / f"gas_ws_script_core_{key}.js"
-    if not path.exists():
-        path.write_text(boot, encoding="utf-8")
-    _CORE.update(key=key, path=path, fields=fields)
-    return path, fields
+    _CORE.update(key=key, path=TURBO_RUNNER_JS, fields=fields)
+    return TURBO_RUNNER_JS, fields
 
 
-def prefetch_script_pre(mgr, st, sid, sheet):
+def _clean_tsv_cell(val, limit=200):
+    return re.sub(r"[\t\r\n]+", " ", str(val or "")).strip()[:limit]
+
+
+def log_turbo_event(status, code="", detail="", reason="", elapsed_ms=0, sheet="", log_path=None):
+    """GASターボの実行結果・フォールバック理由を .ws_turbo_fallbacks.tsv に構造化記録する"""
+    lp = Path(log_path) if log_path else TURBO_LOG_FILE
+    if log_path is None and os.environ.get("PYTEST_CURRENT_TEST") and lp == _DEFAULT_TURBO_LOG_FILE:
+        return
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    row = "\t".join([
+        ts,
+        _clean_tsv_cell(status, 20),
+        _clean_tsv_cell(code, 40),
+        _clean_tsv_cell(detail, 120),
+        _clean_tsv_cell(reason, 200),
+        str(max(0, int(round(elapsed_ms or 0)))),
+        _clean_tsv_cell(sheet, 80),
+    ]) + "\n"
+    try:
+        with _TURBO_LOG_LOCK:
+            with lp.open("a", encoding="utf-8", newline="\n") as f:
+                f.write(row)
+    except Exception:
+        pass
+
+
+def summarize_turbo_stats(limit=15, log_path=None):
+    """GASターボの実行・フォールバック記録（.ws_turbo_fallbacks.tsv）を集計してテキスト整形する"""
+    lp = Path(log_path) if log_path else TURBO_LOG_FILE
+    lines = ["=== GASターボ・エンジン 実行・フォールバック集計 ==="]
+    if not lp.exists():
+        lines.append(f"[{lp.name}] 記録はまだありません。")
+        return "\n".join(lines)
+    rows = [ln.split("\t") for ln in lp.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    if not rows:
+        lines.append(f"[{lp.name}] 記録はまだありません。")
+        return "\n".join(lines)
+    total = len(rows)
+    ok_rows = [r for r in rows if len(r) >= 2 and r[1] == "ok"]
+    dry_rows = [r for r in rows if len(r) >= 2 and r[1] == "dry_run"]
+    blk_rows = [r for r in rows if len(r) >= 2 and r[1] == "blocked"]
+    fb_rows = [r for r in rows if len(r) >= 2 and r[1] not in ("ok", "dry_run", "blocked")]
+    run_total = len(ok_rows) + len(fb_rows)
+    hit_rate = (len(ok_rows) / run_total * 100.0) if run_total else 0.0
+    ok_ms = [int(r[5]) for r in ok_rows if len(r) >= 6 and r[5].isdigit()]
+    avg_ms = (sum(ok_ms) / len(ok_ms)) if ok_ms else 0.0
+    lines.append(f"総試行: {run_total} 件 ／ ターボ成功: {len(ok_rows)} 件 ／ フォールバック: {len(fb_rows)} 件（ヒット率: {hit_rate:.1f}%）")
+    if dry_rows or blk_rows:
+        lines.append(f"安全装置: ドライラン {len(dry_rows)} 件 ／ 安全ロック停止 {len(blk_rows)} 件（全記録 {total} 件）")
+    if ok_ms:
+        s_ms = sorted(ok_ms)
+        mid = len(s_ms) // 2
+        med_ms = s_ms[mid] if len(s_ms) % 2 == 1 else (s_ms[mid - 1] + s_ms[mid]) / 2.0
+        lines.append(f"成功時の平均所要時間: {avg_ms:.0f} ms（中央値 {med_ms:.0f} ms / 最短 {s_ms[0]} ms / 最長 {s_ms[-1]} ms）")
+    if fb_rows:
+        counts = {}
+        samples = {}
+        for r in fb_rows:
+            code = r[2] if len(r) > 2 and r[2] else "UNKNOWN"
+            detail = r[3] if len(r) > 3 and r[3] else (r[4] if len(r) > 4 else "")
+            k = (code, detail)
+            counts[k] = counts.get(k, 0) + 1
+            if len(r) > 4 and r[4]:
+                samples.setdefault(k, r[4])
+        lines.append(f"\n[フォールバック理由ランキング（上位 {min(limit, len(counts))} 件）]")
+        for (code, detail), cnt in sorted(counts.items(), key=lambda x: (-x[1], x[0][0], x[0][1]))[:limit]:
+            sample = samples.get((code, detail), "")
+            tail = f" （例: {sample}）" if sample and sample != detail else ""
+            lines.append(f"  - [{code}] {detail or '(詳細なし)'}: {cnt} 回{tail}")
+    lines.append(f"\n[直近の記録（最新 {min(limit, len(rows))} 件）]")
+    for r in rows[-limit:][::-1]:
+        dt = r[0] if len(r) > 0 else ""
+        st_s = r[1] if len(r) > 1 else ""
+        code = r[2] if len(r) > 2 else ""
+        detail = r[3] if len(r) > 3 else ""
+        ms_s = (r[5] + "ms") if len(r) > 5 and r[5] else ""
+        sh_s = f" [{r[6]}]" if len(r) > 6 and r[6] else ""
+        lines.append(f"  - [{dt}] {st_s} ({code}) {detail} {ms_s}{sh_s}".rstrip())
+    return "\n".join(lines)
+
+
+def prefetch_script_pre(mgr, st, sid, sheet, partial_range=""):
     """script の速い道の読み（今のシートの中身）を、前→後の「前」の読みと同時に走らせる"""
     runner = DirectRunner(mgr)
     runner._token(st)
     _script_core()
     fields = _UNIFIED_SHEET_FIELDS
-    box = {"sid": sid, "sheet": sheet}
+    p_rng = str(partial_range or "").strip().upper()
+    rng_param = f"{q(sheet)}!{p_rng}" if p_rng else q(sheet)
+    box = {"sid": sid, "sheet": sheet, "partial_range": p_rng}
 
     def go():
         try:
-            box["json"] = runner._call(st, "GET", SHEETS + sid, params=[("ranges", q(sheet)), ("fields", fields)])
+            box["json"] = runner._call(st, "GET", SHEETS + sid, params=[("ranges", rng_param), ("fields", fields)])
         except Exception as e:
             box["err"] = e
     box["th"] = threading.Thread(target=go, daemon=True)
@@ -208,6 +541,16 @@ class Skip(Exception):
 
 class DirectError(Exception):
     """直接の道で撃ったが失敗した（エンジンの道へ回す）"""
+
+
+class PartialBatchWriteError(Exception):
+    """分割 batchUpdate の途中チャンクで通信失敗（1発目以降は既に書込済みのため二重実行禁止・自動ロールバック対象）"""
+
+    def __init__(self, msg, sent=0, total=0, cause=None):
+        super().__init__(msg)
+        self.sent = sent
+        self.total = total
+        self.cause = cause
 
 
 def rgb(val):
@@ -444,21 +787,73 @@ class DirectRunner:
 
     def _post_batch_with_after(self, st, sid, requests_list, response_ranges):
         """batchUpdate の応答に updatedSpreadsheet を含め、書き込みと読み直しを 1 往復で済ませる。
+        1.8MB を超える場合のみ安全にチャンク分割し、最後のチャンクで updatedSpreadsheet を受け取る。
         試験の偽通信などで updatedSpreadsheet が返らないときは None を返し、従来の GET へ回す"""
-        if not response_ranges:
-            self._call(st, "POST", SHEETS + sid + ":batchUpdate", json={"requests": requests_list})
+        chunks = chunk_batch_requests(requests_list)
+        if not chunks:
             return None
-        body = {
-            "requests": requests_list,
-            "includeSpreadsheetInResponse": True,
-            "responseRanges": list(response_ranges),
-            "responseIncludeGridData": True,
-        }
-        params = [("fields", f"replies,updatedSpreadsheet({_FULL_FIELDS})")]
-        resp = self._call(st, "POST", SHEETS + sid + ":batchUpdate", params=params, json=body)
-        if isinstance(resp, dict) and isinstance(resp.get("updatedSpreadsheet"), dict):
-            return Snapshot(resp["updatedSpreadsheet"])
-        return None
+        sent = 0
+        try:
+            for chunk in chunks[:-1]:
+                self._call(st, "POST", SHEETS + sid + ":batchUpdate", json={"requests": chunk})
+                sent += 1
+            last_chunk = chunks[-1]
+            if not response_ranges:
+                self._call(st, "POST", SHEETS + sid + ":batchUpdate", json={"requests": last_chunk})
+                return None
+            body = {
+                "requests": last_chunk,
+                "includeSpreadsheetInResponse": True,
+                "responseRanges": list(response_ranges),
+                "responseIncludeGridData": True,
+            }
+            params = [("fields", f"replies,updatedSpreadsheet({_FULL_FIELDS})")]
+            resp = self._call(st, "POST", SHEETS + sid + ":batchUpdate", params=params, json=body)
+            if isinstance(resp, dict) and isinstance(resp.get("updatedSpreadsheet"), dict):
+                return Snapshot(resp["updatedSpreadsheet"])
+            return None
+        except Exception as e:
+            if sent > 0:
+                raise PartialBatchWriteError(
+                    f"分割送信の {sent + 1}/{len(chunks)} 発目で通信失敗: {e}",
+                    sent=sent, total=len(chunks), cause=e,
+                ) from e
+            raise
+
+    def _recover_partial_batch_write(self, st, tgt, out_t, sheet, out, touched, after_ranges, wrote, pe):
+        """分割 batchUpdate の途中失敗時: 二重実行を防ぎ、undo で自動ロールバックを試みる。
+        ロールバック自体も通信失敗した場合は台帳に D番号 を残し、復旧後に ws_undo で戻せるようにする"""
+        undo_reqs = list((out or {}).get("undo") or [])
+        rolled_back = False
+        rb_err = ""
+        if undo_reqs:
+            try:
+                for u_chunk in chunk_batch_requests(undo_reqs):
+                    self._call(st, "POST", SHEETS + tgt["id"] + ":batchUpdate", json={"requests": u_chunk})
+                rolled_back = True
+            except Exception as e_rb:
+                rb_err = str(e_rb)[:160]
+        if rolled_back:
+            msg = f"{pe}（1〜{pe.sent}発目を自動ロールバックして元に戻しました）"
+            st["direct_last_skip"] = msg[:200]
+            return {"ok": False, "partial_write": True, "rolled_back": True, "target": out_t,
+                    "error": msg, "direct": True, "script_fast": True}
+        backup_id = 0
+        if undo_reqs:
+            led = st.setdefault("direct_ledger", [])
+            n = (max([x["n"] for x in led], default=0) + 1)
+            led.append({
+                "n": n, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ts": time.time(),
+                "id": tgt["id"], "name": tgt.get("name", ""), "sheet": sheet,
+                "what": f"script(分割途中失敗の控え): {pe.sent}/{pe.total}",
+                "undo": undo_reqs, "touched": touched, "fp": None, "ranges": after_ranges, "shape": wrote,
+            })
+            del led[:-LEDGER_KEEP]
+            backup_id = f"D{n}"
+        msg = f"{pe}（自動ロールバック失敗: {rb_err}。" + (f"復旧後に ws_undo(backup='{backup_id}', ok=True) で元に戻せます）" if backup_id else "）")
+        st["direct_last_skip"] = msg[:200]
+        return {"ok": False, "partial_write": True, "rolled_back": False, "backup": backup_id,
+                "target": out_t, "error": msg, "direct": True, "script_fast": True}
 
     def _before(self, st, tgt, sheet, ranges, allow_light=True):
         """撃つ前の読み。同じ呼び出しで先撃ちが今のシートの A1:Z60 を読んでいて、読む範囲がその中に収まれば使い回す"""
@@ -1857,7 +2252,7 @@ class DirectRunner:
         if st.get("direct_off") or tgt.get("kind") != "sheet" or not tgt.get("id") or tgt.get("new"):
             return None
         if ops and len(ops) == 1 and ops[0].get("shelf") == "script":
-            return self._try_script(st, tgt, ops[0], tim)
+            return self._try_script(st, tgt, ops[0], tim, dry_run=bool(getattr(self, "dry_run", False)))
         if not ops or any(o.get("shelf") not in DIRECT_SHELVES for o in ops):
             return None
         if any(o.get("shelf") == "write" for o in ops) and len(ops) > 1:
@@ -2113,41 +2508,203 @@ class DirectRunner:
         }
 
     # ------------------------------------------------------------ script の速い道
-    def _try_script(self, st, tgt, op, tim=None):
-        """AI が書いた GAS のコードを代わりの上で走らせ、書く分を 1 回で撃つ。乗らなければ None（エンジンの道へ。まだ何も書いていない）"""
+    def _try_script(self, st, tgt, op, tim=None, dry_run=False):
+        """AI が書いた GAS のコードを代わりの上で走らせ、書く分を 1 回で撃つ。
+        dry_run=True のときは本番へ一切書かず差分プレビューのみを返す。乗らなければ None（エンジンの道へ。まだ何も書いていない）"""
+        t_start = time.perf_counter()
+        is_dry = bool(dry_run or getattr(self, "dry_run", False) or op.get("dry_run"))
+        commit_token = str(op.get("commit_token") or "").strip()
         code = str(op.get("code") or "")
-        if not code.strip():
-            return None
-        if _SCRIPT_DENY.search(code) or _SCRIPT_DELETE.search(code):
-            st["direct_last_skip"] = "script: 消す・外に届く手はエンジンの道で確かめる"
+        if not code.strip() and not commit_token:
             return None
         tc = self.mgr._cached_table(st, tgt) or {}
         shs = [s for s in (op.get("sheets") or []) if s]
         sheet = op.get("sheet") or (shs[0] if shs else "") or tgt.get("sheet") or tc.get("sheet") or ""
-        if not sheet or any(s != sheet for s in shs):
-            st["direct_last_skip"] = "script: 複数のシート"
-            return None
+        out_t = {k: tgt[k] for k in ("id", "name", "kind", "url") if tgt.get(k)}
+        out_t["sheet"] = sheet
+        is_ok = bool(getattr(self, "ok", False))
+
+        # 2段階確定（commit_token）: 直前ドライラン済みのプランを再計算なしで即反映
+        if commit_token and not is_dry:
+            plan = _pop_dryrun_plan(commit_token, tgt["id"], sheet)
+            if plan is None:
+                return {"ok": False, "blocked": True, "target": out_t,
+                        "error": f"確定トークン「{commit_token}」が見つからないか有効期限（{int(TURBO_COMMIT_PLAN_TTL)}秒）切れです。もう一度ドライランしてください"}
+            pv_pl = plan.get("preview") or {}
+            ow_pl = int(pv_pl.get("overwriteCells") or 0)
+            cl_pl = int(pv_pl.get("clearedCells") or 0)
+            if not is_ok and (plan.get("needs_ok") or ow_pl >= TURBO_SAFE_OVERWRITE_LIMIT or cl_pl >= TURBO_SAFE_CLEARED_LIMIT):
+                # 承認が足りなければプランを戻して確認を求める
+                with _TURBO_DRYRUN_LOCK:
+                    _TURBO_DRYRUN_PLANS[commit_token] = plan
+                return {"ok": False, "blocked": True, "safety_lock": True, "target": out_t,
+                        "error": f"このプランの確定には承認（ok=True）が必要です（上書き {ow_pl} セル・消去 {cl_pl} セル）",
+                        "preview": pv_pl, "diff_cells": plan.get("diff_cells") or [], "direct": True, "script_fast": True}
+            try:
+                pre = plan["pre"]
+                out = plan["out"]
+                reqs = plan["reqs"]
+                wrote = bool(plan["wrote"])
+                notes_pre = list(plan.get("notes_pre") or [])
+                notes_pre.append(f"ドライラン確定（token={commit_token}・再計算スキップ）")
+                touched = plan["touched"]
+                whole = bool(plan["whole"])
+                after_ranges = plan["after_ranges"]
+                resp_ranges = plan["resp_ranges"]
+                inline_after = None
+                if reqs:
+                    inline_after = self._post_batch_with_after(st, tgt["id"], reqs, resp_ranges)
+                    _invalidate_dryrun_cache(tgt["id"])
+                if tim:
+                    tim.lap("直接:確定撃つ")
+            except PartialBatchWriteError as pe:
+                _invalidate_dryrun_cache(tgt["id"])
+                return self._recover_partial_batch_write(st, tgt, out_t, sheet, out, touched, after_ranges, wrote, pe)
+            except Exception as e:
+                st["direct_last_skip"] = f"commit: {type(e).__name__}: {e}"[:200]
+                return {"ok": False, "target": out_t, "error": f"確定反映に失敗しました: {e}"}
+            notes = list(notes_pre)
+            if not reqs:
+                notes.append("書き換える所はありませんでした（何も書いていません）")
+                log_turbo_event("ok", code="COMMIT_NOOP", detail="reqs=0", reason="",
+                                elapsed_ms=(time.perf_counter() - t_start) * 1000, sheet=sheet)
+                return {"ok": True, "target": out_t, "changed": [], "notes": notes, "remaining": [], "backup": 0, "direct": True, "script_fast": True, "committed": True}
+            led = st.setdefault("direct_ledger", [])
+            n = (max([x["n"] for x in led], default=0) + 1)
+            after, fp = inline_after, None
+            if after is not None:
+                fp = self._fp(after, touched)
+            else:
+                fp = "pending"
+                self._fp_later(n, st["direct_token"]["token"], tgt["id"], after_ranges, touched)
+            changed = list(out.get("changed") or [])
+            led.append({"n": n, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ts": time.time(), "id": tgt["id"], "name": tgt.get("name", ""),
+                        "sheet": sheet, "what": ("script: " + (op.get("why") or " ／ ".join(changed)))[:120], "undo": out.get("undo") or [],
+                        "touched": touched, "fp": fp, "ranges": after_ranges, "shape": wrote})
+            del led[:-LEDGER_KEEP]
+            if wrote:
+                st.pop("table_cache", None)
+            log_turbo_event("ok", code="COMMIT_APPLIED", detail=f"reqs={len(reqs)}", reason="",
+                            elapsed_ms=(time.perf_counter() - t_start) * 1000, sheet=sheet)
+            return {"ok": True, "target": out_t, "changed": changed, "notes": notes, "remaining": [], "backup": f"D{n}",
+                    "direct": True, "script_fast": True, "committed": True, "diff_cells": plan.get("diff_cells") or []}
+
+        def _dry_abort(err_msg):
+            return {"ok": False, "dry_run": True, "blocked": True, "target": out_t, "error": err_msg, "direct": True, "script_fast": True}
+
+        m_deny = _SCRIPT_DENY.search(code)
+        if m_deny:
+            msg = "script: 消す・外に届く手はエンジンの道で確かめる"
+            st["direct_last_skip"] = msg
+            log_turbo_event("fallback", code="GUARD_DENY", detail=m_deny.group(0), reason=msg,
+                            elapsed_ms=(time.perf_counter() - t_start) * 1000, sheet=sheet)
+            return _dry_abort(f"ドライラン対象外の命令（{m_deny.group(0)}）のため何も書かずに止めました") if is_dry else None
+        needs_ok_for_commit = _check_script_delete_guard(code, ok=False) is not None
+        del_hit = _check_script_delete_guard(code, ok=(is_ok or is_dry))
+        if del_hit:
+            msg = "script: 消す・外に届く手はエンジンの道で確かめる"
+            st["direct_last_skip"] = msg
+            log_turbo_event("fallback", code="GUARD_DELETE", detail=del_hit, reason=msg,
+                            elapsed_ms=(time.perf_counter() - t_start) * 1000, sheet=sheet)
+            return _dry_abort(f"ドライラン対象外の削除命令（{del_hit}）のため何も書かずに止めました") if is_dry else None
+        if not sheet:
+            msg = "script: 対象のシートが分からない"
+            st["direct_last_skip"] = msg
+            log_turbo_event("fallback", code="NO_SHEET", detail="no_sheet", reason=msg,
+                            elapsed_ms=(time.perf_counter() - t_start) * 1000, sheet="")
+            return _dry_abort("対象シートが特定できないためドライランを止めました") if is_dry else None
+        known_sheets = [s for s in (tc.get("sheets") or []) if s]
+        want_sheets = extract_script_sheets(code, sheet, extra_sheets=shs, known_sheets=known_sheets or None)
+        fetch_sheets = [s for s in want_sheets if s in known_sheets] if known_sheets else list(want_sheets)
+        if not fetch_sheets:
+            fetch_sheets = [sheet]
+        if len(fetch_sheets) > TURBO_MAX_PREFETCH_SHEETS:
+            msg = f"script: 対象シートが多すぎる（{len(fetch_sheets)} シート）"
+            st["direct_last_skip"] = msg
+            log_turbo_event("fallback", code="MULTI_SHEET_LIMIT", detail=",".join(fetch_sheets[:4]), reason=msg,
+                            elapsed_ms=(time.perf_counter() - t_start) * 1000, sheet=sheet)
+            return _dry_abort(msg) if is_dry else None
+        # 3万セル超の大きいシート（または明示 partial_range 指定時）は狭い範囲だけ部分読みする
+        partial_range = str(op.get("partial_range") or "").strip().upper()
+        if not partial_range and len(fetch_sheets) == 1:
+            dims_map = tc.get("sheet_dims") or {}
+            d_sh = dims_map.get(sheet) if isinstance(dims_map, dict) else None
+            est_r = int((d_sh or {}).get("rows") or 0)
+            est_c = int((d_sh or {}).get("cols") or 0)
+            if est_r * est_c > TURBO_LARGE_CELLS:
+                partial_range = infer_large_sheet_partial_range(code, max_rows=est_r, max_cols=est_c)
+        fb_logged = False
+        cache_key = (tgt["id"], tuple(fetch_sheets), partial_range)
         try:
             _, fields = _script_core()
             pre, box = None, getattr(self.mgr, "_script_pre", None)
             self.mgr._script_pre = None
-            if box and box.get("sid") == tgt["id"] and box.get("sheet") == sheet:
+            if is_dry:
+                with _TURBO_DRYRUN_LOCK:
+                    ent = _TURBO_DRYRUN_CACHE.get(cache_key)
+                    if ent and (time.time() - ent["ts"]) <= TURBO_DRYRUN_CACHE_TTL:
+                        pre = ent["json"]
+            if pre is None and len(fetch_sheets) == 1 and fetch_sheets[0] == sheet and box and box.get("sid") == tgt["id"] and box.get("sheet") == sheet and str(box.get("partial_range") or "") == partial_range:
                 box["th"].join(30)
                 pre = box.get("json")
             if pre is None:
-                pre = self._call(st, "GET", SHEETS + tgt["id"], params=[("ranges", q(sheet)), ("fields", fields)])
+                if partial_range and len(fetch_sheets) == 1:
+                    params = [("ranges", f"{q(sheet)}!{partial_range}"), ("fields", fields)]
+                else:
+                    params = [("ranges", q(s)) for s in fetch_sheets] + [("fields", fields)]
+                try:
+                    pre = self._call(st, "GET", SHEETS + tgt["id"], params=params)
+                except Exception as e_get:
+                    if len(fetch_sheets) > 1 and "Unable to parse range" in str(e_get):
+                        meta = self._call(st, "GET", SHEETS + tgt["id"], params=[("fields", "sheets(properties(title))")])
+                        known_sheets = [
+                            (sh.get("properties") or {}).get("title")
+                            for sh in (meta.get("sheets") or [])
+                            if (sh.get("properties") or {}).get("title")
+                        ]
+                        fetch_sheets = [s for s in want_sheets if s in known_sheets] or [sheet]
+                        params = [("ranges", q(s)) for s in fetch_sheets] + [("fields", fields)]
+                        pre = self._call(st, "GET", SHEETS + tgt["id"], params=params)
+                    else:
+                        raise
+            if pre is not None and is_dry:
+                with _TURBO_DRYRUN_LOCK:
+                    _TURBO_DRYRUN_CACHE[cache_key] = {"ts": time.time(), "json": pre}
             if tim:
                 tim.lap("直接:読む")
             job = {"src": 'function __ws_script__() {\n"use strict";\nvar ss = SpreadsheetApp.getActive();\nvar sheet = ss.getActiveSheet();\n'
                           + code + "\n}",
-                   "name": "__ws_script__", "ssId": tgt["id"], "sheetName": sheet, "selection": "", "pre": pre}
+                   "name": "__ws_script__", "ssId": tgt["id"], "sheetName": sheet, "selection": "", "pre": pre, "dryRun": is_dry}
+            if partial_range:
+                job["partialRange"] = partial_range
+            if known_sheets:
+                job["allSheetNames"] = list(known_sheets)
             out = run_script_core(job)
             if tim:
                 tim.lap("直接:代わりで走らせる")
             if not isinstance(out, dict) or out.get("kind") != "done":
-                raise Skip("script: " + str((out or {}).get("reason") or "代わりで走らない"))
+                reason = str((out or {}).get("reason") or "代わりで走らない")
+                fb_code = str((out or {}).get("code") or "CORE_FALLBACK")
+                fb_detail = str((out or {}).get("detail") or reason)
+                log_turbo_event("fallback", code=fb_code, detail=fb_detail, reason=reason,
+                                elapsed_ms=(time.perf_counter() - t_start) * 1000, sheet=sheet)
+                fb_logged = True
+                if is_dry:
+                    return _dry_abort(f"ドライラン非対応の命令（{fb_detail}）のため何も書かずに止めました")
+                raise Skip("script: " + reason)
             reqs = out.get("requests") or []
             wrote = bool(out.get("valuesWritten"))
+            preview = out.get("preview") or {}
+            pv_diffs = format_preview_diff_cells(preview, primary_sheet=sheet)
+            notes_pre = []
+            if partial_range:
+                notes_pre.append(f"大きいシート部分読み（{partial_range}）")
+            if out.get("retText"):
+                notes_pre.append("script の返り値: " + out["retText"])
+            if out.get("toasts"):
+                notes_pre.append("script の知らせ: " + " / ".join(out["toasts"])[:300])
+            if out.get("logs"):
+                notes_pre.append("script のログ: " + " / ".join(out["logs"][:10])[:300])
             sid_of = {}
             for shj in pre.get("sheets") or []:
                 pr = shj.get("properties") or {}
@@ -2165,31 +2722,89 @@ class DirectRunner:
             touched = sorted(set(touched))
             if whole:
                 touched.append((sheet, 0, 0, 0, 0))
+            touched_cells = sum((r2 - r1 + 1) * (c2 - c1 + 1) for _, r1, c1, r2, c2 in touched if r1)
+            huge_touch = touched_cells > 10_000
+            if huge_touch:
+                # 1万セル超の一括更新では巨大な応答ペイロード（30MB超）を避け、指紋は代表先頭60行で取る
+                touched = [(s, r1, c1, min(r2, r1 + 59), min(c2, c1 + 25)) if r1 else (s, 0, 0, 0, 0) for s, r1, c1, r2, c2 in touched]
             after_ranges = sorted({f"{q(s)}!{a1(r1, c1, r2, c2)}" for s, r1, c1, r2, c2 in touched if r1} | ({f"{q(sheet)}!A1:Z60"} if whole else set()))
-            resp_ranges = sorted(set(after_ranges) | ({f"{q(sheet)}!A1:Z60"} if wrote else set()))
+            resp_ranges = [] if huge_touch else sorted(set(after_ranges) | ({f"{q(sheet)}!A1:Z60"} if wrote else set()))
+            # 0.01秒ドライラン: 本番へ 1 文字も書かず差分プレビュー＋確定トークンを返却
+            if is_dry:
+                elapsed_ms = (time.perf_counter() - t_start) * 1000
+                tk_out = ""
+                if reqs:
+                    tk_out = _save_dryrun_plan(tgt["id"], sheet, {
+                        "pre": pre, "out": out, "reqs": reqs, "wrote": wrote, "preview": preview,
+                        "diff_cells": pv_diffs, "notes_pre": list(notes_pre), "touched": touched,
+                        "whole": whole, "after_ranges": after_ranges, "resp_ranges": resp_ranges,
+                        "needs_ok": needs_ok_for_commit,
+                    })
+                    notes_pre.append(f"確定トークン: {tk_out}（{int(TURBO_COMMIT_PLAN_TTL)}秒以内なら commit_token で再計算なし即反映）")
+                log_turbo_event("dry_run", code="PREVIEW",
+                                detail=f"cells={preview.get('totalCells', 0)},val={preview.get('valueCells', 0)}",
+                                reason="", elapsed_ms=elapsed_ms, sheet=sheet)
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "commit_token": tk_out,
+                    "target": out_t,
+                    "changed": list(out.get("changed") or []),
+                    "notes": notes_pre,
+                    "remaining": [],
+                    "backup": 0,
+                    "direct": True,
+                    "script_fast": True,
+                    "preview": preview,
+                    "diff_cells": pv_diffs,
+                    "dry_run_ms": round(elapsed_ms, 1),
+                }
+            # ホワイトリスト型安全ロック: 未承認（ok=False）の大量上書き・大量消去は本番送信前に自動停止
+            ow_cnt = int(preview.get("overwriteCells") or 0)
+            cl_cnt = int(preview.get("clearedCells") or 0)
+            if not is_ok and (ow_cnt >= TURBO_SAFE_OVERWRITE_LIMIT or cl_cnt >= TURBO_SAFE_CLEARED_LIMIT):
+                msg = f"大量の既存データ変更（上書き {ow_cnt} セル・消去 {cl_cnt} セル）を検知したため、本番へ書かずに止めました"
+                log_turbo_event("blocked", code="SAFETY_LOCK", detail=f"overwrite={ow_cnt},cleared={cl_cnt}",
+                                reason=msg, elapsed_ms=(time.perf_counter() - t_start) * 1000, sheet=sheet)
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "safety_lock": True,
+                    "target": out_t,
+                    "error": msg,
+                    "preview": preview,
+                    "diff_cells": pv_diffs,
+                    "direct": True,
+                    "script_fast": True,
+                }
             inline_after = None
             if reqs:
                 inline_after = self._post_batch_with_after(st, tgt["id"], reqs, resp_ranges)
+                _invalidate_dryrun_cache(tgt["id"])
             if tim:
                 tim.lap("直接:撃つ")
+        except PartialBatchWriteError as pe:
+            _invalidate_dryrun_cache(tgt["id"])
+            return self._recover_partial_batch_write(st, tgt, out_t, sheet, out, touched, after_ranges, wrote, pe)
         except (Skip, DirectError) as e:
             st["direct_last_skip"] = str(e)[:200]
-            return None
+            if not fb_logged:
+                log_turbo_event("fallback", code=type(e).__name__.upper(), detail=str(e)[:120], reason=str(e)[:200],
+                                elapsed_ms=(time.perf_counter() - t_start) * 1000, sheet=sheet)
+            return _dry_abort(f"ドライランを実行できませんでした（{e}）") if is_dry else None
         except Exception as e:
-            st["direct_last_skip"] = f"script: {type(e).__name__}: {e}"[:200]
-            return None
+            msg = f"script: {type(e).__name__}: {e}"[:200]
+            st["direct_last_skip"] = msg
+            if not fb_logged:
+                log_turbo_event("fallback", code=type(e).__name__.upper(), detail=str(e)[:120], reason=msg,
+                                elapsed_ms=(time.perf_counter() - t_start) * 1000, sheet=sheet)
+            return _dry_abort(f"ドライランでエラーが起きました（{msg}）") if is_dry else None
         # ここから先は書いた後。失敗してもエンジンの道へは回さない（二重に書かない）
-        out_t = {k: tgt[k] for k in ("id", "name", "kind", "url") if tgt.get(k)}
-        out_t["sheet"] = sheet
-        notes = []
-        if out.get("retText"):
-            notes.append("script の返り値: " + out["retText"])
-        if out.get("toasts"):
-            notes.append("script の知らせ: " + " / ".join(out["toasts"])[:300])
-        if out.get("logs"):
-            notes.append("script のログ: " + " / ".join(out["logs"][:10])[:300])
+        notes = list(notes_pre)
         if not reqs:
             notes.append("書き換える所はありませんでした（何も書いていません）")
+            log_turbo_event("ok", code="NOOP", detail="reqs=0", reason="",
+                            elapsed_ms=(time.perf_counter() - t_start) * 1000, sheet=sheet)
             return {"ok": True, "target": out_t, "changed": [], "notes": notes, "remaining": [], "backup": 0, "direct": True, "script_fast": True}
         led = st.setdefault("direct_ledger", [])
         n = (max([x["n"] for x in led], default=0) + 1)
@@ -2251,6 +2866,8 @@ class DirectRunner:
         del led[:-LEDGER_KEEP]
         if wrote:
             st.pop("table_cache", None)
+        log_turbo_event("ok", code="APPLIED", detail=f"reqs={len(reqs)}", reason="",
+                        elapsed_ms=(time.perf_counter() - t_start) * 1000, sheet=sheet)
         return {"ok": True, "target": out_t, "changed": changed, "notes": notes, "remaining": [], "backup": f"D{n}",
                 "direct": True, "script_fast": True, "insights": insights, "diff_cells": diff_cells, "verify": verify}
 
@@ -2300,12 +2917,14 @@ class DirectRunner:
         return None
 
     def undo(self, st, item, ok=False):
-        snap = self._get(st, item["id"], sorted(set(item["ranges"]) | {f"{q(s)}!{a1(r1, c1, r2, c2)}" for s, r1, c1, r2, c2 in item["touched"] if r1}))
-        want = self._fp_of(item)
-        if (want is None or self._fp(snap, item["touched"]) != want) and not ok:
-            return {"ok": False, "needs_ok": True,
-                    "error": f"道具が書いた後に手で直した所があります（戻すと消えます）: {item['what']}。それでも戻すなら ok=True"}
-        self._call(st, "POST", SHEETS + item["id"] + ":batchUpdate", json={"requests": item["undo"]})
+        if not ok:
+            snap = self._get(st, item["id"], sorted(set(item["ranges"]) | {f"{q(s)}!{a1(r1, c1, r2, c2)}" for s, r1, c1, r2, c2 in item["touched"] if r1}))
+            want = self._fp_of(item)
+            if want is None or self._fp(snap, item["touched"]) != want:
+                return {"ok": False, "needs_ok": True,
+                        "error": f"道具が書いた後に手で直した所があります（戻すと消えます）: {item['what']}。それでも戻すなら ok=True"}
+        for undo_chunk in chunk_batch_requests(item["undo"]):
+            self._call(st, "POST", SHEETS + item["id"] + ":batchUpdate", json={"requests": undo_chunk})
         item["undone"] = True
         if item.get("shape", True):      # 値やシート名を戻したときだけ、表の形を見直す（書式だけなら形は変わらない）
             st.pop("table_cache", None)

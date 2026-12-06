@@ -115,6 +115,7 @@
     btnQuickImport: document.getElementById("btnQuickImport"),
     quickImportFile: document.getElementById("quickImportFile"),
     btnQuickRun: document.getElementById("btnQuickRun"),
+    btnQuickPreview: document.getElementById("btnQuickPreview"),
     btnQuickAdd: document.getElementById("btnQuickAdd"),
     btnQuickEdit: document.getElementById("btnQuickEdit"),
     btnQuickAi: document.getElementById("btnQuickAi"),
@@ -156,6 +157,11 @@
     aiStatusLabel: document.getElementById("aiStatusLabel"),
     btnNewTalk: document.getElementById("btnNewTalk"),
     btnUndo: document.getElementById("btnUndo"),
+    turboProgressBar: document.getElementById("turboProgressBar"),
+    turboProgressText: document.getElementById("turboProgressText"),
+    btnTurboCancel: document.getElementById("btnTurboCancel"),
+    turboUndoCount: document.getElementById("turboUndoCount"),
+    turboUndoSummary: document.getElementById("turboUndoSummary"),
     btnReload: document.getElementById("btnReload"),
     quickEditModal: document.getElementById("quickEditModal"),
     quickEditTitle: document.getElementById("quickEditTitle"),
@@ -2240,23 +2246,23 @@
       return true;
     }
     var item = state.directUndoStack.pop();
+    if (typeof updateTurboUndoUi === "function") updateTurboUndoUi();
     setBusy(true, "取り消し中…");
     switchTab("chat");
 
     var t0 = performance.now();
     var url = "https://sheets.googleapis.com/v4/spreadsheets/" + encodeURIComponent(state.target.id) + ":batchUpdate";
-    fetch(url, {
-      method: "POST",
-      headers: {
-        "Authorization": "Bearer " + state.oauthToken,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({ requests: item.requests })
-    })
-      .then(function(res) {
-        if (!res.ok) throw new Error("HTTP " + res.status);
-        return res.json();
-      })
+    var sendUndo = (typeof postBrowserBatchChunked === "function")
+      ? postBrowserBatchChunked(url, state.oauthToken, item.requests || [], null)
+      : fetch(url, {
+          method: "POST",
+          headers: { "Authorization": "Bearer " + state.oauthToken, "Content-Type": "application/json" },
+          body: JSON.stringify({ requests: item.requests })
+        }).then(function(res) {
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          return res.json();
+        });
+    sendUndo
       .then(function() {
         var wallMs = performance.now() - t0;
         setBusy(false);

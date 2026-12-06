@@ -2160,6 +2160,7 @@ def _gas_dispatch(command: str) -> str:
             "  combo <window|install|quick|...> - GASコンボ配備・実行・マイマクロ\n"
             "  ws-check                          - Workspace棚（ws_shelves）の札・ガード整合性検査\n"
             "  ws-misses [limit]                 - Workspace棚の外れ(.ws_misses.tsv)とapi逃げ(.ws_api_uses.tsv)集計\n"
+            "  ws-turbo-stats [limit]            - GASターボの成功率・平均時間・フォールバック理由集計\n"
             "  ws-active [--recent]              - ブラウザ連動・今開いているスプレッドシート/文書の検知状態確認\n"
             "  ws-recent [limit]                 - Driveで最近開いたスプレッドシート・文書一覧\n"
             "  sync <project> [--force]          - デスクトップ常駐型ハイブリッド同期\n"
@@ -3007,6 +3008,12 @@ def _gas_dispatch(command: str) -> str:
             return header + "\n[OK] 札・安全ガード・例・ハードコード禁止の検査にすべて合格しました（問題 0 件）。"
         return header + f"\n[NG] {len(problems)} 件の問題が見つかりました:\n" + "\n".join(f"- {p}" for p in problems)
 
+    if sub in ("ws-turbo-stats", "ws_turbo_stats", "ws-turbo"):
+        import gas_ws_direct
+        num_parts = [p for p in parts[1:] if p.isdigit()]
+        limit = int(num_parts[0]) if num_parts else 15
+        return gas_ws_direct.summarize_turbo_stats(limit=limit)
+
     if sub in ("ws-misses", "ws_misses"):
         suggest_mode = "--suggest" in parts or "suggest" in parts
         num_parts = [p for p in parts[1:] if p.isdigit()]
@@ -3408,13 +3415,13 @@ def ws_find(ask: str = "", kind: str = "") -> str:
 
 @mcp.tool()
 @safe_tool
-def ws_do(ask: str = "", ops: str = "", target: str = "", ok: bool = False, sheet: str = "") -> str:
+def ws_do(ask: str = "", ops: str = "", target: str = "", ok: bool = False, sheet: str = "", dry_run: bool = False) -> str:
     """スプレッドシート・文書を作る・直す。ops=[{"shelf":"棚",…引数}] を、表の実物（ws_look の列にある値そのもの・範囲）から組んで撃つ（札は ws_find・棚に無い設定は shelf="api"＝batchUpdate の requests・それでも無い手は shelf="script"）。
     ask="頼みの文そのまま" は、汚れの掃除・一括の整形・まとめ棚のように頼みがそのまま棚に決まるときの近道: 道具が棚当てで 1 回で撃ち、撃てない所は撃たずに組みかけの ops を返す。
-    sheet=撃つシートを毎回名指しする（ws_look で別のシートを読んだ後も外さない）。target=URL・ID・名前・"new:名前"（空なら今の相手）。
+    sheet=撃つシートを毎回名指しする（ws_look で別のシートを読んだ後も外さない）。target=URL・ID・名前・"new:名前"（空なら今の相手）。dry_run=True で script を本番へ書かずに差分試し見。
     撃った後は検算・前→後を読み、合わない・頼みと違うなら ws_undo で戻して組み直す。
     値を消さない手（作成・書式・集計・整える等）は聞き返さず ok なしで即撃つ。消す・上書きの ok=True は、場所が名指しで 1 つに決まるか、見せた後に「消してよい」と言われたときだけ。止まったら消える物を見せて聞く。"""
-    return _ws_run(get_ws().do, ops=ops, target=target, ok=ok, ask=ask, sheet=sheet)
+    return _ws_run(get_ws().do, ops=ops, target=target, ok=ok, ask=ask, sheet=sheet, dry_run=dry_run)
 
 @mcp.tool()
 @safe_tool

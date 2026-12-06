@@ -61,7 +61,7 @@ function scriptWrap_(ctx, allowSheets, created) {
 // 分類: 範囲
 // 語: スクリプトで|Apps Scriptで|GASで書いて|コードで直して
 // 違い: 棚・api で足りる手は棚を使う。script は棚にも api にも無い手だけ。本文は function の中身（ss と sheet が使える・return した値は返事に出る）。消す・クリアする手を含むなら ok が要る
-// 引数: code*=文字, sheets=配列, why=文字
+// 引数: code*=文字, sheets=配列, why=文字, dry_run=真偽, commit_token=文字, partial_range=文字
 // 例: 「B 列の名前の前後の空白を全部取って（棚に無い書き方で）」 → {"shelf":"script","code":"var r=sheet.getRange('B3:B15');r.setValues(r.getValues().map(function(x){return [String(x[0]).trim()];}));return r.getA1Notation();","why":"B 列の前後の空白を取る"}
 // 危ない: 消す
 // 触る: 値 書式 幅 シート構成 固定 隠し グループ 保護 名前 タブ色 グラフ フィルタ
