@@ -144,8 +144,8 @@
     if (!box) return "";
     var dims = state.sheetDimsMap && state.sheetDimsMap[sheetName];
     if (dims) {
-      if (Number(dims.rows) > 0) box.r2 = Math.min(box.r2, Number(dims.rows) - 1);
-      if (Number(dims.cols) > 0) box.c2 = Math.min(box.c2, Number(dims.cols) - 1);
+      if (Number(dims.maxRows) > 0) box.r2 = Math.min(box.r2, Number(dims.maxRows) - 1);
+      if (Number(dims.maxCols) > 0) box.c2 = Math.min(box.c2, Number(dims.maxCols) - 1);
     }
     if (box.r2 < box.r1 || box.c2 < box.c1) return "";
     var cells = (box.r2 - box.r1 + 1) * (box.c2 - box.c1 + 1);
@@ -267,18 +267,67 @@
     if (cur.length) chunks.push(cur);
     return chunks;
   }
+  function buildPartialBrowserUndo(origReqs, undoByReq, sentChunks) {
+    if (!Array.isArray(origReqs) || !Array.isArray(undoByReq) || origReqs.length !== undoByReq.length || !Array.isArray(sentChunks) || !sentChunks.length) {
+      return [];
+    }
+    var groups = [], cur = 0;
+    for (var ci = 0; ci < sentChunks.length; ci++) {
+      var ch = sentChunks[ci] || [];
+      for (var ri = 0; ri < ch.length; ri++) {
+        if (cur >= origReqs.length) break;
+        var sReq = ch[ri], oReq = origReqs[cur];
+        if (sReq === oReq || JSON.stringify(sReq) === JSON.stringify(oReq)) {
+          groups.push((undoByReq[cur] || []).slice());
+          cur++;
+          continue;
+        }
+        if (sReq && oReq && sReq.updateCells && oReq.updateCells && sReq.updateCells.range && oReq.updateCells.range) {
+          var sGr = sReq.updateCells.range, oGr = oReq.updateCells.range;
+          if (sGr.sheetId === oGr.sheetId && sGr.startColumnIndex === oGr.startColumnIndex && sGr.endColumnIndex === oGr.endColumnIndex) {
+            var uGrp = undoByReq[cur] || [];
+            if (uGrp.length === 1 && uGrp[0] && uGrp[0].repeatCell) {
+              var rcCopy = {}; Object.keys(uGrp[0].repeatCell).forEach(function (k) { rcCopy[k] = uGrp[0].repeatCell[k]; });
+              rcCopy.range = sGr;
+              groups.push([{ repeatCell: rcCopy }]);
+            } else if (uGrp.length === 1 && uGrp[0] && uGrp[0].updateCells && Array.isArray(uGrp[0].updateCells.rows)) {
+              var off = sGr.startRowIndex - oGr.startRowIndex, cnt = sGr.endRowIndex - sGr.startRowIndex;
+              var ucCopy = {}; Object.keys(uGrp[0].updateCells).forEach(function (k) { ucCopy[k] = uGrp[0].updateCells[k]; });
+              ucCopy.range = sGr;
+              ucCopy.rows = uGrp[0].updateCells.rows.slice(off, off + cnt);
+              groups.push([{ updateCells: ucCopy }]);
+            } else {
+              groups.push(uGrp.slice());
+            }
+            if (sGr.endRowIndex >= oGr.endRowIndex) cur++;
+            continue;
+          }
+        }
+        break;
+      }
+    }
+    var outU = [];
+    for (var gi = groups.length - 1; gi >= 0; gi--) {
+      for (var ui = 0; ui < groups[gi].length; ui++) outU.push(groups[gi][ui]);
+    }
+    return outU;
+  }
   function postBrowserBatchChunked(url, token, reqs, lastInlineOpts, opts) {
     opts = opts || {};
     var chunks = chunkBrowserBatchRequests(reqs, BROWSER_MAX_BATCH_BYTES);
     if (!chunks.length) return Promise.resolve({});
-    var idx = 0, lastJson = {}, total = chunks.length;
+    var idx = 0, lastJson = {}, total = chunks.length, sentChunks = [];
+    var attachSent = function (err) {
+      if (err && typeof err === "object") err.sentChunks = sentChunks.slice();
+      return err;
+    };
     var timeoutMs = Number(opts.timeoutMs || state.turboFetchTimeoutMs || 30000);
     var isStale = typeof opts.isStale === "function" ? opts.isStale : function () { return false; };
     function next() {
       if (isStale()) {
         var ce = new Error("CANCELLED");
         ce.cancelled = true;
-        return Promise.reject(ce);
+        return Promise.reject(attachSent(ce));
       }
       if (idx >= total) return Promise.resolve(lastJson);
       var curNo = idx + 1;
@@ -304,7 +353,7 @@
         setTimeout(function () {
           if (isStale()) {
             clearTimeout(tId);
-            var ce2 = new Error("CANCELLED"); ce2.cancelled = true; reject(ce2); return;
+            var ce2 = new Error("CANCELLED"); ce2.cancelled = true; reject(attachSent(ce2)); return;
           }
           var fOpts = {
             method: "POST",
@@ -316,29 +365,30 @@
           // AbortController 非対応やモックが signal を無視しても timeoutMs で必ず抜ける
           var tGuard = setTimeout(function () {
             timedOut = true;
-            var te = new Error("TIMEOUT"); te.timedOut = true; reject(te);
+            var te = new Error("TIMEOUT"); te.timedOut = true; reject(attachSent(te));
           }, timeoutMs + 20);
           pFetch.then(function (res) {
             clearTimeout(tId); clearTimeout(tGuard);
-            if (isStale()) { var ce3 = new Error("CANCELLED"); ce3.cancelled = true; reject(ce3); return; }
             if (!res.ok) {
               res.text().catch(function () { return ""; }).then(function (txt) {
                 var err = new Error("HTTP " + res.status);
                 err.httpStatus = res.status;
                 err.httpBody = String(txt || "").slice(0, 300);
-                reject(err);
+                reject(attachSent(err));
               });
               return;
             }
+            sentChunks.push(chunk);
+            if (isStale()) { var ce3 = new Error("CANCELLED"); ce3.cancelled = true; reject(attachSent(ce3)); return; }
             res.json().catch(function () { return {}; }).then(function (js) {
               lastJson = js || {};
               resolve();
             });
           }, function (err) {
             clearTimeout(tId); clearTimeout(tGuard);
-            if (isStale()) { var ce4 = new Error("CANCELLED"); ce4.cancelled = true; reject(ce4); return; }
-            if (timedOut) { var te2 = new Error("TIMEOUT"); te2.timedOut = true; reject(te2); return; }
-            reject(err);
+            if (isStale()) { var ce4 = new Error("CANCELLED"); ce4.cancelled = true; reject(attachSent(ce4)); return; }
+            if (timedOut) { var te2 = new Error("TIMEOUT"); te2.timedOut = true; reject(attachSent(te2)); return; }
+            reject(attachSent(err || new Error("NETWORK_ERROR")));
           });
         }, curNo > 1 ? 10 : 0);
       }).then(function () {
@@ -377,6 +427,7 @@
       appendLog(els.chatLog, "is-err", "⚠ 別の処理を実行中です", "完了までお待ちください。");
       return true;
     }
+    var runTargetId = String(state.target.id || "");
     var myGen = ++turboRunGen;
     var isStale = function () { return myGen !== turboRunGen; };
     var w;
@@ -510,6 +561,7 @@
         }
       }
       var undoItem = {
+        targetId: runTargetId,
         sheet: sheetName,
         what: "マイマクロ「" + item.name + "」",
         cellCount: Number(pvRun.totalCells || 0),
@@ -522,7 +574,7 @@
       var canInlinePre = !partialRange && names.length === 1 && names[0] === sheetName && Number(pvRun.totalCells || 0) <= 10000;
       var qShInline = "'" + String(sheetName).replace(/'/g, "''") + "'";
       var fldsInline = macroPreFields || comboMacroRunnerCore().FIELDS;
-      var baseBatchUrl = "https://sheets.googleapis.com/v4/spreadsheets/" + encodeURIComponent(state.target.id) + ":batchUpdate";
+      var baseBatchUrl = "https://sheets.googleapis.com/v4/spreadsheets/" + encodeURIComponent(runTargetId) + ":batchUpdate";
       var inlineOpts = canInlinePre ? {
         url: baseBatchUrl + "?fields=" + encodeURIComponent("replies,updatedSpreadsheet(" + fldsInline + ")"),
         ranges: [qShInline]
@@ -536,7 +588,8 @@
         var wallMs = performance.now() - t0;
         traceTimes(out, performance.now());
         dropMacroPre();
-        var updatedSs = (canInlinePre && respJson && respJson.updatedSpreadsheet && Array.isArray(respJson.updatedSpreadsheet.sheets))
+        var sameTarget = !!(state.target && state.target.id === runTargetId);
+        var updatedSs = (sameTarget && canInlinePre && respJson && respJson.updatedSpreadsheet && Array.isArray(respJson.updatedSpreadsheet.sheets))
           ? respJson.updatedSpreadsheet : null;
         if (updatedSs) {
           var focusedNow = true;
@@ -545,11 +598,21 @@
         }
         setTurboProgress("完了", false);
         setBusy(false);
-        pushDirectUndoCapped(undoItem);
-        names.forEach(function (nm) {
-          var s = out.sheets[nm];
-          if (s && state.sheetDimsMap) state.sheetDimsMap[nm] = { rows: s.lastRow, cols: s.lastCol };
-        });
+        if (sameTarget) {
+          pushDirectUndoCapped(undoItem);
+          names.forEach(function (nm) {
+            var s = out.sheets[nm];
+            if (s && state.sheetDimsMap) {
+              var prevDm = state.sheetDimsMap[nm] || {};
+              state.sheetDimsMap[nm] = {
+                rows: s.lastRow,
+                cols: s.lastCol,
+                maxRows: Number(s.maxRows || prevDm.maxRows || 0),
+                maxCols: Number(s.maxCols || prevDm.maxCols || 0)
+              };
+            }
+          });
+        }
         var lines = [out.text, head, "直した所: " + (out.changed || []).slice(0, 3).join(" ／ "), "控えなし・画面の中で実行（直前を取り消すで戻せます）"];
         var prevSnap = state.sheetSnapshot && state.sheetSnapshot[sheetName];
         var prevErrs = (prevSnap && prevSnap.errs) ? prevSnap.errs : null;
@@ -573,6 +636,47 @@
         } else finish([]);
       }, function (err) {
         turboActiveAbort = null;
+        var sentChunks = (err && Array.isArray(err.sentChunks)) ? err.sentChunks : [];
+        if (sentChunks.length > 0) {
+          // 1発目以降が既にシートへ書き込まれているため、本物GASへのフォールバック（二重実行）は絶対に行わない
+          dropMacroPre();
+          invalidateSnapshotsAfterMacro(names);
+          var partialUndo = buildPartialBrowserUndo(reqs, out.undoByReq, sentChunks);
+          if (isStale() || (err && err.cancelled)) {
+            if (partialUndo.length && state.target && state.target.id === runTargetId) {
+              undoItem.requests = partialUndo;
+              pushDirectUndoCapped(undoItem);
+            }
+            return;
+          }
+          setTurboProgress("ロールバック中…", true);
+          var errDesc = (err && err.httpStatus) ? ("HTTP " + err.httpStatus) : ((err && err.timedOut) ? "通信タイムアウト" : "通信エラー");
+          if (!partialUndo.length) {
+            setTurboProgress("", false);
+            setBusy(false);
+            recordExecution(false, label, "⚠ 分割送信の途中で失敗しました（" + errDesc + "・二重実行防止のため再実行せず停止しました）", performance.now() - t0, 0, false, true);
+            if (els.quickNote) els.quickNote.textContent = "⚠ " + item.name + ": 分割送信の途中で停止しました";
+            return;
+          }
+          postBrowserBatchChunked(baseBatchUrl, state.oauthToken, partialUndo, null).then(function () {
+            setTurboProgress("", false);
+            setBusy(false);
+            var rbOkMsg = "⚠ 分割送信の途中で失敗したため（" + errDesc + "）、書き込み済みの " + sentChunks.length + " チャンクを自動で元に戻しました（二重実行はしていません）。";
+            recordExecution(false, label, rbOkMsg, performance.now() - t0, 0, false, true);
+            if (els.quickNote) els.quickNote.textContent = "↩ " + item.name + ": 途中失敗分を自動ロールバックしました";
+          }, function () {
+            setTurboProgress("", false);
+            setBusy(false);
+            if (state.target && state.target.id === runTargetId) {
+              undoItem.requests = partialUndo;
+              pushDirectUndoCapped(undoItem);
+            }
+            var rbNgMsg = "⚠ 分割送信の途中で失敗し（" + errDesc + "）、自動ロールバックも届きませんでした。二重実行はしていません。通信回復後に「直前を取り消す」で戻せます。";
+            recordExecution(false, label, rbNgMsg, performance.now() - t0, 0, false, true);
+            if (els.quickNote) els.quickNote.textContent = "⚠ " + item.name + ": 途中失敗（「直前を取り消す」で戻せます）";
+          });
+          return;
+        }
         if (isStale() || (err && err.cancelled)) return;
         setTurboProgress("", false);
         if (err && err.timedOut) {

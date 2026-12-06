@@ -2502,6 +2502,7 @@
       state: state,
       els: els,
       buildDirectBatchUpdate: buildDirectBatchUpdate,
+      tryDirectUndo: tryDirectUndo,
       comboMacroRunnerCore: comboMacroRunnerCore,
       tryRunMyMacroInBrowser: tryRunMyMacroInBrowser,
       quickClientStamp: quickClientStamp,

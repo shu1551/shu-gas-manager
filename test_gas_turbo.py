@@ -1308,6 +1308,635 @@ def test_turbo_stats_includes_median(tmp_path):
     assert "中央値 500 ms" in text
 
 
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase1_1_partial_batch_undo_only_sent_chunks_no_unapplied_delete(tmp_path, monkeypatch):
+    """分割送信の2発目（未送信の行挿入を含む）で失敗した際、送信済み1発目のUndoのみを実行し未送信のdeleteDimensionを撃たないこと"""
+    log_file = tmp_path / ".ws_turbo_fallbacks.tsv"
+    monkeypatch.setattr(D, "TURBO_LOG_FILE", log_file)
+
+    class DummyMgr:
+        _script_pre = None
+
+        def _cached_table(self, st, tgt):
+            return {"sheet": "データ"}
+
+    runner = D.DirectRunner(DummyMgr())
+    pre_s = _sample_sheet("データ")
+    orig_chunk = D.chunk_batch_requests
+
+    # 1発目: B2=999 に更新、2発目: 1行目に行挿入（ここで通信失敗）
+    posted_batches = []
+    state = {"posts": 0}
+    monkeypatch.setattr(
+        D, "chunk_batch_requests",
+        lambda r, *a, **kw: ([r[:1], r[1:]] if len(r) >= 2 and state["posts"] == 0 else orig_chunk(r, *a, **kw)),
+    )
+
+    def fake_call(st, method, url, params=None, json=None):
+        if method == "POST":
+            state["posts"] += 1
+            posted_batches.append(json["requests"])
+            if state["posts"] == 2:
+                raise ConnectionError("chunk 2 failed before insertDimension")
+            return {"replies": []}
+        return pre_s
+
+    monkeypatch.setattr(runner, "_call", fake_call)
+    st = {"direct_token": {"token": "tok"}}
+    tgt = {"id": "SS_SAFE_RB", "name": "安全ロールバック検証", "kind": "sheet", "sheet": "データ"}
+    code = 'sheet.getRange("B2").setValue(999); sheet.insertRowBefore(1);'
+    res = runner._try_script(st, tgt, {"shelf": "script", "code": code})
+    assert res and res["ok"] is False and res["partial_write"] is True and res["rolled_back"] is True
+    assert state["posts"] == 3
+    rb_reqs = posted_batches[2]
+    assert len(rb_reqs) == 1
+    assert "deleteDimension" not in rb_reqs[0], "未送信の insertDimension に対する deleteDimension が誤発火しています"
+    assert "repeatCell" in rb_reqs[0]
+
+    # 単一 updateCells が行分割されて前半チャンクだけ送信成功した場合の部分スライス検証
+    big_out = D.run_script_core({
+        "src": (
+            'function __ws_script__() {\n'
+            '  var sh = SpreadsheetApp.getActiveSheet();\n'
+            '  var pad = "X".repeat(200);\n'
+            '  sh.getRange("B1:B3").setValues([[pad + "1"], [pad + "2"], [pad + "3"]]);\n'
+            '}\n'
+        ),
+        "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": _sample_sheet(),
+    })
+    split_reqs = D._split_update_cells_req(big_out["requests"][0], max_bytes=300)
+    assert len(split_reqs) >= 2
+    sub_undo = D.build_partial_undo_requests(big_out, [[split_reqs[0]]])
+    assert len(sub_undo) == 1
+    u_gr = sub_undo[0]["updateCells"]["range"]
+    assert u_gr["startRowIndex"] == split_reqs[0]["updateCells"]["range"]["startRowIndex"]
+    assert u_gr["endRowIndex"] == split_reqs[0]["updateCells"]["range"]["endRowIndex"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase1_2_browser_chunk_second_failure_never_double_executes():
+    """ブラウザ側（05a_mymacro_runner.js）の分割送信で2チャンク目がHTTP失敗した際、本物GASへ二重実行せず送信済み分のみロールバックすること"""
+    import json as _json
+    import re as _re
+    import subprocess as _sp
+
+    html = (HERE / "combo_sidebar_template.html").read_text(encoding="utf-8")
+    scripts = _re.findall(r"<script>([\s\S]*?)</script>", html)
+    node_driver = r"""
+const vm = require('vm');
+const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const mkEl = () => ({ value:'', textContent:'', innerHTML:'', checked:false, disabled:false, style:{}, dataset:{},
+  classList:{add(){},remove(){},toggle(){},contains(){return false;}}, addEventListener(){}, querySelector(){return null;},
+  querySelectorAll(){return [];}, appendChild(){}, focus(){}, select(){}, scrollTop:0, scrollHeight:0, getAttribute(){return '';}, setAttribute(){} });
+const elsMap = {};
+const posted = [];
+let postCount = 0;
+class FakeWorker {
+  constructor() { this.onmessage = null; this.onerror = null; }
+  postMessage(job) {
+    const core = sandbox.__comboDirectTest.comboMacroRunnerCore();
+    const out = core.run(job, { http: () => ({ status: 200, json: input.pre }) });
+    setImmediate(() => { if (this.onmessage) this.onmessage({ data: out }); });
+  }
+  terminate() {}
+}
+const fakeFetch = (url, opts) => {
+  if (opts && opts.method === 'POST') {
+    postCount++;
+    const body = JSON.parse(opts.body);
+    posted.push(body.requests);
+    if (postCount === 2) {
+      return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve('server error') });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ replies: [] }) });
+  }
+  return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(input.pre) });
+};
+const sandbox = {
+  console, setTimeout, clearTimeout, setImmediate, performance: { now: () => 10 },
+  Worker: FakeWorker, Blob: function(a){ this.a = a; }, URL: { createObjectURL: () => 'blob:mock' },
+  fetch: fakeFetch, TextEncoder,
+  document: { getElementById: (id) => (elsMap[id] || (elsMap[id] = mkEl())), querySelector: () => mkEl(), querySelectorAll: () => [], createElement: () => mkEl(), createDocumentFragment: () => ({ appendChild(){} }), addEventListener(){} },
+  window: { addEventListener(){} }, localStorage: { getItem(){ return null; }, setItem(){} }
+};
+sandbox.globalThis = sandbox;
+for (const sc of input.scripts) vm.runInNewContext(sc, sandbox);
+// BROWSER_MAX_BATCH_BYTES 相当で 2 チャンクに分かれるよう長めの文字列と insertRowBefore を組む
+const dt = sandbox.__comboDirectTest;
+const pad = 'X'.repeat(950000);
+const macroSrc = `function bigMacro() {
+  var sh = SpreadsheetApp.getActiveSheet();
+  sh.getRange("A2").setValue(${JSON.stringify(pad)});
+  sh.getRange("B2").setValue(${JSON.stringify(pad)});
+  sh.insertRowBefore(1);
+}`;
+dt.state.oauthToken = 'tok';
+dt.state.target = { id: 'SS_BR', kind: 'sheet', name: 'ブック', sheet: 'データ' };
+dt.state.quick.myStamp = 'S1';
+dt.state.quick.codeCache = { stamp: 'S1', map: { bigMacro: macroSrc }, src: macroSrc };
+dt.els.chkBackup.checked = false;
+let fallbackCount = 0;
+const handled = dt.tryRunMyMacroInBrowser({ src: 'my', name: 'bigMacro' }, 'データ', () => { fallbackCount++; });
+setTimeout(() => {
+  console.log(JSON.stringify({ handled, fallbackCount, postCount, postedKinds: posted.map(ch => ch.map(r => Object.keys(r)[0])) }));
+}, 120);
+"""
+    p = _sp.run(
+        [shutil.which("node"), "-e", node_driver],
+        input=_json.dumps({"scripts": scripts, "pre": _sample_sheet("データ")}, ensure_ascii=False).encode("utf-8"),
+        capture_output=True, timeout=15,
+    )
+    assert p.returncode == 0, p.stderr.decode("utf-8", "replace")
+    res = _json.loads(p.stdout.decode("utf-8"))
+    assert res["handled"] is True
+    assert res["fallbackCount"] == 0, "2チャンク目失敗時に本物GASへフォールバック（二重実行）してはいけません"
+    assert res["postCount"] == 3  # チャンク1成功 + チャンク2失敗(HTTP 500) + 自動ロールバックPOST
+    rb_kinds = res["postedKinds"][2]
+    assert "deleteDimension" not in rb_kinds, "未送信チャンクの deleteDimension がロールバックで発火しています"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase1_3_formula_wildcard_empty_vs_zero_and_existing_error_iferror():
+    """数式エンジン: ワイルドカードの安全フォールバック、空セルと0の厳密区別、既存エラーセルのIFERROR捕捉"""
+    # 1) COUNTIF / VLOOKUP のワイルドカードは誤答(0)を返さず FORMULA_RECALC へフォールバックすること
+    pre_wc = _sample_sheet()
+    pre_wc["sheets"][0]["data"][0]["rowData"].append({"values": [
+        {"userEnteredValue": {"formulaValue": '=COUNTIF(A2:A3, "A*")'}, "effectiveValue": {"numberValue": 1}, "formattedValue": "1"},
+    ]})
+    out_wc = D.run_script_core({
+        "src": 'function __ws_script__() { var sh = SpreadsheetApp.getActiveSheet(); sh.getRange("B2").setValue(200); return sh.getRange("A4").getValue(); }',
+        "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": pre_wc,
+    })
+    assert out_wc["kind"] == "fallback" and out_wc["code"] == "FORMULA_RECALC"
+
+    # 2) 空セル範囲に対する COUNTIF(range, 0) は 0、COUNTIF(range, "") は空セル数、VLOOKUP(0, ...) は空セルに誤一致しないこと
+    pre_ez = _sample_sheet()
+    pre_ez["sheets"][0]["data"][0]["rowData"].append({"values": [
+        {"userEnteredValue": {"formulaValue": "=COUNTIF(E1:E5, 0)"}, "effectiveValue": {"numberValue": 0}, "formattedValue": "0"},
+        {"userEnteredValue": {"formulaValue": '=COUNTIF(E1:E5, "")'}, "effectiveValue": {"numberValue": 5}, "formattedValue": "5"},
+        {"userEnteredValue": {"formulaValue": "=VLOOKUP(0, E1:F5, 2, FALSE)"}, "effectiveValue": {"errorValue": {"type": "N_A"}}, "formattedValue": "#N/A"},
+    ]})
+    out_ez = D.run_script_core({
+        "src": (
+            'function __ws_script__() {\n'
+            '  var sh = SpreadsheetApp.getActiveSheet();\n'
+            '  sh.getRange("B2").setValue(200);\n'
+            '  return [sh.getRange("A4").getValue(), sh.getRange("B4").getValue(), sh.getRange("C4").getValue()].join("|");\n'
+            '}\n'
+        ),
+        "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": pre_ez,
+    })
+    assert out_ez["kind"] == "done"
+    assert out_ez["retText"] == "0|5|#N/A"
+
+    # 3) 既存エラーセル（#N/A）を参照する IFERROR が正しく代替値（42）を返すこと
+    pre_err = _sample_sheet()
+    pre_err["sheets"][0]["data"][0]["rowData"].append({"values": [
+        {"userEnteredValue": {"stringValue": "bad"}, "effectiveValue": {"errorValue": {"type": "N_A"}}, "formattedValue": "#N/A"},
+        {"userEnteredValue": {"formulaValue": "=IFERROR(A4, 42)"}, "effectiveValue": {"numberValue": 42}, "formattedValue": "42"},
+    ]})
+    out_err = D.run_script_core({
+        "src": 'function __ws_script__() { var sh = SpreadsheetApp.getActiveSheet(); sh.getRange("B2").setValue(200); return sh.getRange("B4").getValue(); }',
+        "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": pre_err,
+    })
+    assert out_err["kind"] == "done"
+    assert out_err["retText"] == "42"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase1_4_sort_preserves_cell_flags_across_row_moves():
+    """Range.sort() 実行後に S.flags が移動先の行へ追従し、getDisplayValue() が狂わないこと"""
+    pre = _sample_sheet()
+    pre["sheets"][0]["data"][0]["rowData"][2]["values"][1] = {
+        "userEnteredValue": {"numberValue": 50},
+        "effectiveValue": {"numberValue": 50},
+        "formattedValue": "50",
+    }
+    out = D.run_script_core({
+        "src": (
+            'function __ws_script__() {\n'
+            '  var sh = SpreadsheetApp.getActiveSheet();\n'
+            '  sh.getRange("B2").setValue("NEW_TEXT");\n'
+            '  sh.getRange("A2:B3").sort({column: 1, ascending: false});\n'
+            '  return sh.getRange("B2").getDisplayValue() + "|" + sh.getRange("B3").getDisplayValue();\n'
+            '}\n'
+        ),
+        "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": pre,
+    })
+    assert out["kind"] == "done"
+    assert out["retText"] == "50|NEW_TEXT"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase1_5_script_guards_bracket_bypass_and_string_comment_no_false_positive(tmp_path, monkeypatch):
+    """削除・禁止語ガード: 角括弧・動的結合バイパスを阻止し、文字列リテラル・コメントでは誤爆しないこと"""
+    log_file = tmp_path / ".ws_turbo_fallbacks.tsv"
+    monkeypatch.setattr(D, "TURBO_LOG_FILE", log_file)
+
+    # 静的検査のテスト
+    assert D._check_script_delete_guard('sheet.getRange("A2")["clear"]();', ok=False) is not None
+    assert D._check_script_delete_guard('sheet["deleteRow"](2);', ok=False) is not None
+    assert D._check_script_delete_guard('sheet["deleteRow"](2);', ok=True) is None
+    assert D._check_script_deny_guard('sheet.getRange("A2").setValue("Session ID"); // DriveApp.getFiles()') is None
+    assert D._check_script_delete_guard('sheet.getRange("A2").setValue("foo.clear()"); // sheet.deleteRow(1)', ok=False) is None
+
+    class DummyMgr:
+        _script_pre = None
+
+        def _cached_table(self, st, tgt):
+            return {"sheet": "データ"}
+
+    runner = D.DirectRunner(DummyMgr())
+    pre_s = _sample_sheet("データ")
+    monkeypatch.setattr(runner, "_call", lambda st, method, url, params=None, json=None: {"replies": []} if method == "POST" else pre_s)
+    st = {"direct_token": {"token": "tok"}}
+    tgt = {"id": "SS_GRD", "name": "ガード検証", "kind": "sheet", "sheet": "データ"}
+
+    # 動的文字列結合による角括弧 clear も実行時コアガードで遮断して None（本物GAS送り）になること
+    runner.ok = False
+    res_dyn = runner._try_script(st, tgt, {"shelf": "script", "code": 'var m = "cl" + "ear"; sheet.getRange("A2")[m]();'})
+    assert res_dyn is None
+
+    # ドライランで動的 clear を通したあと ok=False で commit_token 確定すると承認要求で止まること
+    res_dry = runner._try_script(st, tgt, {"shelf": "script", "code": 'var m = "cl" + "ear"; sheet.getRange("A2")[m]();'}, dry_run=True)
+    assert res_dry and res_dry["ok"] is True and res_dry["commit_token"]
+    res_commit_ng = runner._try_script(st, tgt, {"shelf": "script", "commit_token": res_dry["commit_token"]})
+    assert res_commit_ng and res_commit_ng["ok"] is False and res_commit_ng.get("safety_lock") is True
+
+    # コメントや文字列リテラル内に Session / .clear() を含む無害なコードは誤爆せずターボ成功すること
+    res_safe = runner._try_script(
+        st, tgt,
+        {"shelf": "script", "code": 'sheet.getRange("A2").setValue("Session / foo.clear()"); // UrlFetchApp.fetch("http://example.com")'},
+    )
+    assert res_safe and res_safe["ok"] is True and res_safe["script_fast"] is True
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase1_6_freeze_across_merged_cells_detected_before_post():
+    """setFrozenRows / setFrozenColumns が結合セルを跨ぐ場合は事前検知して安全フォールバックすること"""
+    pre = _sample_sheet()
+    pre["sheets"][0]["merges"] = [{"startRowIndex": 0, "endRowIndex": 2, "startColumnIndex": 0, "endColumnIndex": 2}]
+    # 1行だけ固定（A1:B2 結合の途中を跨ぐ）→ フォールバック
+    out_ng_r = D.run_script_core({
+        "src": 'function __ws_script__() { SpreadsheetApp.getActiveSheet().setFrozenRows(1); }',
+        "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": pre,
+    })
+    assert out_ng_r["kind"] == "fallback" and "結合を跨ぐ" in out_ng_r["reason"]
+
+    # 1列だけ固定（A1:B2 結合の途中を跨ぐ）→ フォールバック
+    out_ng_c = D.run_script_core({
+        "src": 'function __ws_script__() { SpreadsheetApp.getActiveSheet().setFrozenColumns(1); }',
+        "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": pre,
+    })
+    assert out_ng_c["kind"] == "fallback" and "結合を跨ぐ" in out_ng_c["reason"]
+
+    # 結合全体を包む 2 行固定および 0 行（固定解除）は成功すること
+    out_ok = D.run_script_core({
+        "src": 'function __ws_script__() { var sh = SpreadsheetApp.getActiveSheet(); sh.setFrozenRows(2); sh.setFrozenRows(0); }',
+        "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": pre,
+    })
+    assert out_ok["kind"] == "done" and len(out_ok["requests"]) == 2
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase1_7_commit_token_detects_newly_introduced_formula_errors(tmp_path, monkeypatch):
+    """commit_token 確定パスでも書き込み後に新しく発生した数式エラー（#DIV/0! 等）を検知して notes に返すこと"""
+    import copy
+    log_file = tmp_path / ".ws_turbo_fallbacks.tsv"
+    monkeypatch.setattr(D, "TURBO_LOG_FILE", log_file)
+
+    class DummyMgr:
+        _script_pre = None
+
+        def _cached_table(self, st, tgt):
+            return {"sheet": "データ"}
+
+    runner = D.DirectRunner(DummyMgr())
+    pre_s = _sample_sheet("データ")
+    after_s = copy.deepcopy(pre_s)
+    after_s["sheets"][0]["data"][0]["rowData"][1]["values"][1] = {
+        "userEnteredValue": {"formulaValue": "=1/0"},
+        "effectiveValue": {"errorValue": {"type": "DIVIDE_BY_ZERO"}},
+        "formattedValue": "#DIV/0!",
+    }
+
+    def fake_call(st, method, url, params=None, json=None):
+        if method == "POST":
+            return {"replies": [], "updatedSpreadsheet": after_s}
+        return pre_s
+
+    monkeypatch.setattr(runner, "_call", fake_call)
+    st = {"direct_token": {"token": "tok"}}
+    tgt = {"id": "SS_CMT_ERR", "name": "確定エラー検知検証", "kind": "sheet", "sheet": "データ"}
+
+    dry = runner._try_script(st, tgt, {"shelf": "script", "code": 'sheet.getRange("B2").setFormula("=1/0");'}, dry_run=True)
+    assert dry and dry["ok"] is True and dry["commit_token"]
+    committed = runner._try_script(st, tgt, {"shelf": "script", "commit_token": dry["commit_token"]})
+    assert committed and committed["ok"] is True and committed["committed"] is True
+    assert any("新しいエラー:" in n and "B2" in n for n in committed["notes"]), f"notes={committed['notes']}"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase2_1_spill_array_formula_lastrow_and_write_protection():
+    """スピル配列数式の展開先セル（effectiveValueのみ存在）を非空として扱い、appendRow破壊や直書きを防ぐこと"""
+    pre_spill = _sample_sheet()
+    pre_spill["sheets"][0]["data"][0]["rowData"] = [
+        {"values": [{"userEnteredValue": {"stringValue": "連番"}, "effectiveValue": {"stringValue": "連番"}, "formattedValue": "連番"}]},
+        {"values": [{"userEnteredValue": {"formulaValue": "=SEQUENCE(4,1)"}, "effectiveValue": {"numberValue": 1}, "formattedValue": "1"}]},
+        {"values": [{"effectiveValue": {"numberValue": 2}, "formattedValue": "2"}]},
+        {"values": [{"effectiveValue": {"numberValue": 3}, "formattedValue": "3"}]},
+        {"values": [{"effectiveValue": {"numberValue": 4}, "formattedValue": "4"}]},
+    ]
+    out_ok = D.run_script_core({
+        "src": (
+            'function __ws_script__() {\n'
+            '  var sh = SpreadsheetApp.getActiveSheet();\n'
+            '  var lr = sh.getLastRow();\n'
+            '  var blank = sh.getRange("A3").isBlank();\n'
+            '  sh.appendRow(["追記行"]);\n'
+            '  return lr + "|" + blank;\n'
+            '}\n'
+        ),
+        "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": pre_spill,
+    })
+    assert out_ok["kind"] == "done"
+    assert out_ok["retText"] == "5|false"
+    assert out_ok["changed"] == ["A6"]
+
+    # スピル展開先セル（A3）への直接 setValue は安全フォールバックすること
+    out_ng = D.run_script_core({
+        "src": 'function __ws_script__() { SpreadsheetApp.getActiveSheet().getRange("A3").setValue("壊す"); }',
+        "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": pre_spill,
+    })
+    assert out_ng["kind"] == "fallback" and out_ng["code"] == "FORMULA_RECALC"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase2_2_merged_range_setvalue_writes_only_topleft():
+    """結合範囲への setValue / setFormula が左上セルのみに書き込み、裏セルを汚染しないこと"""
+    out = D.run_script_core({
+        "src": (
+            'function __ws_script__() {\n'
+            '  var sh = SpreadsheetApp.getActiveSheet();\n'
+            '  sh.getRange("D1:F1").merge().setValue("請求書");\n'
+            '  return JSON.stringify(sh.getRange("D1:F1").getValues());\n'
+            '}\n'
+        ),
+        "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": _sample_sheet(),
+    })
+    assert out["kind"] == "done"
+    assert out["retText"] == '[["請求書","",""]]'
+    uc = out["requests"][1]["updateCells"]["range"]
+    assert (uc["startColumnIndex"], uc["endColumnIndex"]) == (3, 4)
+
+    # 結合の非左上セルへの直接値書き込みは安全フォールバックすること
+    out_ng = D.run_script_core({
+        "src": (
+            'function __ws_script__() {\n'
+            '  var sh = SpreadsheetApp.getActiveSheet();\n'
+            '  sh.getRange("D1:F1").merge();\n'
+            '  sh.getRange("D1:F1").setValues([["表", "裏", ""]]);\n'
+            '}\n'
+        ),
+        "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": _sample_sheet(),
+    })
+    assert out_ng["kind"] == "fallback"
+
+
+def test_phase2_3_direct_try_do_partial_write_never_falls_back_to_double_exec(monkeypatch):
+    """通常の DirectRunner.try_do でも1段階目POST成功後の2段階目失敗時に None（二重実行）を返さずロールバック停止すること"""
+    class DummyMgr:
+        _look_memo = None
+        _diag_pref = None
+        _light_full = None
+        _light_seen = None
+
+        def _cached_table(self, st, tgt):
+            return {"sheet": "データ", "table": None}
+
+    runner = D.DirectRunner(DummyMgr())
+    pre_s = _sample_sheet("データ")
+    posts = []
+
+    def fake_call(st, method, url, params=None, json=None):
+        if method == "GET":
+            return pre_s
+        posts.append((url, json))
+        if "/values:batchUpdate" in url:
+            raise ConnectionError("network drop on values:batchUpdate")
+        return {"replies": []}
+
+    monkeypatch.setattr(runner, "_call", fake_call)
+    st = {"direct_token": {"token": "tok"}}
+    tgt = {"id": "SS_TRYDO", "name": "通常棚テスト", "kind": "sheet", "sheet": "データ"}
+    # 書式変更（req の batchUpdate: 成功）＋ 値書き込み（vals の values:batchUpdate: 失敗）を同時実行
+    ops = [
+        {"shelf": "format", "range": "A1", "bg": "#ffff00"},
+        {"shelf": "write", "cells": {"B2": 555}},
+    ]
+    res = runner.try_do(st, tgt, ops)
+    assert res is not None, "1発目POST成功後に None を返して本物GASで二重実行してはいけません"
+    assert res["ok"] is False and res.get("partial_write") is True and res.get("rolled_back") is True
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase2_4_cross_sheet_struct_touched_and_shrunk_sheet_range_clip(tmp_path, monkeypatch):
+    """別シートへの構造変更が touched に記録され、行削除後の縮小シートで範囲外 responseRanges にならないこと"""
+    log_file = tmp_path / ".ws_turbo_fallbacks.tsv"
+    monkeypatch.setattr(D, "TURBO_LOG_FILE", log_file)
+
+    class DummyMgr:
+        _script_pre = None
+
+        def _cached_table(self, st, tgt):
+            return {"sheet": "データ", "sheets": ["データ", "集計"]}
+
+    runner = D.DirectRunner(DummyMgr())
+    runner.ok = True
+    monkeypatch.setattr(runner, "_call", lambda st, m, u, params=None, json=None: {"replies": [], "updatedSpreadsheet": _sample_multi_sheet()} if m == "POST" else _sample_multi_sheet())
+    st = {"direct_token": {"token": "tok"}}
+    tgt = {"id": "SS1", "name": "テストブック", "kind": "sheet", "sheet": "データ"}
+
+    # 1) 別シート「集計」への行挿入が台帳の touched / ranges に記録されること
+    res1 = runner._try_script(st, tgt, {"shelf": "script", "code": 'ss.getSheetByName("集計").insertRowBefore(1);'})
+    assert res1 and res1["ok"] is True
+    led1 = st["direct_ledger"][-1]
+    assert ("集計", 0, 0, 0, 0) in led1["touched"]
+    assert "'集計'!A1:Z60" in led1["ranges"]
+
+    # 2) A20 を触った後に 16〜20 行目を削除して 15 行シートに縮んでも responseRanges に A20 が残らないこと
+    seen_resp_ranges = []
+
+    def fake_call_shrink(st, m, u, params=None, json=None):
+        if m == "POST":
+            r_rngs = (json or {}).get("responseRanges") or []
+            seen_resp_ranges.extend(r_rngs)
+            for rg in r_rngs:
+                if "20" in rg:
+                    raise D.DirectError(f"HTTP 400: Range ({rg}) exceeds grid limits. Max rows: 15")
+            return {"replies": [], "updatedSpreadsheet": _sample_sheet("データ")}
+        return _sample_sheet("データ")
+
+    monkeypatch.setattr(runner, "_call", fake_call_shrink)
+    res2 = runner._try_script(st, tgt, {"shelf": "script", "code": 'sheet.getRange("A20").setValue("tmp"); sheet.deleteRows(16, 5);'})
+    assert res2 and res2["ok"] is True
+    assert all("20" not in rg for rg in seen_resp_ranges)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase2_5_formula_referencing_date_cells_uses_serial_numbers():
+    """数式内で日付書式セルを参照した際、Dateオブジェクトではなくシリアル値で演算され #VALUE! にならないこと"""
+    pre_dt = _sample_sheet()
+    pre_dt["sheets"][0]["data"][0]["rowData"] = [
+        {"values": [
+            {"userEnteredValue": {"numberValue": 46360}, "effectiveValue": {"numberValue": 46360}, "formattedValue": "2026/12/04", "userEnteredFormat": {"numberFormat": {"type": "DATE", "pattern": "yyyy/mm/dd"}}, "effectiveFormat": {"numberFormat": {"type": "DATE", "pattern": "yyyy/mm/dd"}}},
+            {"userEnteredValue": {"numberValue": 46365}, "effectiveValue": {"numberValue": 46365}, "formattedValue": "2026/12/09", "userEnteredFormat": {"numberFormat": {"type": "DATE", "pattern": "yyyy/mm/dd"}}, "effectiveFormat": {"numberFormat": {"type": "DATE", "pattern": "yyyy/mm/dd"}}},
+        ]},
+        {"values": [
+            {"userEnteredValue": {"formulaValue": "=B1-A1"}, "effectiveValue": {"numberValue": 5}, "formattedValue": "5"},
+            {"userEnteredValue": {"formulaValue": "=COUNT(A1:B1)"}, "effectiveValue": {"numberValue": 2}, "formattedValue": "2"},
+            {"userEnteredValue": {"numberValue": 0}, "effectiveValue": {"numberValue": 0}, "formattedValue": "0"},
+        ]},
+    ]
+    out = D.run_script_core({
+        "src": (
+            'function __ws_script__() {\n'
+            '  var sh = SpreadsheetApp.getActiveSheet();\n'
+            '  sh.getRange("C2").setValue(1);\n'
+            '  var d = sh.getRange("A1").getValue();\n'
+            '  return [sh.getRange("A2").getValue(), sh.getRange("B2").getValue(), d.getFullYear()].join("|");\n'
+            '}\n'
+        ),
+        "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": pre_dt,
+    })
+    assert out["kind"] == "done"
+    assert out["retText"] == "5|2|2026"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase2_6_formula_decimal_round_left_assoc_pow_and_omitted_arg():
+    """数式エンジン: 10進丸め（ROUNDUP/ROUND）・べき乗の左結合（2^3^2=64）・省略引数（VLOOKUP末尾カンマ）"""
+    pre = _sample_sheet()
+    pre["sheets"][0]["data"][0]["rowData"].append({"values": [
+        {"userEnteredValue": {"formulaValue": "=ROUNDUP(0.14, 2)"}, "effectiveValue": {"numberValue": 0.14}, "formattedValue": "0.14"},
+        {"userEnteredValue": {"formulaValue": "=ROUND(1.005, 2)"}, "effectiveValue": {"numberValue": 1.01}, "formattedValue": "1.01"},
+        {"userEnteredValue": {"formulaValue": "=ROUND(12500, -3)"}, "effectiveValue": {"numberValue": 13000}, "formattedValue": "13000"},
+        {"userEnteredValue": {"formulaValue": "=2^3^2"}, "effectiveValue": {"numberValue": 64}, "formattedValue": "64"},
+        {"userEnteredValue": {"formulaValue": '=VLOOKUP("A", A2:B3, 2, )'}, "effectiveValue": {"numberValue": 100}, "formattedValue": "100"},
+    ]})
+    out = D.run_script_core({
+        "src": (
+            'function __ws_script__() {\n'
+            '  var sh = SpreadsheetApp.getActiveSheet();\n'
+            '  sh.getRange("F1").setValue(1);\n'
+            '  return [sh.getRange("A4").getValue(), sh.getRange("B4").getValue(), sh.getRange("C4").getValue(), sh.getRange("D4").getValue(), sh.getRange("E4").getValue()].join("|");\n'
+            '}\n'
+        ),
+        "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": pre,
+    })
+    assert out["kind"] == "done"
+    assert out["retText"] == "0.14|1.01|13000|64|100"
+
+
+def test_phase2_7_multiple_template_literals_do_not_bypass_static_guards():
+    """複数の ${...} テンプレートリテラルで挟んでも禁止語・削除ガードがバイパスされないこと"""
+    code_attack = 'var a = `${1}`; DriveApp.getFiles(); sheet.deleteSheet(sheet); var b = `end`;'
+    assert D._check_script_deny_guard(code_attack) == "DriveApp"
+    assert D._check_script_delete_guard(code_attack, ok=False) == ".deleteSheet("
+
+    # テンプレート補間式内部の攻撃も検知すること
+    assert D._check_script_deny_guard('var s = `val=${UrlFetchApp.fetch("https://example.com")}`;') == "UrlFetchApp"
+    assert D._check_script_delete_guard('var s = `val=${sheet["clear"]()}`;', ok=False) == ".clear("
+
+    # ネストしたオブジェクト補間と無害なテンプレート文字列では誤爆しないこと
+    code_benign = 'var o = `${({k: "Session"}).k}`; var msg = `DriveApp / foo.clear()`;'
+    assert D._check_script_deny_guard(code_benign) is None
+    assert D._check_script_delete_guard(code_benign, ok=False) is None
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase2_8_browser_sheet_dims_separation_and_undo_target_guard():
+    """ブラウザ側: sheetDimsMap の rows/maxRows 分離と、別ブック targetId の Undo 誤発火防止"""
+    import json as _json
+    import re as _re
+    import subprocess as _sp
+
+    html = (HERE / "combo_sidebar_template.html").read_text(encoding="utf-8")
+    scripts = _re.findall(r"<script>([\s\S]*?)</script>", html)
+    node_driver = r"""
+const vm = require('vm');
+const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const mkEl = () => ({ value:'', textContent:'', innerHTML:'', checked:false, disabled:false, style:{}, dataset:{},
+  classList:{add(){},remove(){},toggle(){},contains(){return false;}}, addEventListener(){}, querySelector(){return null;},
+  querySelectorAll(){return [];}, appendChild(){}, focus(){}, select(){}, scrollTop:0, scrollHeight:0, getAttribute(){return '';}, setAttribute(){} });
+const elsMap = {};
+let postCalls = 0;
+const sandbox = {
+  console, setTimeout, clearTimeout, performance: { now: () => 10 },
+  Worker: function(){}, Blob: function(){}, URL: { createObjectURL: () => 'blob:x' },
+  fetch: () => { postCalls++; return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) }); },
+  TextEncoder,
+  document: { getElementById: (id) => (elsMap[id] || (elsMap[id] = mkEl())), querySelector: () => mkEl(), querySelectorAll: () => [], createElement: () => mkEl(), createDocumentFragment: () => ({ appendChild(){} }), addEventListener(){} },
+  window: { addEventListener(){} }, localStorage: { getItem(){ return null; }, setItem(){} }
+};
+sandbox.globalThis = sandbox;
+for (const sc of input.scripts) vm.runInNewContext(sc, sandbox);
+const dt = sandbox.__comboDirectTest;
+dt.state.oauthToken = 'tok';
+dt.state.target = { id: 'BOOK_A', kind: 'sheet', name: 'A', sheet: 'S1' };
+const m1 = 'function useDataRange(){ return SpreadsheetApp.getActiveSheet().getDataRange().getValues().length; }';
+const m2 = 'function writeAfterLast(){ SpreadsheetApp.getActiveSheet().getRange("A1501").setValue("末尾追記"); }';
+dt.state.quick.myStamp = 'S1';
+dt.state.quick.codeCache = { stamp: 'S1', map: { useDataRange: m1, writeAfterLast: m2 }, src: m1 + '\n' + m2 };
+dt.els.chkBackup.checked = false;
+
+// 1) maxRows=1000, maxCols=35 だが実データ rows=0 の空シートで getDataRange マクロが「大きいシート」で弾かれないこと
+dt.applyServerState({ target: dt.state.target, sheets: ['S1'], sheetInfos: [{ name: 'S1', sheetId: 0, rows: 0, cols: 0, maxRows: 1000, maxCols: 35 }] }, true, 'S1');
+let workerPosted1 = null;
+sandbox.Worker = class { postMessage(j){ workerPosted1 = j; } terminate(){} };
+const okEmpty = dt.tryRunMyMacroInBrowser({ src: 'my', name: 'useDataRange' }, 'S1', () => {});
+dt.state.busy = false;
+
+// 2) rows=1500, cols=25 (37,500 > 30,000), maxRows=2000 の大表で A1501 への書き込みが lastRow(1500) に切り詰められないこと
+dt.applyServerState({ target: dt.state.target, sheets: ['S1'], sheetInfos: [{ name: 'S1', sheetId: 0, rows: 1500, cols: 25, maxRows: 2000, maxCols: 30 }] }, true, 'S1');
+let workerPosted2 = null;
+sandbox.Worker = class { postMessage(j){ workerPosted2 = j; } terminate(){} };
+const okLarge = dt.tryRunMyMacroInBrowser({ src: 'my', name: 'writeAfterLast' }, 'S1', () => {});
+dt.state.busy = false;
+
+// 3) BOOK_A の Undo がスタックにある状態で target が BOOK_B になっていた場合、誤 POST せず破棄すること
+dt.state.directUndoStack = [{ targetId: 'BOOK_A', sheet: 'S1', what: 'test', requests: [{ repeatCell: {} }] }];
+dt.state.target = { id: 'BOOK_B', kind: 'sheet', name: 'B', sheet: 'S1' };
+const postBeforeUndo = postCalls;
+const undoHandled = dt.tryDirectUndo(() => {});
+const postAfterUndo = postCalls;
+console.log(JSON.stringify({
+  okEmpty,
+  emptyPartial: workerPosted1 ? workerPosted1.partialRange : 'NONE',
+  okLarge,
+  largePartial: workerPosted2 ? workerPosted2.partialRange : 'NONE',
+  dimsStored: dt.state.sheetDimsMap['S1'],
+  undoHandled,
+  undoPosts: postAfterUndo - postBeforeUndo,
+  undoRemaining: dt.state.directUndoStack.length
+}));
+process.exit(0);
+"""
+    p = _sp.run(
+        [shutil.which("node"), "-e", node_driver],
+        input=_json.dumps({"scripts": scripts}, ensure_ascii=False).encode("utf-8"),
+        capture_output=True, timeout=15,
+    )
+    assert p.returncode == 0, p.stderr.decode("utf-8", "replace")
+    res = _json.loads(p.stdout.decode("utf-8"))
+    assert res["okEmpty"] is True and res["emptyPartial"] == ""
+    assert res["okLarge"] is True and res["largePartial"].endswith("1501"), f"partialRange={res['largePartial']}"
+    assert res["dimsStored"]["maxRows"] == 2000 and res["dimsStored"]["rows"] == 1500
+    assert res["undoHandled"] is False and res["undoPosts"] == 0 and res["undoRemaining"] == 0
+
+
+
+
 
 
 

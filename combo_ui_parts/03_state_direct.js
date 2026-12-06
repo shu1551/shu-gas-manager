@@ -708,7 +708,13 @@
         var sInfo = res.sheetInfos[si];
         if (sInfo && sInfo.name) {
           if (typeof sInfo.sheetId === "number") state.sheetIdMap[sInfo.name] = sInfo.sheetId;
-          state.sheetDimsMap[sInfo.name] = { rows: Number(sInfo.rows || 0), cols: Number(sInfo.cols || 0) };
+          var prevD = state.sheetDimsMap[sInfo.name] || {};
+          state.sheetDimsMap[sInfo.name] = {
+            rows: (sInfo.rows !== undefined) ? Number(sInfo.rows || 0) : Number(prevD.rows || 0),
+            cols: (sInfo.cols !== undefined) ? Number(sInfo.cols || 0) : Number(prevD.cols || 0),
+            maxRows: (sInfo.maxRows !== undefined) ? Number(sInfo.maxRows || 0) : Number(prevD.maxRows || 0),
+            maxCols: (sInfo.maxCols !== undefined) ? Number(sInfo.maxCols || 0) : Number(prevD.maxCols || 0)
+          };
         }
       }
     }
@@ -2202,6 +2208,7 @@
         plan.applySnapshot(resJson);
         if (plan.undoRequests && plan.undoRequests.length) {
           state.directUndoStack.push({
+            targetId: state.target.id,
             sheet: sheetName,
             what: plan.what || "format",
             requests: plan.undoRequests,
@@ -2244,6 +2251,12 @@
     if (state.busy) {
       appendLog(els.chatLog, "is-err", "⚠ 別の処理を実行中です", "完了までお待ちください。");
       return true;
+    }
+    var topUndo = state.directUndoStack[state.directUndoStack.length - 1];
+    if (topUndo && topUndo.targetId && topUndo.targetId !== state.target.id) {
+      state.directUndoStack = [];
+      if (typeof updateTurboUndoUi === "function") updateTurboUndoUi();
+      return false;
     }
     var item = state.directUndoStack.pop();
     if (typeof updateTurboUndoUi === "function") updateTurboUndoUi();

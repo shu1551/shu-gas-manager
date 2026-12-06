@@ -73,7 +73,15 @@
         delete tf.foregroundColor;
       }
     }
-    function hasContent(cell) { return !!(cell && cell.userEnteredValue && Object.keys(cell.userEnteredValue).length); }
+    function hasContent(cell) {
+      if (!cell) return false;
+      if (cell.userEnteredValue && Object.keys(cell.userEnteredValue).length) return true;
+      if (cell.effectiveValue && Object.keys(cell.effectiveValue).length) return true;
+      return false;
+    }
+    function isSpillCell(cell) {
+      return !!(cell && (!cell.userEnteredValue || !Object.keys(cell.userEnteredValue).length) && cell.effectiveValue && Object.keys(cell.effectiveValue).length);
+    }
     function isFormula(cell) { return !!(cell && cell.userEnteredValue && cell.userEnteredValue.formulaValue !== undefined); }
     function looksDateNf(nf) {
       if (!nf) return false;
@@ -138,9 +146,10 @@
         if (!isFinite(ms)) fail("不正な Date", "DATE_UNSUPPORTED", "Invalid Date");
         return (ms + tzMin * 60000 - RealDate.UTC(1899, 11, 30)) / 86400000;
       }
-      var props = null, models = {}, reqs = [], undos = [], changed = [], touched = {}, toasts = [], logs = [];
+      var props = null, models = {}, reqs = [], undos = [], undoStarts = [], changed = [], touched = {}, toasts = [], logs = [];
+      reqs.push = function (r) { undoStarts.push(undos.length); return Array.prototype.push.call(reqs, r); };
       var diffMap = {}, dimChangeCount = 0, structCleared = 0, structOverwrite = 0, structSamples = [];
-      var valuesDirty = false, loads = 0;
+      var valuesDirty = false, usedDeleteOp = false, loads = 0;
       var activeName = String(job.sheetName || "");
       var preMap = {}, preKnown = {};
       function indexPreJson(js) {
@@ -296,6 +305,7 @@
       }
       function fmlBool(v) {
         if (isFmlErr(v)) return v;
+        if (v === null || v === undefined) return false;
         if (typeof v === "boolean") return v;
         if (typeof v === "number") return v !== 0;
         if (typeof v === "string") {
@@ -306,40 +316,71 @@
         return mkFmlErr("#VALUE!");
       }
       function fmlEq(a, b) {
+        if (a === null) return b === null || b === 0 || b === "" || b === false;
+        if (b === null) return a === 0 || a === "" || a === false;
         if (typeof a === "string" && typeof b === "string") return a.toLowerCase() === b.toLowerCase();
-        if (a === "" && b === 0) return true;
-        if (b === "" && a === 0) return true;
         return a === b;
       }
+      function fmlLookupEq(cellV, keyV) {
+        if (cellV === null || keyV === null) return false;
+        if (typeof cellV === "string" && typeof keyV === "string") return cellV.toLowerCase() === keyV.toLowerCase();
+        return cellV === keyV;
+      }
       function fmlCmp(a, b) {
+        if (a === null) a = (typeof b === "string") ? "" : (typeof b === "boolean" ? false : 0);
+        if (b === null) b = (typeof a === "string") ? "" : (typeof a === "boolean" ? false : 0);
         if (typeof a === "number" && typeof b === "number") return a - b;
         if (typeof a === "string" && typeof b === "string") {
           var la = a.toLowerCase(), lb = b.toLowerCase();
           return la < lb ? -1 : (la > lb ? 1 : 0);
         }
-        if (a === "" && typeof b === "number") return 0 - b;
-        if (b === "" && typeof a === "number") return a - 0;
         if (typeof a === "boolean" && typeof b === "boolean") return (a ? 1 : 0) - (b ? 1 : 0);
         var rank = function (x) { return typeof x === "number" ? 0 : (typeof x === "string" ? 1 : 2); };
         return rank(a) - rank(b);
       }
       function matchCriteria(val, crit) {
+        if (crit === null || crit === undefined || crit === "" || crit === "=") return val === null || val === "";
+        if (crit === "<>") return val !== null && val !== "";
         if (typeof crit === "string") {
           var m = /^(<=|>=|<>|<|>|=)(.*)$/.exec(crit);
           if (m) {
-            var op = m[1], rhsRaw = m[2];
-            var rhs = /^-?(?:\d+(?:\.\d*)?|\.\d+)$/.test(rhsRaw.trim()) ? Number(rhsRaw.trim()) : rhsRaw;
-            if (op === "=") return fmlEq(val, rhs);
-            if (op === "<>") return !fmlEq(val, rhs);
-            if (typeof rhs === "number" && typeof val !== "number") return false;
-            var d = fmlCmp(val, rhs);
-            if (op === "<") return d < 0;
-            if (op === "<=") return d <= 0;
-            if (op === ">") return d > 0;
-            if (op === ">=") return d >= 0;
+            var op = m[1], rhsRaw = m[2], trimmed = rhsRaw.trim();
+            var isNum = trimmed !== "" && /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(trimmed);
+            var uRhs = trimmed.toUpperCase();
+            var isBool = (uRhs === "TRUE" || uRhs === "FALSE");
+            var rhs = isNum ? Number(trimmed) : (isBool ? (uRhs === "TRUE") : rhsRaw);
+            if (op === "=") {
+              if (val === null) return false;
+              return (typeof val === "string" && typeof rhs === "string") ? val.toLowerCase() === rhs.toLowerCase() : val === rhs;
+            }
+            if (op === "<>") {
+              if (val === null) return true;
+              return !((typeof val === "string" && typeof rhs === "string") ? val.toLowerCase() === rhs.toLowerCase() : val === rhs);
+            }
+            if (val === null) return false;
+            if (typeof rhs === "number") {
+              if (typeof val !== "number") return false;
+              var dn = val - rhs;
+              return op === "<" ? dn < 0 : (op === "<=" ? dn <= 0 : (op === ">" ? dn > 0 : dn >= 0));
+            }
+            if (typeof rhs === "string") {
+              if (typeof val !== "string") return false;
+              var ds = fmlCmp(val, rhs);
+              return op === "<" ? ds < 0 : (op === "<=" ? ds <= 0 : (op === ">" ? ds > 0 : ds >= 0));
+            }
+            if (typeof val !== "boolean") return false;
+            var db = (val ? 1 : 0) - (rhs ? 1 : 0);
+            return op === "<" ? db < 0 : (op === "<=" ? db <= 0 : (op === ">" ? db > 0 : db >= 0));
           }
+          if (val === null) return false;
+          var trC = crit.trim();
+          if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trC)) {
+            if (val === Number(trC)) return true;
+          }
+          return typeof val === "string" && val.toLowerCase() === crit.toLowerCase();
         }
-        return fmlEq(val, crit);
+        if (val === null) return false;
+        return val === crit;
       }
       function tokenizeFormula(expr) {
         var s = String(expr || "");
@@ -401,13 +442,13 @@
         if (!m) return null;
         return { r: +m[2] - 1, c: colIndex(m[1].toUpperCase()) };
       }
-      function evalFormulaCell(S, r, c, visited, depth) {
+      function evalFormulaCell(S, r, c, visited, depth, asFml) {
         if (S.structShifted) fail("行・列変更後の数式セル", "FORMULA_RECALC", "struct_shifted");
         if (depth > 32) fail("数式の再帰が深すぎる", "FORMULA_RECALC", "depth");
         var key = S.name + "\0" + r + "," + c;
         if (visited[key]) fail("数式の循環参照", "FORMULA_RECALC", "circular:" + colName(c) + (r + 1));
         var cell = cellAt(S, r, c);
-        if (!isFormula(cell)) return gValueRaw(S, r, c, visited, depth);
+        if (!isFormula(cell)) return gValueRaw(S, r, c, visited, depth, asFml);
         if (looksDateNf(effNf(cell))) fail("日付書式の数式セル", "FORMULA_RECALC", "date_formula");
         var fml = cell.userEnteredValue.formulaValue;
         visited[key] = true;
@@ -446,7 +487,7 @@
             if (shM.partial && shM.bounds && (rr < shM.bounds.r1 || cc < shM.bounds.c1 || rr > shM.bounds.r2 || cc > shM.bounds.c2)) {
               fail("大きいシートの数式参照", "FORMULA_RECALC", "partial_ref");
             }
-            return gValueRaw(shM, rr, cc, visited, depth + 1);
+            return gValueRaw(shM, rr, cc, visited, depth + 1, true);
           }
           function scalar(v) {
             if (isFmlRange(v)) {
@@ -498,7 +539,7 @@
                   }
                 } else {
                   if (isFmlErr(a)) return a;
-                  if (a !== "") {
+                  if (a !== "" && a !== null) {
                     var nm = fmlNum(a);
                     if (isFmlErr(nm)) return nm;
                     nums.push(nm);
@@ -528,6 +569,10 @@
               if (U === "SUMIF" && (args.length < 2 || args.length > 3)) fail("SUMIF の引数", "FORMULA_RECALC", "fn:SUMIF");
               var rCrit = args[0], critVal = scalar(args[1]);
               if (isFmlErr(critVal)) return critVal;
+              if (typeof critVal === "string" && /[*?~]/.test(critVal)) {
+                if (io && typeof io.evalFormula === "function") throw { __extFormula: U + "_wildcard" };
+                fail(U + " のワイルドカード条件", "FORMULA_RECALC", "wildcard:" + U);
+              }
               if (!isFmlRange(rCrit)) fail(U + " の範囲", "FORMULA_RECALC", "fn:" + U);
               var rSum = (U === "SUMIF" && args.length === 3) ? args[2] : rCrit;
               if (!isFmlRange(rSum)) fail("SUMIF の合計範囲", "FORMULA_RECALC", "fn:SUMIF");
@@ -553,7 +598,7 @@
               for (var bi = 0; bi < args.length; bi++) {
                 var itemsB = isFmlRange(args[bi]) ? collectRange(args[bi]) : [args[bi]];
                 for (var bk = 0; bk < itemsB.length; bk++) {
-                  if (itemsB[bk] === "") continue;
+                  if (itemsB[bk] === "" || itemsB[bk] === null) continue;
                   var bv = fmlBool(itemsB[bk]);
                   if (isFmlErr(bv)) return bv;
                   if (U === "AND" && !bv) resB = false;
@@ -572,11 +617,20 @@
               var rn = fmlNum(scalar(args[0])), rd = args.length === 2 ? fmlNum(scalar(args[1])) : 0;
               if (isFmlErr(rn)) return rn;
               if (isFmlErr(rd)) return rd;
-              var fac = Math.pow(10, Math.trunc(rd));
-              var scaled = rn * fac;
-              if (U === "ROUND") return (scaled >= 0 ? Math.floor(scaled + 0.5) : Math.ceil(scaled - 0.5)) / fac;
-              if (U === "ROUNDUP") return (scaled >= 0 ? Math.ceil(scaled) : Math.floor(scaled)) / fac;
-              return (scaled >= 0 ? Math.floor(scaled) : Math.ceil(scaled)) / fac;
+              var digs = Math.trunc(rd);
+              if (Math.abs(digs) > 15) fail(U + " の桁数", "FORMULA_RECALC", "fn:" + U);
+              var shDec = function (x, exp) {
+                if (x === 0 || !isFinite(x) || exp === 0) return x;
+                var ps = String(x).split(/[eE]/);
+                return Number(ps[0] + "e" + ((ps[1] ? Number(ps[1]) : 0) + exp));
+              };
+              var scaled = shDec(rn, digs);
+              if (!isFinite(scaled)) fail(U + " の桁あふれ", "FORMULA_RECALC", "fn:" + U);
+              var rInt;
+              if (U === "ROUND") rInt = scaled >= 0 ? Math.floor(scaled + 0.5) : Math.ceil(scaled - 0.5);
+              else if (U === "ROUNDUP") rInt = scaled >= 0 ? Math.ceil(scaled) : Math.floor(scaled);
+              else rInt = scaled >= 0 ? Math.floor(scaled) : Math.ceil(scaled);
+              return shDec(rInt, -digs);
             }
             if (U === "ABS") {
               if (args.length !== 1) fail("ABS の引数", "FORMULA_RECALC", "fn:ABS");
@@ -599,12 +653,16 @@
               var keyV = scalar(args[0]), tbl = args[1], colIdxV = fmlNum(scalar(args[2]));
               if (isFmlErr(keyV)) return keyV;
               if (isFmlErr(colIdxV)) return colIdxV;
+              if (typeof keyV === "string" && /[*?~]/.test(keyV)) {
+                if (io && typeof io.evalFormula === "function") throw { __extFormula: "VLOOKUP_wildcard" };
+                fail("VLOOKUP のワイルドカード検索", "FORMULA_RECALC", "wildcard:VLOOKUP");
+              }
               if (!isFmlRange(tbl)) fail("VLOOKUP の範囲", "FORMULA_RECALC", "fn:VLOOKUP");
               var ci0 = Math.trunc(colIdxV) - 1;
               if (ci0 < 0 || tbl.c1 + ci0 > tbl.c2) return mkFmlErr("#REF!");
               for (var vr = tbl.r1; vr <= tbl.r2; vr++) {
                 var kv = cellVal(tbl.S, vr, tbl.c1);
-                if (!isFmlErr(kv) && fmlEq(kv, keyV)) return cellVal(tbl.S, vr, tbl.c1 + ci0);
+                if (!isFmlErr(kv) && fmlLookupEq(kv, keyV)) return cellVal(tbl.S, vr, tbl.c1 + ci0);
               }
               return mkFmlErr("#N/A");
             }
@@ -615,10 +673,14 @@
               if (mType !== 0) fail("MATCH の近似一致", "FORMULA_RECALC", "fn:MATCH_approx");
               var mk = scalar(args[0]), mRg = args[1];
               if (isFmlErr(mk)) return mk;
+              if (typeof mk === "string" && /[*?~]/.test(mk)) {
+                if (io && typeof io.evalFormula === "function") throw { __extFormula: "MATCH_wildcard" };
+                fail("MATCH のワイルドカード検索", "FORMULA_RECALC", "wildcard:MATCH");
+              }
               if (!isFmlRange(mRg) || (mRg.r1 !== mRg.r2 && mRg.c1 !== mRg.c2)) fail("MATCH の範囲", "FORMULA_RECALC", "fn:MATCH");
               var listM = collectRange(mRg);
               for (var mi = 0; mi < listM.length; mi++) {
-                if (!isFmlErr(listM[mi]) && fmlEq(listM[mi], mk)) return mi + 1;
+                if (!isFmlErr(listM[mi]) && fmlLookupEq(listM[mi], mk)) return mi + 1;
               }
               return mkFmlErr("#N/A");
             }
@@ -717,10 +779,14 @@
           }
           function parsePow() {
             var left = parseUnary();
-            if (peek() && peek().t === "op" && peek().v === "^") {
+            while (peek() && peek().t === "op" && peek().v === "^") {
               next();
-              var a = fmlNum(scalar(left)), b = fmlNum(scalar(parsePow()));
-              left = isFmlErr(a) ? a : (isFmlErr(b) ? b : Math.pow(a, b));
+              var a = fmlNum(scalar(left)), b = fmlNum(scalar(parseUnary()));
+              if (isFmlErr(a)) { left = a; continue; }
+              if (isFmlErr(b)) { left = b; continue; }
+              if (a === 0 && b < 0) { left = mkFmlErr("#DIV/0!"); continue; }
+              var pw = Math.pow(a, b);
+              left = isFinite(pw) ? pw : mkFmlErr("#NUM!");
             }
             return left;
           }
@@ -778,7 +844,7 @@
                         toks = savedToks.slice(sp, ep);
                         pos = 0;
                         try {
-                          if (!toks.length) return "";
+                          if (!toks.length) return null;
                           return parseExpr();
                         } finally {
                           toks = savedToks;
@@ -816,7 +882,8 @@
           }
           var result = scalar(parseExpr());
           if (pos < toks.length) fail("数式の余分なトークン", "FORMULA_RECALC", "trailing");
-          if (isFmlErr(result)) return result.__fmlErr;
+          if (isFmlErr(result)) return asFml ? result : result.__fmlErr;
+          if (result === null) return asFml ? null : "";
           return result;
         } catch (exF) {
           if (exF && exF.__extFormula) {
@@ -826,7 +893,12 @@
             } catch (eExt) {
               extRes = null;
             }
-            if (extRes && extRes.ok) return extRes.value;
+            if (extRes && extRes.ok) {
+              if (asFml && typeof extRes.value === "string" && /^#(DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A|ERROR!)$/.test(extRes.value)) {
+                return mkFmlErr(extRes.value);
+              }
+              return extRes.value;
+            }
             fail("未対応の数式関数: " + exF.__extFormula, "FORMULA_RECALC", "fn:" + exF.__extFormula);
           }
           throw exF;
@@ -834,18 +906,24 @@
           delete visited[key];
         }
       }
-      function gValueRaw(S, r, c, visited, depth) {
+      var ERROR_CODE_MAP = { DIVIDE_BY_ZERO: "#DIV/0!", VALUE: "#VALUE!", REF: "#REF!", NAME: "#NAME?", NUM: "#NUM!", N_A: "#N/A", ERROR: "#ERROR!", LOADING: "#LOADING!" };
+      function gValueRaw(S, r, c, visited, depth, asFml) {
         var cell = cellAt(S, r, c);
         var f = flagOf(S, r, c);
         if (isFormula(cell) && (valuesDirty || (f && (f.wf || f.efu)))) {
-          return evalFormulaCell(S, r, c, visited, depth);
+          return evalFormulaCell(S, r, c, visited, depth, asFml);
         }
         var ev = cell && cell.effectiveValue;
-        if (!ev) return "";
-        if (ev.numberValue !== undefined) { if (looksDateNf(effNf(cell))) return serialToDate(ev.numberValue); return ev.numberValue; }
+        if (!ev) return asFml ? null : "";
+        if (ev.numberValue !== undefined) { if (!asFml && looksDateNf(effNf(cell))) return serialToDate(ev.numberValue); return ev.numberValue; }
         if (ev.stringValue !== undefined) return ev.stringValue;
         if (ev.boolValue !== undefined) return ev.boolValue;
-        if (ev.errorValue && typeof cell.formattedValue === "string") return cell.formattedValue;
+        if (ev.errorValue) {
+          var errStr = (typeof cell.formattedValue === "string" && cell.formattedValue)
+            ? cell.formattedValue
+            : (ERROR_CODE_MAP[ev.errorValue.type] || "#ERROR!");
+          if (asFml || typeof cell.formattedValue === "string") return asFml ? mkFmlErr(errStr) : errStr;
+        }
         fail("読めない値");
       }
 
@@ -1340,7 +1418,21 @@
       function writeValues(S, rc, grid) {
         checkGrid(rc, grid);
         noRuns(S, rc);
+        for (var si = rc.r1; si <= rc.r2; si++) {
+          for (var sj = rc.c1; sj <= rc.c2; sj++) {
+            if (isSpillCell(cellAt(S, si, sj))) fail("配列数式の展開先セルへの書き込み", "FORMULA_RECALC", "spill_cell");
+          }
+        }
         var cvs = grid.map(function (row, i) { return row.map(function (v, j) { return toCellValue(v, cellAt(S, rc.r1 + i, rc.c1 + j)); }); });
+        for (var mi = 0; mi < cvs.length; mi++) {
+          for (var mj = 0; mj < cvs[mi].length; mj++) {
+            var mr = rc.r1 + mi, mc = rc.c1 + mj;
+            var mHit = S.mergeAt[mr + "," + mc];
+            if (mHit && (mr !== mHit.r1 || mc !== mHit.c1) && cvs[mi][mj].kind !== "empty") {
+              fail("結合の非左上セルへの値書き込み");
+            }
+          }
+        }
         var needDateNf = false;
         for (var di = 0; di < cvs.length; di++) {
           for (var dj = 0; dj < cvs[di].length; dj++) {
@@ -1512,6 +1604,15 @@
         touched[S.name] = true;
       }
       function clearCells(S, rc, values, formats) {
+        if (values) {
+          usedDeleteOp = true;
+          if (job.guardDelete) fail("承認なしの消去", "GUARD_DELETE", formats ? "clear" : "clearContent");
+          for (var sr = rc.r1; sr <= rc.r2; sr++) {
+            for (var sc = rc.c1; sc <= rc.c2; sc++) {
+              if (isSpillCell(cellAt(S, sr, sc))) fail("配列数式の展開先セルの消去", "FORMULA_RECALC", "spill_cell");
+            }
+          }
+        }
         if (formats && mergeHits(S, rc).length) fail("結合のある所の書式を消す");
         noRuns(S, rc);
         var paths = [];
@@ -1748,6 +1849,14 @@
             return R;
           },
           setValue: function (v) {
+            var mHits = mergeHits(S, rc);
+            if (mHits.length) {
+              if (mHits.length === 1 && mHits[0].r1 === r1 && mHits[0].r2 === r2 && mHits[0].c1 === c1 && mHits[0].c2 === c2) {
+                writeValues(S, { r1: r1, c1: c1, r2: r1, c2: c1 }, [[v]]);
+                return R;
+              }
+              fail("結合を含む範囲への setValue");
+            }
             if (typeof v === "string" && v.charAt(0) === "=" && (r1 !== r2 || c1 !== c2)) fail("いくつものセルへ同じ式");
             writeValues(S, rc, each(function () { return v; }));
             return R;
@@ -1755,6 +1864,11 @@
           setValues: function (g) { writeValues(S, rc, g); return R; },
           setFormula: function (f) {
             if (typeof f !== "string" || !f) fail("式の指定");
+            var mHitsF = mergeHits(S, rc);
+            if (mHitsF.length === 1 && mHitsF[0].r1 === r1 && mHitsF[0].r2 === r2 && mHitsF[0].c1 === c1 && mHitsF[0].c2 === c2) {
+              writeValues(S, { r1: r1, c1: c1, r2: r1, c2: c1 }, [[f.charAt(0) === "=" ? f : "=" + f]]);
+              return R;
+            }
             if (r1 !== r2 || c1 !== c2) fail("いくつものセルへ同じ式");
             writeValues(S, rc, [[f.charAt(0) === "=" ? f : "=" + f]]);
             return R;
@@ -1929,6 +2043,12 @@
         load(S);
         var max = dim === "ROWS" ? S.rowCount : S.colCount;
         if (!isInt(n) || n < 0 || n >= max) fail("固定の指定");
+        if (n > 0 && S.merges && S.merges.length) {
+          var cross = S.merges.some(function (m) {
+            return dim === "ROWS" ? (m.r1 < n && m.r2 >= n) : (m.c1 < n && m.c2 >= n);
+          });
+          if (cross) fail(dim === "ROWS" ? "結合を跨ぐ行の固定" : "結合を跨ぐ列の固定");
+        }
         var key = dim === "ROWS" ? "frozenRowCount" : "frozenColumnCount";
         var prev = dim === "ROWS" ? S.frozenRows : S.frozenCols;
         var gpNew = {}, gpOld = {};
@@ -2037,6 +2157,8 @@
         touched[S.name] = true;
       }
       function writeDeleteDim(S, dim, start0, count) {
+        usedDeleteOp = true;
+        if (job.guardDelete) fail("承認なしの行列削除", "GUARD_DELETE", dim === "ROWS" ? "deleteRow" : "deleteColumn");
         guardStructOp(S, dim === "ROWS" ? "行削除" : "列削除");
         var max = dim === "ROWS" ? S.rowCount : S.colCount;
         if (!isInt(start0) || !isInt(count) || start0 < 0 || count < 1 || start0 + count > max) fail("削除の指定");
@@ -2164,21 +2286,24 @@
         var specs = parseSortSpecs(rc, specObj);
         for (var r = rc.r1; r <= rc.r2; r++) {
           for (var c = rc.c1; c <= rc.c2; c++) {
-            if (isFormula(cellAt(S, r, c))) fail("数式を含む範囲の並べ替え", "FORMULA_RECALC", "sort_formula");
+            var cSort = cellAt(S, r, c);
+            if (isFormula(cSort) || isSpillCell(cSort)) fail("数式を含む範囲の並べ替え", "FORMULA_RECALC", "sort_formula");
           }
         }
         var gr = { sheetId: S.id, startRowIndex: rc.r1, endRowIndex: rc.r2 + 1, startColumnIndex: rc.c1, endColumnIndex: rc.c2 + 1 };
         // 元の順序をスナップショットして完全 Undo 生成
         var priors = [], rowsData = [];
         for (var r2 = rc.r1; r2 <= rc.r2; r2++) {
-          var pRow = [], cRow = [];
+          var pRow = [], cRow = [], fRow = [];
           for (var c2 = rc.c1; c2 <= rc.c2; c2++) {
             var ce = cellAt(S, r2, c2);
+            var fl = flagOf(S, r2, c2);
             pRow.push(pick(ce, ["userEnteredValue", "userEnteredFormat", "note"]));
             cRow.push(ce ? clone(ce) : null);
+            fRow.push(fl ? clone(fl) : null);
           }
           priors.push({ values: pRow });
-          rowsData.push({ idx: r2 - rc.r1, cells: cRow, keys: specs.map(function (sp) { return sortKeyOfCell(cellAt(S, r2, sp.col0)); }) });
+          rowsData.push({ idx: r2 - rc.r1, cells: cRow, flags: fRow, keys: specs.map(function (sp) { return sortKeyOfCell(cellAt(S, r2, sp.col0)); }) });
         }
         reqs.push({
           sortRange: {
@@ -2204,12 +2329,16 @@
         });
         for (var r3 = rc.r1; r3 <= rc.r2; r3++) {
           var newCells = rowsData[r3 - rc.r1].cells;
+          var newFlags = rowsData[r3 - rc.r1].flags;
           for (var c3 = rc.c1; c3 <= rc.c2; c3++) {
             var oldCell = cellAt(S, r3, c3);
             var bl = cellValLabel(oldCell);
             var nc = newCells[c3 - rc.c1];
+            var nf = newFlags[c3 - rc.c1];
             var rowArr = S.rows[r3] || (S.rows[r3] = []);
             rowArr[c3] = nc || {};
+            if (nf) S.flags[r3 + "," + c3] = nf;
+            else delete S.flags[r3 + "," + c3];
             var al = cellValLabel(nc);
             var dk = S.name + "\0" + r3 + "," + c3;
             var de = diffMap[dk];
@@ -2388,11 +2517,17 @@
       var args = [app, function () { fail("棚を呼ぶマクロ"); }, logger, cons, dateTrap, trap("Promise"), trap("Intl")]
         .concat(GAS_GLOBALS.map(trap), hosts.map(function () { return undefined; }));
       var ret;
+      var ctorDesc = Object.getOwnPropertyDescriptor(Function.prototype, "constructor");
       try {
         var maker = Function.apply(null, params.concat([src + "\nreturn (typeof " + name + " === 'function') ? " + name + " : null;"]));
         var fn = maker.apply(undefined, args);
         if (typeof fn !== "function") return fb("関数「" + name + "」が見つからない");
-        ret = fn.call({});
+        try { Object.defineProperty(Function.prototype, "constructor", { value: undefined, writable: true, configurable: true }); } catch (eC1) {}
+        try {
+          ret = fn.call({});
+        } finally {
+          if (ctorDesc) { try { Object.defineProperty(Function.prototype, "constructor", ctorDesc); } catch (eC2) {} }
+        }
       } catch (e) {
         if (poisoned) return fb(poisoned, poisonedCode, poisonedDetail);
         return fb("エラー: " + ((e && e.message) || e), "RUNTIME_ERROR", (e && e.name) ? (e.name + ": " + (e.message || "")) : String(e));
@@ -2408,7 +2543,11 @@
       Object.keys(touched).forEach(function (n) {
         if (models[n] && models[n].partial) return;
         var l = lastOf(models[n]);
-        sheetsOut[n] = { lastRow: l.r, lastCol: l.c };
+        sheetsOut[n] = { lastRow: l.r, lastCol: l.c, maxRows: models[n].rowCount, maxCols: models[n].colCount };
+      });
+      var undoByReq = undoStarts.map(function (stIdx, idx) {
+        var edIdx = (idx + 1 < undoStarts.length) ? undoStarts[idx + 1] : undos.length;
+        return undos.slice(stIdx, edIdx).reverse();
       });
       return {
         kind: "done",
@@ -2416,10 +2555,12 @@
         text: name + " を実行しました" + (msg.length ? "（" + msg.join(" / ") + "）" : ""),
         requests: reqs,
         undo: undos.slice().reverse(),
+        undoByReq: undoByReq,
         changed: changed,
         sheets: sheetsOut,
         preview: buildPreview(),
         valuesWritten: valuesDirty,
+        usedDeleteOp: usedDeleteOp,
         loads: loads,
         logs: logs.slice(0, 50),
         toasts: toasts.slice(0, 10),

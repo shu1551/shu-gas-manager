@@ -137,6 +137,19 @@ _SCRIPT_DENY = re.compile(r"\b(DriveApp|DocumentApp|GmailApp|MailApp|UrlFetchApp
 _SCRIPT_DELETE = re.compile(r"\.\s*(delete\w*|clear\w*|remove\w*)\s*\(")
 _SCRIPT_HARD_DELETE = re.compile(r"\.\s*(delete\w*|remove\w*)\s*\(")
 _SCRIPT_CLEAR_ANY = re.compile(r"\.\s*(clear\w*)\s*\(")
+_SCRIPT_BRACKET_HARD_DELETE = re.compile(r"\[\s*(['\"`])(delete\w*|remove\w*)\1\s*\]")
+_SCRIPT_BRACKET_CLEAR_ANY = re.compile(r"\[\s*(['\"`])(clear\w*)\1\s*\]")
+_SCRIPT_BRACKET_DENY = re.compile(
+    r"\[\s*(['\"`])(constructor|__proto__|addEditor|addEditors|addViewer|addViewers|"
+    r"removeEditor|removeViewer|setSharing|copy|makeCopy|rename|setOwner|addMenu)\1\s*\]"
+)
+_RE_SCRIPT_COMMENT_OR_STR = re.compile(
+    r"/\*[\s\S]*?\*/"
+    r"|//[^\r\n]*"
+    r"|'(?:\\[\s\S]|[^'\\\r\n])*'"
+    r'|"(?:\\[\s\S]|[^"\\\r\n])*"'
+    r"|`(?:\\[\s\S]|(?!\$\{)[^`\\])*`"
+)
 _SAFE_CLEAR_NO_VALUE = frozenset({"clearFormat", "clearNote"})
 _SAFE_CLEAR_WITH_OK = frozenset({"clear", "clearContent"})
 _SAFE_DIM_DELETE_WITH_OK = frozenset({"deleteRow", "deleteRows", "deleteColumn", "deleteColumns"})
@@ -168,6 +181,117 @@ _TURBO_LOG_LOCK = threading.Lock()
 _CORE = {}
 
 
+def _strip_script_comments_and_strings(code):
+    """JS のコメント・文字列リテラル・テンプレートリテラル（${...} 補間対応）を文字単位で分離する。
+    戻り値: (no_comments, bare)
+      - no_comments: コメントのみ空白化し、単純文字列リテラルは残した文字列（角括弧アクセス検査用）
+      - bare: コメントを空白化・文字列リテラル部分を "" に潰した文字列（禁止語・ドット呼び出し検査用）
+    """
+    src = str(code or "")
+    n = len(src)
+    if not n:
+        return "", ""
+    no_comm = []
+    bare = []
+    tpl_braces = []
+    i = 0
+
+    def _scan_tpl(pos):
+        while pos < n:
+            c0 = src[pos]
+            if c0 == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            if c0 == "`":
+                return pos + 1, False
+            if c0 == "$" and pos + 1 < n and src[pos + 1] == "{":
+                return pos + 2, True
+            pos += 1
+        return n, False
+
+    while i < n:
+        ch = src[i]
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            j = i + 2
+            while j < n and src[j] not in "\r\n":
+                j += 1
+            no_comm.append(" ")
+            bare.append(" ")
+            i = j
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            end = src.find("*/", i + 2)
+            j = (end + 2) if end >= 0 else n
+            nl = "\n" if "\n" in src[i:j] else " "
+            no_comm.append(nl)
+            bare.append(nl)
+            i = j
+            continue
+        if ch in ("'", '"'):
+            j = i + 1
+            while j < n:
+                c2 = src[j]
+                if c2 == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c2 == ch or c2 in "\r\n":
+                    if c2 == ch:
+                        j += 1
+                    break
+                j += 1
+            lit = src[i:j]
+            no_comm.append(lit)
+            bare.append('""')
+            i = j
+            continue
+        if ch == "`":
+            end_pos, has_interp = _scan_tpl(i + 1)
+            if not has_interp:
+                lit = src[i:end_pos]
+                no_comm.append(lit)
+                bare.append('""')
+            else:
+                no_comm.append('""+(')
+                bare.append('""+(')
+                tpl_braces.append(0)
+            i = end_pos
+            continue
+        if tpl_braces:
+            if ch == "{":
+                tpl_braces[-1] += 1
+            elif ch == "}":
+                if tpl_braces[-1] > 0:
+                    tpl_braces[-1] -= 1
+                else:
+                    tpl_braces.pop()
+                    end_pos, has_interp = _scan_tpl(i + 1)
+                    if has_interp:
+                        no_comm.append(')+(')
+                        bare.append(')+(')
+                        tpl_braces.append(0)
+                    else:
+                        no_comm.append(')+""')
+                        bare.append(')+""')
+                    i = end_pos
+                    continue
+        no_comm.append(ch)
+        bare.append(ch)
+        i += 1
+    return "".join(no_comm), "".join(bare)
+
+
+def _check_script_deny_guard(code):
+    """コメント・文字列リテラルを除いた上で禁止語・禁止角括弧アクセスを検査する"""
+    no_comments, bare = _strip_script_comments_and_strings(code)
+    m = _SCRIPT_DENY.search(bare)
+    if m:
+        return m.group(0)
+    mb = _SCRIPT_BRACKET_DENY.search(no_comments)
+    if mb:
+        return mb.group(2)
+    return None
+
+
 def _check_script_delete_guard(code, ok=False):
     """消去・破壊系命令のガード判定。遮断すべきならマッチ語を返し、ターボ許可なら None を返す。
     - deleteSheet 等・未知の delete*/remove* は常に遮断（本物 GAS 側へ）
@@ -177,21 +301,39 @@ def _check_script_delete_guard(code, ok=False):
     - clear / clearContent（値を消すが Undo あり）は承認済み（ok=True）のみターボ許可
     - その他未知の clear* は遮断
     """
-    has_filter_call = bool(re.search(r"\.\s*(?:getFilter|createFilter)\s*\(", code or ""))
-    for m_hard in _SCRIPT_HARD_DELETE.finditer(code or ""):
+    no_comments, bare = _strip_script_comments_and_strings(code)
+    has_filter_call = bool(
+        re.search(r"\.\s*(?:getFilter|createFilter)\s*\(", bare)
+        or re.search(r"\[\s*(['\"`])(?:getFilter|createFilter)\1\s*\]\s*\(", no_comments)
+    )
+    for m_hard in _SCRIPT_HARD_DELETE.finditer(bare):
         nm = m_hard.group(1)
         if nm in _SAFE_DIM_DELETE_WITH_OK and ok:
             continue
         if nm == "remove" and has_filter_call:
             continue
         return m_hard.group(0)
-    for m in _SCRIPT_CLEAR_ANY.finditer(code or ""):
+    for mb_hard in _SCRIPT_BRACKET_HARD_DELETE.finditer(no_comments):
+        nm = mb_hard.group(2)
+        if nm in _SAFE_DIM_DELETE_WITH_OK and ok:
+            continue
+        if nm == "remove" and has_filter_call:
+            continue
+        return f".{nm}("
+    for m in _SCRIPT_CLEAR_ANY.finditer(bare):
         nm = m.group(1)
         if nm in _SAFE_CLEAR_NO_VALUE:
             continue
         if nm in _SAFE_CLEAR_WITH_OK and ok:
             continue
         return m.group(0)
+    for mb in _SCRIPT_BRACKET_CLEAR_ANY.finditer(no_comments):
+        nm = mb.group(2)
+        if nm in _SAFE_CLEAR_NO_VALUE:
+            continue
+        if nm in _SAFE_CLEAR_WITH_OK and ok:
+            continue
+        return f".{nm}("
     return None
 
 
@@ -546,11 +688,69 @@ class DirectError(Exception):
 class PartialBatchWriteError(Exception):
     """分割 batchUpdate の途中チャンクで通信失敗（1発目以降は既に書込済みのため二重実行禁止・自動ロールバック対象）"""
 
-    def __init__(self, msg, sent=0, total=0, cause=None):
+    def __init__(self, msg, sent=0, total=0, cause=None, sent_chunks=None):
         super().__init__(msg)
         self.sent = sent
         self.total = total
         self.cause = cause
+        self.sent_chunks = list(sent_chunks) if sent_chunks is not None else []
+
+
+def _slice_undo_for_sub_update_cells(undo_group, orig_gr, sub_gr):
+    """行分割された updateCells の部分チャンクに対応する Undo のみを切り出す"""
+    if len(undo_group) != 1 or not isinstance(undo_group[0], dict):
+        return list(undo_group)
+    u0 = undo_group[0]
+    if "repeatCell" in u0 and isinstance(u0["repeatCell"], dict):
+        rc = dict(u0["repeatCell"], range=dict(sub_gr))
+        return [{"repeatCell": rc}]
+    if "updateCells" in u0 and isinstance(u0["updateCells"], dict):
+        uc = u0["updateCells"]
+        u_rows = uc.get("rows")
+        off = int(sub_gr["startRowIndex"]) - int(orig_gr["startRowIndex"])
+        cnt = int(sub_gr["endRowIndex"]) - int(sub_gr["startRowIndex"])
+        if isinstance(u_rows, list) and 0 <= off and off + cnt <= len(u_rows):
+            return [{"updateCells": dict(uc, range=dict(sub_gr), rows=u_rows[off:off + cnt])}]
+    return list(undo_group)
+
+
+def build_partial_undo_requests(out, sent_chunks):
+    """送信に成功したチャンク（sent_chunks）に対応する Undo リクエスト列だけを逆順構築する"""
+    if not isinstance(out, dict):
+        return []
+    orig_reqs = list(out.get("requests") or [])
+    undo_by_req = out.get("undoByReq")
+    if not isinstance(undo_by_req, list) or len(undo_by_req) != len(orig_reqs) or not sent_chunks:
+        return list(out.get("undo") or []) if not sent_chunks else []
+    applied_groups = []
+    cur_idx = 0
+    for ch in sent_chunks:
+        for s_req in (ch or []):
+            if cur_idx >= len(orig_reqs):
+                break
+            orig = orig_reqs[cur_idx]
+            if s_req == orig:
+                applied_groups.append(list(undo_by_req[cur_idx] or []))
+                cur_idx += 1
+                continue
+            if isinstance(s_req, dict) and isinstance(orig, dict) and "updateCells" in s_req and "updateCells" in orig:
+                s_gr = (s_req["updateCells"] or {}).get("range") or {}
+                o_gr = (orig["updateCells"] or {}).get("range") or {}
+                if (s_gr.get("sheetId") == o_gr.get("sheetId")
+                        and s_gr.get("startColumnIndex") == o_gr.get("startColumnIndex")
+                        and s_gr.get("endColumnIndex") == o_gr.get("endColumnIndex")
+                        and "startRowIndex" in s_gr and "endRowIndex" in s_gr
+                        and "startRowIndex" in o_gr and "endRowIndex" in o_gr):
+                    applied_groups.append(_slice_undo_for_sub_update_cells(undo_by_req[cur_idx] or [], o_gr, s_gr))
+                    if int(s_gr["endRowIndex"]) >= int(o_gr["endRowIndex"]):
+                        cur_idx += 1
+                    continue
+            # 万一対応付け不能な変形があった場合は安全側で打ち切る（未送信の破壊的 Undo は絶対に混ぜない）
+            break
+    partial_undo = []
+    for grp in reversed(applied_groups):
+        partial_undo.extend(grp)
+    return partial_undo
 
 
 def rgb(val):
@@ -816,14 +1016,14 @@ class DirectRunner:
             if sent > 0:
                 raise PartialBatchWriteError(
                     f"分割送信の {sent + 1}/{len(chunks)} 発目で通信失敗: {e}",
-                    sent=sent, total=len(chunks), cause=e,
+                    sent=sent, total=len(chunks), cause=e, sent_chunks=chunks[:sent],
                 ) from e
             raise
 
     def _recover_partial_batch_write(self, st, tgt, out_t, sheet, out, touched, after_ranges, wrote, pe):
         """分割 batchUpdate の途中失敗時: 二重実行を防ぎ、undo で自動ロールバックを試みる。
         ロールバック自体も通信失敗した場合は台帳に D番号 を残し、復旧後に ws_undo で戻せるようにする"""
-        undo_reqs = list((out or {}).get("undo") or [])
+        undo_reqs = build_partial_undo_requests(out, getattr(pe, "sent_chunks", None))
         rolled_back = False
         rb_err = ""
         if undo_reqs:
@@ -2360,12 +2560,14 @@ class DirectRunner:
                     extra_r.add(f"{q(out_sh_pre)}!A1:Z60")
                 resp_ranges = sorted(set(after_ranges_pre) | extra_r)
             inline_after = None
+            wrote_phase = False
             req_is_final = bool(req) and not fix_specs and not vals and not post
             if req:
                 if req_is_final:
                     inline_after = self._post_batch_with_after(st, tgt["id"], req, resp_ranges)
                 else:
                     self._call(st, "POST", SHEETS + tgt["id"] + ":batchUpdate", json={"requests": req})
+                wrote_phase = True
             if fix_specs:
                 try:
                     restores, fixed_n = self._fix_after_col_insert(st, tgt, fix_specs)
@@ -2379,14 +2581,60 @@ class DirectRunner:
                 for shn, cells in v.items():
                     data = [{"range": f"{q(shn)}!{k}", "values": [[x]]} for k, x in cells.items()]
                     self._call(st, "POST", SHEETS + tgt["id"] + "/values:batchUpdate", json={"valueInputOption": "USER_ENTERED", "data": data})
+                    wrote_phase = True
             if post:
                 inline_after = self._post_batch_with_after(st, tgt["id"], post, resp_ranges)
+                wrote_phase = True
             if tim:
                 tim.lap("直接:撃つ")
+        except PartialBatchWriteError as pe:
+            out_t_pe = {k: tgt[k] for k in ("id", "name", "kind", "url") if tgt.get(k)}
+            out_t_pe["sheet"] = sheet
+            safe_u = [u for u in (undo if locals().get("undo") else []) if isinstance(u, dict) and ("updateCells" in u or "repeatCell" in u)]
+            has_struct_u = bool(locals().get("undo")) and len(safe_u) != len(undo)
+            rb_ok = False
+            if safe_u and not has_struct_u:
+                try:
+                    for u_ch in chunk_batch_requests(safe_u):
+                        self._call(st, "POST", SHEETS + tgt["id"] + ":batchUpdate", json={"requests": u_ch})
+                    rb_ok = True
+                except Exception:
+                    rb_ok = False
+            msg_pe = f"{pe}（" + ("先行分を自動ロールバックしました" if rb_ok else "二重実行防止のため再実行せず停止しました") + "）"
+            st["direct_last_skip"] = msg_pe[:200]
+            return {"ok": False, "partial_write": True, "rolled_back": rb_ok, "target": out_t_pe, "error": msg_pe, "direct": True}
         except (Skip, DirectError) as e:
+            if locals().get("wrote_phase"):
+                out_t_w = {k: tgt[k] for k in ("id", "name", "kind", "url") if tgt.get(k)}
+                out_t_w["sheet"] = sheet
+                rb_w = False
+                if locals().get("undo"):
+                    try:
+                        for u_ch in chunk_batch_requests(undo):
+                            self._call(st, "POST", SHEETS + tgt["id"] + ":batchUpdate", json={"requests": u_ch})
+                        rb_w = True
+                    except Exception:
+                        rb_w = False
+                msg_w = f"書き込み途中で通信失敗: {e}（" + ("先行分を自動ロールバックしました" if rb_w else "二重実行防止のため停止しました") + "）"
+                st["direct_last_skip"] = msg_w[:200]
+                return {"ok": False, "partial_write": True, "rolled_back": rb_w, "target": out_t_w, "error": msg_w, "direct": True}
             st["direct_last_skip"] = str(e)[:200]
             return None
-        except Exception as e:     # 思わぬ形でも、直接の道では止めずにエンジンの道へ回す（まだ何も書いていない）
+        except Exception as e:     # まだ何も書いていない場合のみエンジンの道へ回す（書いた後は二重実行防止のため止める）
+            if locals().get("wrote_phase"):
+                out_t_w2 = {k: tgt[k] for k in ("id", "name", "kind", "url") if tgt.get(k)}
+                out_t_w2["sheet"] = sheet
+                rb_w2 = False
+                if locals().get("undo"):
+                    try:
+                        for u_ch in chunk_batch_requests(undo):
+                            self._call(st, "POST", SHEETS + tgt["id"] + ":batchUpdate", json={"requests": u_ch})
+                        rb_w2 = True
+                    except Exception:
+                        rb_w2 = False
+                msg_w2 = f"書き込み途中で失敗（{type(e).__name__}: {e}・" + ("先行分を自動ロールバックしました" if rb_w2 else "二重実行防止のため停止しました") + "）"
+                st["direct_last_skip"] = msg_w2[:200]
+                return {"ok": False, "partial_write": True, "rolled_back": rb_w2, "target": out_t_w2, "error": msg_w2, "direct": True}
             st["direct_last_skip"] = f"{type(e).__name__}: {e}"[:200]
             return None
         # ここから先は書いた後。失敗してもエンジンの道へは回さない（二重に書かない）
@@ -2572,11 +2820,29 @@ class DirectRunner:
             led = st.setdefault("direct_ledger", [])
             n = (max([x["n"] for x in led], default=0) + 1)
             after, fp = inline_after, None
-            if after is not None:
+            if wrote:
+                try:
+                    if after is None:
+                        after = self._get(st, tgt["id"], after_ranges)
+                    fp = self._fp(after, touched)
+                    try:
+                        e0 = self._errors(Snapshot(pre), touched)
+                    except Exception:
+                        e0 = {}
+                    news = [f"{k} {v}" for k, v in self._errors(after, touched).items() if k not in e0]
+                    if news:
+                        notes.append("新しいエラー: " + "・".join(news[:5]) + (f" ほか {len(news) - 5} 件" if len(news) > 5 else ""))
+                    if tim:
+                        tim.lap("直接:確定読み直す")
+                except Exception as e:
+                    notes.append(f"書いた後の読み直しに失敗しました（{type(e).__name__}）。戻すときは人の手直しを確かめられないので ok=True が要ります")
+            elif after is not None:
                 fp = self._fp(after, touched)
             else:
                 fp = "pending"
-                self._fp_later(n, st["direct_token"]["token"], tgt["id"], after_ranges, touched)
+                tok_str = ((st.get("direct_token") or {}).get("token")) or ""
+                if tok_str:
+                    self._fp_later(n, tok_str, tgt["id"], after_ranges, touched)
             changed = list(out.get("changed") or [])
             led.append({"n": n, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "ts": time.time(), "id": tgt["id"], "name": tgt.get("name", ""),
                         "sheet": sheet, "what": ("script: " + (op.get("why") or " ／ ".join(changed)))[:120], "undo": out.get("undo") or [],
@@ -2592,13 +2858,13 @@ class DirectRunner:
         def _dry_abort(err_msg):
             return {"ok": False, "dry_run": True, "blocked": True, "target": out_t, "error": err_msg, "direct": True, "script_fast": True}
 
-        m_deny = _SCRIPT_DENY.search(code)
-        if m_deny:
+        deny_hit = _check_script_deny_guard(code)
+        if deny_hit:
             msg = "script: 消す・外に届く手はエンジンの道で確かめる"
             st["direct_last_skip"] = msg
-            log_turbo_event("fallback", code="GUARD_DENY", detail=m_deny.group(0), reason=msg,
+            log_turbo_event("fallback", code="GUARD_DENY", detail=deny_hit, reason=msg,
                             elapsed_ms=(time.perf_counter() - t_start) * 1000, sheet=sheet)
-            return _dry_abort(f"ドライラン対象外の命令（{m_deny.group(0)}）のため何も書かずに止めました") if is_dry else None
+            return _dry_abort(f"ドライラン対象外の命令（{deny_hit}）のため何も書かずに止めました") if is_dry else None
         needs_ok_for_commit = _check_script_delete_guard(code, ok=False) is not None
         del_hit = _check_script_delete_guard(code, ok=(is_ok or is_dry))
         if del_hit:
@@ -2674,7 +2940,8 @@ class DirectRunner:
                 tim.lap("直接:読む")
             job = {"src": 'function __ws_script__() {\n"use strict";\nvar ss = SpreadsheetApp.getActive();\nvar sheet = ss.getActiveSheet();\n'
                           + code + "\n}",
-                   "name": "__ws_script__", "ssId": tgt["id"], "sheetName": sheet, "selection": "", "pre": pre, "dryRun": is_dry}
+                   "name": "__ws_script__", "ssId": tgt["id"], "sheetName": sheet, "selection": "", "pre": pre, "dryRun": is_dry,
+                   "guardDelete": bool(not is_ok and not is_dry)}
             if partial_range:
                 job["partialRange"] = partial_range
             if known_sheets:
@@ -2706,28 +2973,60 @@ class DirectRunner:
             if out.get("logs"):
                 notes_pre.append("script のログ: " + " / ".join(out["logs"][:10])[:300])
             sid_of = {}
+            max_dims = {}
             for shj in pre.get("sheets") or []:
                 pr = shj.get("properties") or {}
-                sid_of[pr.get("sheetId")] = pr.get("title")
-            touched, whole = [], False
+                sh_title = pr.get("title")
+                sid_of[pr.get("sheetId")] = sh_title
+                gp = pr.get("gridProperties") or {}
+                if sh_title:
+                    max_dims[sh_title] = [int(gp.get("rowCount") or 0), int(gp.get("columnCount") or 0)]
+            for sh_nm, sh_info in (out.get("sheets") or {}).items():
+                if isinstance(sh_info, dict) and sh_info.get("maxRows") and sh_info.get("maxCols"):
+                    max_dims[sh_nm] = [int(sh_info["maxRows"]), int(sh_info["maxCols"])]
+            raw_touched = []
+            whole_sheets = set()
             for rq in reqs:
                 body = next(iter(rq.values())) if isinstance(rq, dict) and rq else {}
-                g = body.get("range") if isinstance(body, dict) else None
+                if not isinstance(body, dict):
+                    whole_sheets.add(sheet)
+                    continue
+                g = body.get("range")
                 if isinstance(g, dict) and "startRowIndex" in g and "startColumnIndex" in g:
                     shn = sid_of.get(g.get("sheetId", 0), sheet)
-                    touched.append((shn, g["startRowIndex"] + 1, g["startColumnIndex"] + 1,
-                                    g.get("endRowIndex", g["startRowIndex"] + 1), g.get("endColumnIndex", g["startColumnIndex"] + 1)))
+                    raw_touched.append((shn, g["startRowIndex"] + 1, g["startColumnIndex"] + 1,
+                                        g.get("endRowIndex", g["startRowIndex"] + 1), g.get("endColumnIndex", g["startColumnIndex"] + 1)))
                 else:
-                    whole = True
+                    rq_sid = None
+                    if isinstance(g, dict) and "sheetId" in g:
+                        rq_sid = g.get("sheetId")
+                    elif isinstance(body.get("properties"), dict) and "sheetId" in body["properties"]:
+                        rq_sid = body["properties"].get("sheetId")
+                    elif isinstance(body.get("filter"), dict) and isinstance(body["filter"].get("range"), dict):
+                        rq_sid = body["filter"]["range"].get("sheetId")
+                    elif "sheetId" in body:
+                        rq_sid = body.get("sheetId")
+                    whole_sheets.add(sid_of.get(rq_sid, sheet) if rq_sid is not None else sheet)
+            touched = []
+            for s, r1, c1, r2, c2 in raw_touched:
+                lim = max_dims.get(s)
+                if lim and lim[0] > 0 and lim[1] > 0:
+                    if r1 > lim[0] or c1 > lim[1]:
+                        whole_sheets.add(s)
+                        continue
+                    r2 = min(r2, lim[0])
+                    c2 = min(c2, lim[1])
+                touched.append((s, r1, c1, r2, c2))
             touched = sorted(set(touched))
-            if whole:
-                touched.append((sheet, 0, 0, 0, 0))
+            for ws in sorted(whole_sheets):
+                touched.append((ws, 0, 0, 0, 0))
+            whole = sheet in whole_sheets
             touched_cells = sum((r2 - r1 + 1) * (c2 - c1 + 1) for _, r1, c1, r2, c2 in touched if r1)
             huge_touch = touched_cells > 10_000
             if huge_touch:
                 # 1万セル超の一括更新では巨大な応答ペイロード（30MB超）を避け、指紋は代表先頭60行で取る
                 touched = [(s, r1, c1, min(r2, r1 + 59), min(c2, c1 + 25)) if r1 else (s, 0, 0, 0, 0) for s, r1, c1, r2, c2 in touched]
-            after_ranges = sorted({f"{q(s)}!{a1(r1, c1, r2, c2)}" for s, r1, c1, r2, c2 in touched if r1} | ({f"{q(sheet)}!A1:Z60"} if whole else set()))
+            after_ranges = sorted({f"{q(s)}!{a1(r1, c1, r2, c2)}" for s, r1, c1, r2, c2 in touched if r1} | {f"{q(ws)}!A1:Z60" for ws in whole_sheets})
             resp_ranges = [] if huge_touch else sorted(set(after_ranges) | ({f"{q(sheet)}!A1:Z60"} if wrote else set()))
             # 0.01秒ドライラン: 本番へ 1 文字も書かず差分プレビュー＋確定トークンを返却
             if is_dry:
@@ -2738,7 +3037,7 @@ class DirectRunner:
                         "pre": pre, "out": out, "reqs": reqs, "wrote": wrote, "preview": preview,
                         "diff_cells": pv_diffs, "notes_pre": list(notes_pre), "touched": touched,
                         "whole": whole, "after_ranges": after_ranges, "resp_ranges": resp_ranges,
-                        "needs_ok": needs_ok_for_commit,
+                        "needs_ok": bool(needs_ok_for_commit or out.get("usedDeleteOp")),
                     })
                     notes_pre.append(f"確定トークン: {tk_out}（{int(TURBO_COMMIT_PLAN_TTL)}秒以内なら commit_token で再計算なし即反映）")
                 log_turbo_event("dry_run", code="PREVIEW",

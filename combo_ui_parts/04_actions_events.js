@@ -1201,7 +1201,7 @@
           var titleStr = String((js.properties && js.properties.title) || nextName || "");
           var sInfos = props.map(function(p) {
             var gp = p.gridProperties || {};
-            return { name: String(p.title || ""), sheetId: p.sheetId, rows: Number(gp.rowCount || 0), cols: Number(gp.columnCount || 0) };
+            return { name: String(p.title || ""), sheetId: p.sheetId, rows: 0, cols: 0, maxRows: Number(gp.rowCount || 0), maxCols: Number(gp.columnCount || 0) };
           });
           applyServerState({
             target: { id: nextId, name: titleStr, kind: "sheet", url: nextUrl, sheet: pick },
