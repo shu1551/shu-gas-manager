@@ -875,13 +875,18 @@ class WorkspaceManager:
             if st.get("direct_off") or tgt.get("kind") != "sheet" or not tgt.get("id") or not sheet:
                 return
             import gas_ws_direct
+            code0 = op0.get("code") or ""
+            want_shs = gas_ws_direct.extract_script_sheets(code0, sheet, extra_sheets=op0.get("sheets"))
+            if len(want_shs) > 1:
+                return
             p_rng = str(op0.get("partial_range") or "").strip().upper()
             if not p_rng:
                 tc = self._cached_table(st, tgt) or {}
                 d_sh = (tc.get("sheet_dims") or {}).get(sheet) if isinstance(tc.get("sheet_dims"), dict) else None
                 er, ec = int((d_sh or {}).get("rows") or 0), int((d_sh or {}).get("cols") or 0)
                 if er * ec > gas_ws_direct.TURBO_LARGE_CELLS:
-                    p_rng = gas_ws_direct.infer_large_sheet_partial_range(op0.get("code") or "", er, ec)
+                    mr, mc = int((d_sh or {}).get("maxRows") or 0), int((d_sh or {}).get("maxCols") or 0)
+                    p_rng = gas_ws_direct.infer_large_sheet_partial_range(code0, mr, mc)
             self._script_pre = gas_ws_direct.prefetch_script_pre(self, st, tgt["id"], sheet, partial_range=p_rng)
         except Exception:
             self._script_pre = None
@@ -2048,6 +2053,19 @@ class WorkspaceManager:
         ops = [self.catalog.normalize_op(o) for o in ops]   # 列[]・行[] に 1 つだけ渡された値を配列にそろえる
         tim.lap("検査")
         st = self._load()
+        _is_dry = bool(getattr(self, "_dry_run", False)) or any(isinstance(o, dict) and o.get("dry_run") for o in ops)
+        if _is_dry:
+            _dry_script_ok = (
+                len(ops) == 1
+                and isinstance(ops[0], dict)
+                and ops[0].get("shelf") == "script"
+                and not str(target or "").strip().lower().startswith("new:")
+                and not os.environ.get("WS_NO_DIRECT")
+            )
+            if not _dry_script_ok:
+                tim.last = time.perf_counter()
+                return st, {"ok": False, "dry_run": True, "blocked": True, "target": dict(st.get("target") or {}),
+                            "error": "ドライランは現在 既存シートへの単一 script 操作（GASターボ対象）のみ対応しています（何も書かずに止めました）"}, None
         local_ops = [o for o in ops if o["shelf"] in gas_ws_catalog.LOCAL_HANDLERS]
         remote_ops = [o for o in ops if o["shelf"] not in gas_ws_catalog.LOCAL_HANDLERS]
         pre_msgs, pending_local = [], []
@@ -2100,6 +2118,10 @@ class WorkspaceManager:
             tgt, is_new, key = {}, False, ""
             tim.lap("相手")
             body_target = {"no_file": True}
+        if _is_dry and (not need_tgt or is_new or pending_local):
+            tim.last = time.perf_counter()
+            return st, {"ok": False, "dry_run": True, "blocked": True, "target": tgt or dict(st.get("target") or {}),
+                        "error": "ドライランは現在 既存シートへの単一 script 操作（GASターボ対象）のみ対応しています（何も書かずに止めました）"}, key
         # 直接の道（Sheets API をエンジンの鍵で直接叩く。右の枠と同じ道）。戻しまで作れる棚だけ。乗らなければ下のエンジンの道
         if need_tgt and not is_new and not pending_local and not os.environ.get("WS_NO_DIRECT"):
             import gas_ws_direct
@@ -2259,10 +2281,14 @@ class WorkspaceManager:
             lines.append(f"【ドライラン（試し撃ち・本番へは書いていません）】{ms_s}")
             shs = pv.get("sheets") or []
             sh_txt = f"対象シート: {'・'.join(shs)} ／ " if shs else ""
+            dim_c = int(pv.get("dimChanges") or 0)
+            dim_txt = f"・構造/属性 {dim_c} 件" if dim_c else ""
             lines.append(
                 f"変更予定: {sh_txt}計 {pv.get('totalCells', 0)} セル"
-                f"（値変更 {pv.get('valueCells', 0)}・うち上書き {pv.get('overwriteCells', 0)}・消去 {pv.get('clearedCells', 0)}・書式 {pv.get('formatCells', 0)}）"
+                f"（値変更 {pv.get('valueCells', 0)}・うち上書き {pv.get('overwriteCells', 0)}・消去 {pv.get('clearedCells', 0)}・書式 {pv.get('formatCells', 0)}{dim_txt}）"
             )
+            if res.get("changed") and (dim_c or not pv.get("totalCells")):
+                lines.append("変更内容: " + " ／ ".join(res["changed"][:6]))
             if res.get("diff_cells"):
                 lines.append("変更前→後（抜粋）: " + " ／ ".join(res["diff_cells"][:8]))
             if res.get("notes"):

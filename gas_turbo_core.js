@@ -453,10 +453,15 @@
         var fml = cell.userEnteredValue.formulaValue;
         visited[key] = true;
         function exportLoadedSheets() {
-          var outM = {};
+          Object.keys(preKnown).forEach(function (kn) {
+            var smPre = model(kn);
+            if (!smPre.loaded) load(smPre);
+          });
+          var outM = {}, hasPartial = false;
           Object.keys(models).forEach(function (nm) {
             var sm = models[nm];
-            if (!sm || !sm.loaded || sm.partial) return;
+            if (!sm || !sm.loaded) return;
+            if (sm.partial) { hasPartial = true; return; }
             var grid = [];
             for (var rr = 0; rr < sm.rows.length; rr++) {
               var srcR = sm.rows[rr] || [], dstR = [];
@@ -474,7 +479,7 @@
             }
             outM[nm] = grid;
           });
-          return outM;
+          return hasPartial ? {} : outM;
         }
         try {
           var toks = tokenizeFormula(fml);
@@ -1162,7 +1167,7 @@
         if (mId && !MONTH_OR_DAY_RE.test(mId[1])) return true;
         var mCode = /^([A-Za-z]{2,})[_-][A-Za-z0-9_-]+$/.exec(v);
         if (mCode && !MONTH_OR_DAY_RE.test(mCode[1])) return true;
-        var rest = v.replace(/[年月日時分秒午前後令和平成昭大正明治円〇一二三四五六七八九十百千万億兆]/g, "");
+        var rest = v.replace(/[年月日時分秒午前後令和平成昭大正明治元円〇一二三四五六七八九十百千万億兆]/g, "");
         return /[぀-ヿ㐀-䶿一-鿿豈-﫿]/.test(rest);
       }
       function toCellValue(v, cell) {
@@ -1922,6 +1927,15 @@
       }
       function firstCell(part) { return String(part).split(":")[0] || "A1"; }
       function selList(S) { return rangeList(selParts.map(function (p) { return selRange(S, p); })); }
+      function selectionObj(S) {
+        return wrap("Selection", {
+          toString: function () { return "Selection"; },
+          getActiveRange: function () { return selRange(S, selParts[0]); },
+          getActiveRangeList: function () { return selList(S); },
+          getCurrentCell: function () { return selRange(S, firstCell(selParts[0])); },
+          getActiveSheet: function () { return sheetObj(S); }
+        });
+      }
 
       // ---- シート・ブック ----
       function sheetObj(S) {
@@ -1969,7 +1983,13 @@
           getRowHeight: function (r) { return dimPx(S.rowPx, r, S.rowCount, "行の高さ"); },
           getRange: function (a, b, c, d) {
             if (typeof a === "string" && arguments.length === 1) {
-              var p = parseA1(S, a);
+              var spSh = splitSheetA1(a);
+              if (spSh.sheet) {
+                var tgtS = resolveSheet(spSh.sheet);
+                if (!tgtS) fail("シート「" + spSh.sheet + "」が見つからない");
+                return tgtS.getRange(spSh.a1);
+              }
+              var p = parseA1(S, spSh.a1);
               if (!p) fail("番地の形 " + a);
               return range(S, p.r1, p.c1, p.r2, p.c2, p.form);
             }
@@ -1989,6 +2009,7 @@
           getActiveRange: function () { return selRange(S, selParts[0]); },
           getActiveCell: function () { return selRange(S, firstCell(selParts[0])); },
           getActiveRangeList: function () { return selList(S); },
+          getSelection: function () { return selectionObj(S); },
           appendRow: function (arr) {
             load(S);
             if (!Array.isArray(arr) || !arr.length) fail("appendRow の指定");
@@ -2416,6 +2437,7 @@
         getActiveCell: function () { return selRange(active, firstCell(selParts[0])); },
         getCurrentCell: function () { return selRange(active, firstCell(selParts[0])); },
         getActiveRangeList: function () { return selList(active); },
+        getSelection: function () { return selectionObj(active); },
         getDataRange: function () { return sheetObj(active).getDataRange(); },
         getLastRow: function () { return sheetObj(active).getLastRow(); },
         getLastColumn: function () { return sheetObj(active).getLastColumn(); },
@@ -2448,6 +2470,7 @@
         getActiveRange: function () { return selRange(active, selParts[0]); },
         getActiveRangeList: function () { return selList(active); },
         getCurrentCell: function () { return selRange(active, firstCell(selParts[0])); },
+        getSelection: function () { return selectionObj(active); },
         flush: function () {},
         getUi: function () {
           return wrap("Ui", {

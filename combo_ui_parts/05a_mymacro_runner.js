@@ -513,12 +513,17 @@
         setBusy(false);
         var pv = out.preview || {};
         var wallDry = Math.max(0, Math.round(performance.now() - t0));
+        var dimC = Number(pv.dimChanges || 0);
         var dLines = [
           "【ドライラン（試し見・本番へは書いていません）】（" + wallDry + "ms）",
           head,
           "変更予定: 計 " + (pv.totalCells || 0) + " セル（値変更 " + (pv.valueCells || 0) +
-            "・上書き " + (pv.overwriteCells || 0) + "・消去 " + (pv.clearedCells || 0) + "・書式 " + (pv.formatCells || 0) + "）"
+            "・上書き " + (pv.overwriteCells || 0) + "・消去 " + (pv.clearedCells || 0) + "・書式 " + (pv.formatCells || 0) +
+            (dimC ? ("・構造/属性 " + dimC + " 件") : "") + "）"
         ];
+        if (out.changed && out.changed.length && (dimC || !pv.totalCells)) {
+          dLines.push("変更内容: " + out.changed.slice(0, 6).join(" ／ "));
+        }
         if (pv.samples && pv.samples.length) {
           var smps = pv.samples.slice(0, 6).map(function (sp) {
             var loc = (sp.sheet && sp.sheet !== sheetName) ? (sp.sheet + "!" + sp.a1) : sp.a1;

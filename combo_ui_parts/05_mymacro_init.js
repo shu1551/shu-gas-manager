@@ -1937,7 +1937,27 @@
         if (els.quickNote) els.quickNote.textContent = "試し見はマイマクロを選んでから押してください";
         return;
       }
-      tryRunMyMacroInBrowser(it, state.curSheet || "", function() {}, { dryRun: true });
+      if ((Array.isArray(it.steps) && it.steps.length) || (Array.isArray(it.directOps) && it.directOps.length)) {
+        if (els.quickNote) els.quickNote.textContent = "試し見はコード型のマイマクロのみ対応しています";
+        return;
+      }
+      if (state.busy || state._quickStarting) {
+        appendLog(els.chatLog, "is-err", "⚠ 別の処理を実行中です", "完了までお待ちください。");
+        return;
+      }
+      var runPreview = function() {
+        tryRunMyMacroInBrowser(it, state.curSheet || "", function() {}, { dryRun: true });
+      };
+      if (els.chkSync && els.chkSync.checked) {
+        state._quickStarting = true;
+        requestLiveSelection(function(live) {
+          state._quickStarting = false;
+          applyLiveSelectionResult(live);
+          runPreview();
+        });
+        return;
+      }
+      runPreview();
     });
   }
   if (els.btnQuickReload) {

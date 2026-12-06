@@ -1935,6 +1935,204 @@ process.exit(0);
     assert res["undoHandled"] is False and res["undoPosts"] == 0 and res["undoRemaining"] == 0
 
 
+def test_phase3_1_dry_run_never_writes_on_non_script_or_new_or_local_ops(monkeypatch):
+    """dry_run=True は既存シートへの単一 script 以外（format棚・new:・local_ops）で絶対に本番書き込みしないこと"""
+    import gas_workspace as W
+
+    mgr = W.WorkspaceManager()
+    posts = []
+    gas_posts = []
+    saved = []
+    pre_s = _sample_sheet("データ")
+    st_init = {
+        "target": {"id": "SS_DRY_SAFE", "name": "本番ブック", "kind": "sheet", "sheet": "データ"},
+        "direct_token": {"token": "tok", "until": 9999999999},
+        "table_cache": {"id": "SS_DRY_SAFE", "sheet": "データ", "sheets": ["データ"]},
+        "backup": True,
+    }
+    monkeypatch.setattr(mgr, "_load", lambda: dict(st_init, target=dict(st_init["target"]), direct_token=dict(st_init["direct_token"])))
+    monkeypatch.setattr(mgr, "_save", lambda s: saved.append(s))
+    monkeypatch.setattr(mgr, "_switch_sheet", lambda t, s: None)
+    monkeypatch.setattr(mgr, "_post", lambda body: gas_posts.append(body) or {"ok": True})
+    monkeypatch.setattr(D.DirectRunner, "_call", lambda self, st, method, url, **kw: (posts.append(url) or {"replies": []}) if method == "POST" else pre_s)
+
+    out_fmt = mgr.do(ops=[{"shelf": "format", "range": "A1", "bg": "#ffff00"}], dry_run=True)
+    assert "止めました" in out_fmt and len(posts) == 0 and len(gas_posts) == 0
+
+    out_new = mgr.do(ops=[{"shelf": "script", "code": 'sheet.getRange("A1").setValue(1);'}], target="new:テスト", dry_run=True)
+    assert "止めました" in out_new and len(posts) == 0 and len(gas_posts) == 0
+
+    out_loc = mgr.do(ops=[{"shelf": "backup", "on": False}], dry_run=True)
+    assert "止めました" in out_loc and all(s.get("backup") is True for s in saved) and len(gas_posts) == 0
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase3_2_browser_preview_syncs_live_selection_and_rejects_steps_macro():
+    """ブラウザ側「試し見」ボタン: 手順マクロは案内して止め、コード型マイマクロは chkSync ON 時にライブ選択同期すること"""
+    import json as _json
+    import re as _re
+    import subprocess as _sp
+
+    html = (HERE / "combo_sidebar_template.html").read_text(encoding="utf-8")
+    scripts = _re.findall(r"<script>([\s\S]*?)</script>", html)
+    node_driver = r"""
+const vm = require('vm');
+const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const listeners = {};
+const mkEl = (id) => ({ id, value:'', textContent:'', innerHTML:'', checked:false, disabled:false, style:{}, dataset:{},
+  classList:{add(){},remove(){},toggle(){},contains(){return false;}},
+  addEventListener(ev, fn){ (listeners[id] = listeners[id] || {})[ev] = fn; },
+  querySelector(){return null;}, querySelectorAll(){return [];}, appendChild(){}, focus(){}, select(){}, scrollTop:0, scrollHeight:0, getAttribute(){return '';}, setAttribute(){} });
+const elsMap = {};
+let workerStarts = 0;
+let lastJob = null;
+const msgHandlers = [];
+const winObj = {
+  addEventListener(ev, fn){ if (ev === 'message') msgHandlers.push(fn); },
+  removeEventListener(ev, fn){ const i = msgHandlers.indexOf(fn); if (i >= 0) msgHandlers.splice(i, 1); },
+  top: { postMessage(msg){ if (msg && msg.type === 'GAS_COMBO_GET_SEL') { msgHandlers.slice().forEach(fn => fn({ data: { type: 'GAS_COMBO_GET_SEL_DONE', ok: true, range: 'C5:D6', sheet: 'S1' } })); } } }
+};
+const sandbox = {
+  console, setTimeout, clearTimeout, performance: { now: () => 10 },
+  Worker: class { postMessage(j){ workerStarts++; lastJob = j; } terminate(){} },
+  Blob: function(){}, URL: { createObjectURL: () => 'blob:x' },
+  fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) }),
+  TextEncoder,
+  document: { getElementById: (id) => (elsMap[id] || (elsMap[id] = mkEl(id))), querySelector: () => mkEl('q'), querySelectorAll: () => [], createElement: () => mkEl('c'), createDocumentFragment: () => ({ appendChild(){} }), addEventListener(){} },
+  window: winObj, localStorage: { getItem(){ return null; }, setItem(){} }
+};
+sandbox.globalThis = sandbox;
+for (const sc of input.scripts) vm.runInNewContext(sc, sandbox);
+const dt = sandbox.__comboDirectTest;
+dt.state.oauthToken = 'tok';
+dt.state.target = { id: 'SS_PV', kind: 'sheet', name: 'B', sheet: 'S1' };
+dt.state.curSheet = 'S1';
+dt.state.selection = 'A1';
+dt.state.quick.myStamp = 'ST1';
+dt.state.quick.codeCache = { stamp: 'ST1', map: { mCode: 'function mCode(){}' }, src: 'function mCode(){}' };
+dt.els.chkBackup.checked = false;
+dt.els.chkSync.checked = true;
+
+// 1) 手順型マイマクロで「試し見」→ Worker を起こさず案内を出すこと
+dt.state.quick.items = [{ src: 'my', name: 'stepMacro', steps: ['見出しを黄色に'] }, { src: 'my', name: 'mCode' }];
+dt.state.quick.sel = 0;
+listeners.btnQuickPreview.click();
+const noteSteps = dt.els.quickNote.textContent;
+const startsAfterSteps = workerStarts;
+
+// 2) コード型マイマクロで「試し見」→ ライブ選択同期(C5:D6)後に Worker へ渡されること
+dt.state.quick.sel = 1;
+listeners.btnQuickPreview.click();
+console.log(JSON.stringify({ noteSteps, startsAfterSteps, startsAfterCode: workerStarts, jobSelection: lastJob ? lastJob.selection : '' }));
+process.exit(0);
+"""
+    p = _sp.run(
+        [shutil.which("node"), "-e", node_driver],
+        input=_json.dumps({"scripts": scripts}, ensure_ascii=False).encode("utf-8"),
+        capture_output=True, timeout=15,
+    )
+    assert p.returncode == 0, p.stderr.decode("utf-8", "replace")
+    res = _json.loads(p.stdout.decode("utf-8"))
+    assert "コード型" in res["noteSteps"] and res["startsAfterSteps"] == 0
+    assert res["startsAfterCode"] == 1 and res["jobSelection"] == "C5:D6"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase3_3_hyperformula_export_loads_unloaded_preknown_sheets():
+    """HyperFormula 委譲時、未ロードの先読み済み別シートも exportLoadedSheets に含まれて #REF! にならないこと"""
+    import json as _json
+    import subprocess as _sp
+
+    pre_m = _sample_multi_sheet()
+    pre_m["sheets"][0]["data"][0]["rowData"].append({"values": [
+        {"userEnteredValue": {"formulaValue": '=SUMIFS(集計!B1:B1, 集計!A1:A1, "合計先")'}, "effectiveValue": {"numberValue": 0}, "formattedValue": "0"}
+    ]})
+    node_code = r"""
+const { createCore } = require('./gas_turbo_core.js');
+const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+let seenSheets = [];
+const out = createCore().run(input.job, {
+  http: () => { throw new Error('no http'); },
+  evalFormula: (req) => {
+    seenSheets = Object.keys(req.sheets).sort();
+    return req.sheets['集計'] ? { ok: true, value: 777 } : { ok: true, value: '#REF!' };
+  }
+});
+console.log(JSON.stringify({ kind: out.kind, ret: out.retText, seenSheets }));
+"""
+    p = _sp.run(
+        [shutil.which("node"), "-e", node_code],
+        input=_json.dumps({
+            "job": {
+                "src": 'function __ws_script__() { var sh = SpreadsheetApp.getActiveSheet(); sh.getRange("B2").setValue(50); return sh.getRange("A4").getValue(); }',
+                "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": pre_m,
+            }
+        }, ensure_ascii=False).encode("utf-8"),
+        capture_output=True, timeout=15,
+    )
+    assert p.returncode == 0, p.stderr.decode("utf-8", "replace")
+    res = _json.loads(p.stdout.decode("utf-8"))
+    assert res["kind"] == "done" and res["ret"] == "777" and res["seenSheets"] == ["データ", "集計"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase3_4_japanese_gannen_date_string_falls_back_safely():
+    """和暦の「元年」（令和元年5月1日 / 平成元年1月8日）は文字列誤書き込みせず本物GASへフォールバックすること"""
+    for txt in ("令和元年5月1日", "平成元年1月8日"):
+        out = D.run_script_core({
+            "src": f'function __ws_script__() {{ SpreadsheetApp.getActiveSheet().getRange("A2").setValue("{txt}"); }}',
+            "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": _sample_sheet(),
+        })
+        assert out["kind"] == "fallback", f"{txt} が文字列として素通りしました"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase3_5_dry_run_struct_only_display_and_multisheet_prefetch_skip(monkeypatch):
+    """構造変更のみのドライラン表示に dimChanges と変更内容が出ること・複数シート時は単一先読みをスキップすること"""
+    import gas_workspace as W
+
+    out = D.run_script_core({
+        "src": 'function __ws_script__() { var sh = SpreadsheetApp.getActiveSheet(); sh.insertRowsBefore(2, 3); sh.setColumnWidth(1, 180); }',
+        "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": _sample_sheet(), "dryRun": True,
+    })
+    mgr = W.WorkspaceManager()
+    txt = mgr.format_do({
+        "ok": True, "dry_run": True, "dry_run_ms": 12.3,
+        "target": {"name": "テスト", "sheet": "データ"},
+        "preview": out["preview"], "changed": out["changed"], "diff_cells": [], "notes": [],
+    })
+    assert "構造/属性 4 件" in txt and "2行目に3行挿入" in txt and "A列の幅" in txt
+
+    # 複数シート参照スクリプトでは _start_script_pre が単一シート先読みを発射しないこと
+    prefetch_calls = []
+    monkeypatch.setattr(mgr, "_load", lambda: {"target": {"id": "SS1", "kind": "sheet", "sheet": "データ"}})
+    monkeypatch.setattr(D, "prefetch_script_pre", lambda *a, **kw: prefetch_calls.append((a, kw)) or {})
+    mgr._start_script_pre([{"shelf": "script", "code": 'var dst = ss.getSheetByName("集計"); dst.getRange("A1").setValue(1);'}])
+    assert len(prefetch_calls) == 0
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_phase3_6_sheet_getrange_cross_sheet_and_get_selection():
+    """Sheet.getRange('集計!A1') と getSelection() がフォールバックせずに動作すること"""
+    out = D.run_script_core({
+        "src": (
+            'function __ws_script__() {\n'
+            '  var ss = SpreadsheetApp.getActive();\n'
+            '  var sh = ss.getActiveSheet();\n'
+            '  var cross = sh.getRange("集計!A1").getValue();\n'
+            '  var s1 = ss.getSelection().getActiveRange().getA1Notation();\n'
+            '  var s2 = SpreadsheetApp.getSelection().getCurrentCell().getA1Notation();\n'
+            '  var s3 = sh.getSelection().getActiveSheet().getName();\n'
+            '  return [cross, s1, s2, s3].join("|");\n'
+            '}\n'
+        ),
+        "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "B2:C3", "pre": _sample_multi_sheet(),
+    })
+    assert out["kind"] == "done"
+    assert out["retText"] == "合計先|B2:C3|B2|データ"
+
+
+
 
 
 

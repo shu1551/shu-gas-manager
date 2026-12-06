@@ -2453,6 +2453,8 @@ class DirectRunner:
             return None
         if ops and len(ops) == 1 and ops[0].get("shelf") == "script":
             return self._try_script(st, tgt, ops[0], tim, dry_run=bool(getattr(self, "dry_run", False)))
+        if getattr(self, "dry_run", False):
+            return None
         if not ops or any(o.get("shelf") not in DIRECT_SHELVES for o in ops):
             return None
         if any(o.get("shelf") == "write" for o in ops) and len(ops) > 1:
