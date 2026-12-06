@@ -981,7 +981,7 @@ console.log(JSON.stringify({ kind: out.kind, retText: out.retText }));
     assert html.count('id="btnQuickDryRun"') == 1
     assert "chunkBrowserBatchRequests" in html
     assert "pushDirectUndoCapped" in html
-    assert 'id="turboProgressBar"' in html and 'id="btnTurboCancel"' in html
+    assert 'id="turboProgressBar"' not in html and 'id="btnTurboCancel"' not in html
     assert 'id="turboUndoCount"' in html and 'id="turboUndoSummary"' in html
     assert "cancelActiveTurboRun" in html and "updateTurboUndoUi" in html
     assert "Googleアカウントの複数ログイン" in html

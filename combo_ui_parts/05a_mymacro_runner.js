@@ -189,22 +189,15 @@
       }
     }
   }
-  function setTurboProgress(text, active) {
-    if (els.turboProgressText && typeof text === "string") els.turboProgressText.textContent = text;
-    if (els.turboProgressBar) els.turboProgressBar.style.display = active ? "flex" : "none";
+  function setTurboProgress() {
+    // 0.3秒実行時のレイアウト揺れを防ぐため進捗・中断バーは撤去済み
   }
   function cancelActiveTurboRun() {
     turboRunGen++;
     if (turboActiveTimer) { clearTimeout(turboActiveTimer); turboActiveTimer = null; }
     if (turboActiveWorker) { try { turboActiveWorker.terminate(); } catch (eW) {} turboActiveWorker = null; }
     if (turboActiveAbort) { try { turboActiveAbort.abort(); } catch (eA) {} turboActiveAbort = null; }
-    setTurboProgress("中断しました", false);
     if (state.busy) setBusy(false);
-    appendLog(els.chatLog, "is-info", "⏹ 実行を中断しました", "後続の処理を停止し、操作可能な状態に戻しました。");
-    if (els.quickNote) els.quickNote.textContent = "⏹ 実行を中断しました";
-  }
-  if (els.btnTurboCancel) {
-    els.btnTurboCancel.addEventListener("click", cancelActiveTurboRun);
   }
   function pushDirectUndoCapped(item) {
     state.directUndoStack.push(item);
