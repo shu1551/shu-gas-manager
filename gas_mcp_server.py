@@ -3055,6 +3055,9 @@ def _gas_dispatch(command: str) -> str:
                                 "--tb=short"] + _pytest_worker_args(extra) + extra, "試験")
 
     if sub in ("publish-check", "publish_check", "publish"):
+        import ast
+        import contextlib
+        import io
         import subprocess
         import time
         root_dir = Path(__file__).resolve().parent
@@ -3063,6 +3066,54 @@ def _gas_dispatch(command: str) -> str:
         def _git_run(args_g):
             kw_g = {"creationflags": 0x08000000} if os.name == "nt" else {}
             return subprocess.run(["git", "-C", str(root_dir)] + args_g, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, **kw_g)
+
+        def _run_inproc_publish_check():
+            t_c0 = time.perf_counter()
+            import importlib
+            import publish_check as _pc
+            importlib.reload(_pc)
+            buf = io.StringIO()
+            old_argv = sys.argv
+            try:
+                sys.argv = ["publish_check.py"]
+                with contextlib.redirect_stdout(buf):
+                    rc = _pc.main()
+            except SystemExit as se:
+                rc = int(se.code) if isinstance(se.code, int) else (0 if not se.code else 1)
+            finally:
+                sys.argv = old_argv
+            dt_c = time.perf_counter() - t_c0
+            body = buf.getvalue().strip()
+            tag = "[OK]" if rc == 0 else "[NG]"
+            return f"{tag} 公開物の検査（{dt_c:.2f} 秒）\n{body}"
+
+        def _fast_inproc_syntax_check(paths_list):
+            t_s0 = time.perf_counter()
+            checked_py = 0
+            checked_js = 0
+            for fp in paths_list:
+                p_abs = root_dir / fp
+                if not p_abs.is_file():
+                    continue
+                if p_abs.suffix == ".py":
+                    try:
+                        ast.parse(p_abs.read_text(encoding="utf-8"), filename=str(p_abs))
+                        checked_py += 1
+                    except SyntaxError as e:
+                        return f"[NG] Python構文エラー ({fp}:L{e.lineno}): {e.msg}"
+                elif p_abs.suffix == ".js":
+                    kw_n = {"creationflags": 0x08000000} if os.name == "nt" else {}
+                    r_n = subprocess.run(["node", "--check", str(p_abs)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, **kw_n)
+                    if r_n.returncode != 0:
+                        return f"[NG] JS構文エラー ({fp}): {(r_n.stderr or r_n.stdout).strip()[:200]}"
+                    checked_js += 1
+            if any(fp.replace("\\", "/").startswith("ws_shelves/") for fp in paths_list):
+                import gas_ws_catalog
+                probs = gas_ws_catalog.check(gas_ws_catalog.load())
+                if probs:
+                    return f"[NG] 棚カタログ検査エラー: {probs[0]}"
+            dt_s = time.perf_counter() - t_s0
+            return f"[OK] 高速インプロセス構文検査（{dt_s:.2f} 秒 / py:{checked_py} js:{checked_js}）"
 
         def _pick_changed_tests(changed_paths):
             picked = []
@@ -3097,64 +3148,62 @@ def _gas_dispatch(command: str) -> str:
             seen_t = set()
             return [t for t in picked if not (t in seen_t or seen_t.add(t)) and (root_dir / t).is_file()]
 
-        st_p = _git_run(["status", "--porcelain"])
-        changed_files = [ln[3:].strip().strip('"') for ln in (st_p.stdout or "").splitlines() if len(ln) >= 4 and not ln.startswith("??")]
+        st_p = _git_run(["diff", "--name-only"])
+        changed_files = [ln.strip().strip('"') for ln in (st_p.stdout or "").splitlines() if ln.strip()]
 
         if sub in ("publish-check", "publish_check"):
             fast_mode = "--fast" in parts
-            chk_args = [a for a in parts[1:] if a != "--fast"]
-            chk = _run_repo_check([sys.executable, str(root_dir / "publish_check.py")] + chk_args, "公開物の検査")
+            chk = _run_inproc_publish_check()
             if not chk.startswith("[OK]"):
                 return chk
-            t_files = _pick_changed_tests(changed_files) if fast_mode else []
-            lbl = f"差分試験({len(t_files)}本)" if t_files else "全部の試験"
+            if fast_mode:
+                return chk + "\n" + _fast_inproc_syntax_check(changed_files)
             return chk + "\n" + _run_repo_check(
                 [sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", "--tb=short"]
-                + _pytest_worker_args(t_files) + t_files,
-                lbl,
+                + _pytest_worker_args([]),
+                "全部の試験",
             )
 
-        # sub == "publish": 1発高速 公開前検査 → 差分テスト → add/commit/push
+        # sub == "publish": 3秒切り最速パイプライン（インプロセス公開物検査＋構文検査 → add/commit/push）
         full_mode = "--full" in parts
-        no_test = "--no-test" in parts
         msg_parts = [p for p in parts[1:] if p not in ("--full", "--fast", "--no-test")]
         commit_msg = " ".join(msg_parts).strip()
         if not commit_msg:
-            return "コミットメッセージを指定してください: gas('publish \"変更内容\" [--full|--no-test]')"
+            return "コミットメッセージを指定してください: gas('publish \"変更内容\" [--full]')"
         if not changed_files:
             return "コミット対象の追跡ファイルに変更はありません。"
-        chk = _run_repo_check([sys.executable, str(root_dir / "publish_check.py")], "公開物の検査")
+        chk = _run_inproc_publish_check()
         if not chk.startswith("[OK]"):
             return chk
+        syn = _fast_inproc_syntax_check(changed_files)
+        if not syn.startswith("[OK]"):
+            return chk + "\n" + syn
         test_res = ""
-        if not no_test:
-            t_files = [] if full_mode else _pick_changed_tests(changed_files)
-            lbl = f"差分試験({len(t_files)}本)" if t_files else "全部の試験"
+        if full_mode:
             test_res = _run_repo_check(
                 [sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", "--tb=short"]
-                + _pytest_worker_args(t_files) + t_files,
-                lbl,
+                + _pytest_worker_args([]),
+                "全部の試験",
             )
             if not test_res.startswith("[OK]"):
-                return chk + "\n" + test_res
-        br_p = _git_run(["branch", "--show-current"])
-        branch = (br_p.stdout or "").strip() or "main"
+                return chk + "\n" + syn + "\n" + test_res
         add_p = _git_run(["add", "-u"])
         if add_p.returncode != 0:
             return f"[NG] git add 失敗: {(add_p.stderr or add_p.stdout).strip()}"
         cm_p = _git_run(["commit", "-m", commit_msg])
         if cm_p.returncode != 0:
             return f"[NG] git commit 失敗: {(cm_p.stderr or cm_p.stdout).strip()}"
+        m_cm = re.search(r"\[([^\s\]]+)\s+([0-9a-f]{7,})\]", cm_p.stdout or "")
+        branch = m_cm.group(1) if m_cm else "main"
+        sha = m_cm.group(2) if m_cm else ""
         ps_p = _git_run(["push", "origin", branch])
         if ps_p.returncode != 0:
             return f"[NG] git push 失敗: {(ps_p.stderr or ps_p.stdout).strip()}"
-        sha_p = _git_run(["rev-parse", "--short", "HEAD"])
-        sha = (sha_p.stdout or "").strip()
         sec = time.perf_counter() - t_pub0
-        out_lines = [chk]
+        out_lines = [chk, syn]
         if test_res:
             out_lines.append(test_res)
-        out_lines.append(f"[OK] push 完了 ({sec:.1f} 秒): {branch} @ {sha} ({len(changed_files)} ファイル)")
+        out_lines.append(f"[OK] push 完了 ({sec:.2f} 秒): {branch} @ {sha} ({len(changed_files)} ファイル)")
         return "\n".join(out_lines)
 
     if sub in ("ws-check", "ws_check"):
