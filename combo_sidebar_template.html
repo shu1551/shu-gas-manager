@@ -65,6 +65,7 @@
 
   /* ---- 共通ボタン・入力 ---- */
   .btn {
+    position: relative;
     border: 1px solid var(--border);
     background: var(--btn-bg);
     color: #333333;
@@ -79,13 +80,17 @@
     overflow: hidden;
     text-overflow: ellipsis;
     user-select: none;
-    transition: background-color 0.08s ease;
+    box-shadow: 0 1px 1px rgba(0, 0, 0, 0.06);
+    transition: background-color 0.08s ease, transform 0.08s cubic-bezier(0.2, 0, 0, 1), box-shadow 0.08s ease;
   }
   .btn:hover:not(:disabled) {
     background: var(--btn-hover);
   }
-  .btn:active:not(:disabled) {
+  .btn:active:not(:disabled),
+  .btn.is-pressed {
     background: var(--btn-active);
+    transform: translateY(1.5px) scale(0.96);
+    box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.22);
   }
   .btn:disabled {
     opacity: 0.55;
@@ -96,9 +101,34 @@
     border-color: var(--accent-hover);
     color: #ffffff;
     font-weight: 700;
+    box-shadow: 0 1px 2px rgba(29, 78, 216, 0.30);
   }
   .btn-primary:hover:not(:disabled) {
     background: var(--accent-hover);
+  }
+  .btn-primary:active:not(:disabled),
+  .btn-primary.is-pressed {
+    background: #1e3a8a;
+    border-color: #172554;
+    transform: translateY(1.5px) scale(0.95);
+    box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.38);
+  }
+  .btn-ripple {
+    position: absolute;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.48);
+    transform: scale(0);
+    pointer-events: none;
+    animation: btnRippleAnim 0.38s ease-out forwards;
+  }
+  .btn:not(.btn-primary):not(.btn-ai-primary) .btn-ripple {
+    background: rgba(29, 78, 216, 0.18);
+  }
+  @keyframes btnRippleAnim {
+    to {
+      transform: scale(2.6);
+      opacity: 0;
+    }
   }
   .btn-hero {
     width: 100%;
@@ -4079,7 +4109,33 @@
   els.askInput.addEventListener("keyup", onAskChanged);
 
   // ---- ボタン・イベント配線 ----
-  els.btnRun.addEventListener("click", onRunAsk);
+  function triggerBtnFeedback(btn, ev) {
+    if (!btn || btn.disabled) return;
+    btn.classList.remove("is-pressed");
+    void btn.offsetWidth;
+    btn.classList.add("is-pressed");
+    setTimeout(function() { btn.classList.remove("is-pressed"); }, 150);
+    var rect = btn.getBoundingClientRect();
+    var size = Math.max(rect.width, rect.height, 24);
+    var rip = document.createElement("span");
+    rip.className = "btn-ripple";
+    rip.style.width = size + "px";
+    rip.style.height = size + "px";
+    var x = (ev && typeof ev.clientX === "number" && ev.clientX > 0) ? (ev.clientX - rect.left) : (rect.width / 2);
+    var y = (ev && typeof ev.clientY === "number" && ev.clientY > 0) ? (ev.clientY - rect.top) : (rect.height / 2);
+    rip.style.left = (x - size / 2) + "px";
+    rip.style.top = (y - size / 2) + "px";
+    btn.appendChild(rip);
+    setTimeout(function() { if (rip.parentNode) rip.parentNode.removeChild(rip); }, 420);
+  }
+  document.addEventListener("pointerdown", function(e) {
+    var btn = e.target && e.target.closest ? e.target.closest(".btn") : null;
+    if (btn && !btn.disabled) triggerBtnFeedback(btn, e);
+  });
+  els.btnRun.addEventListener("click", function(e) {
+    if (!e || e.detail === 0) triggerBtnFeedback(els.btnRun, null);
+    onRunAsk();
+  });
   els.btnClear.addEventListener("click", function() {
     els.askInput.value = "";
     onAskChanged();

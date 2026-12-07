@@ -942,7 +942,33 @@
   els.askInput.addEventListener("keyup", onAskChanged);
 
   // ---- ボタン・イベント配線 ----
-  els.btnRun.addEventListener("click", onRunAsk);
+  function triggerBtnFeedback(btn, ev) {
+    if (!btn || btn.disabled) return;
+    btn.classList.remove("is-pressed");
+    void btn.offsetWidth;
+    btn.classList.add("is-pressed");
+    setTimeout(function() { btn.classList.remove("is-pressed"); }, 150);
+    var rect = btn.getBoundingClientRect();
+    var size = Math.max(rect.width, rect.height, 24);
+    var rip = document.createElement("span");
+    rip.className = "btn-ripple";
+    rip.style.width = size + "px";
+    rip.style.height = size + "px";
+    var x = (ev && typeof ev.clientX === "number" && ev.clientX > 0) ? (ev.clientX - rect.left) : (rect.width / 2);
+    var y = (ev && typeof ev.clientY === "number" && ev.clientY > 0) ? (ev.clientY - rect.top) : (rect.height / 2);
+    rip.style.left = (x - size / 2) + "px";
+    rip.style.top = (y - size / 2) + "px";
+    btn.appendChild(rip);
+    setTimeout(function() { if (rip.parentNode) rip.parentNode.removeChild(rip); }, 420);
+  }
+  document.addEventListener("pointerdown", function(e) {
+    var btn = e.target && e.target.closest ? e.target.closest(".btn") : null;
+    if (btn && !btn.disabled) triggerBtnFeedback(btn, e);
+  });
+  els.btnRun.addEventListener("click", function(e) {
+    if (!e || e.detail === 0) triggerBtnFeedback(els.btnRun, null);
+    onRunAsk();
+  });
   els.btnClear.addEventListener("click", function() {
     els.askInput.value = "";
     onAskChanged();
