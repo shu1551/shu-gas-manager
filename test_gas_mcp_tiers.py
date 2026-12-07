@@ -343,27 +343,37 @@ def test_py_fix_hidden_unless_env(monkeypatch):
 # 4. CLI サブプロセス動作確認
 # ----------------------------------------------------------------
 
-@pytest.mark.parametrize(
-    "cli_args,expected_count_str,expected_present,expected_absent",
-    [
-        (["--tool-tier", "core", "--list-tools"], "公開ツール数: 10 /", ["patch_function", "ws_do"], ["list_files", "py_fix"]),
-        (["--tool-tier", "core", "--read-only", "--list-tools"], "公開ツール数: 6 /", ["get_function", "ws_look"], ["patch_function", "ws_do"]),
-        (["--tool-tier", "extended", "--read-only", "--list-tools"], "公開ツール数: 21 /", ["diagnose", "list_files"], ["patch_code", "push_project"]),
-        (["--tools", "ws", "--read-only", "--list-tools"], "公開ツール数: 2 /", ["ws_look", "ws_find"], ["ws_do", "get_function"]),
-    ],
-)
-def test_cli_list_tools_subprocess(cli_args, expected_count_str, expected_present, expected_absent):
-    """CLI 引数指定で起動した --list-tools が期待通りの件数・ツール一覧を返すこと"""
-    env = dict(os.environ)
-    env.pop("GAS_MCP_ALL_TOOLS", None)
-    env.pop("GAS_MCP_ONLY", None)
-    env.pop("GAS_MCP_TOOL_TIER", None)
-    env.pop("GAS_MCP_TOOLS", None)
-    env.pop("GAS_MCP_READ_ONLY", None)
-    env.pop("GAS_MCP_PY_FIX", None)
+_CLI_LIST_TOOLS_CASES = [
+    (["--tool-tier", "core", "--list-tools"], "公開ツール数: 10 /", ["patch_function", "ws_do"], ["list_files", "py_fix"]),
+    (["--tool-tier", "core", "--read-only", "--list-tools"], "公開ツール数: 6 /", ["get_function", "ws_look"], ["patch_function", "ws_do"]),
+    (["--tool-tier", "extended", "--read-only", "--list-tools"], "公開ツール数: 21 /", ["diagnose", "list_files"], ["patch_code", "push_project"]),
+    (["--tools", "ws", "--read-only", "--list-tools"], "公開ツール数: 2 /", ["ws_look", "ws_find"], ["ws_do", "get_function"]),
+]
 
+
+@pytest.fixture(scope="module")
+def _cli_list_tools_outputs():
+    """クリーン環境の1サブプロセスで全 CLI パターンの --list-tools 出力をまとめて取得する"""
+    import json
+    env = dict(os.environ)
+    for k in ("GAS_MCP_ALL_TOOLS", "GAS_MCP_ONLY", "GAS_MCP_TOOL_TIER", "GAS_MCP_TOOLS", "GAS_MCP_READ_ONLY", "GAS_MCP_PY_FIX"):
+        env.pop(k, None)
+    cases_json = json.dumps([c[0] for c in _CLI_LIST_TOOLS_CASES])
+    script = (
+        "import json, os, sys\n"
+        "sys.stdout.reconfigure(encoding='utf-8')\n"
+        "import gas_mcp_server as s, gas_mcp_tiers as t\n"
+        "cases = json.loads(sys.argv[1])\n"
+        "out = []\n"
+        "for argv in cases:\n"
+        "    cfg = t.resolve_runtime_config(argv=argv, environ=os.environ)\n"
+        "    active = s.apply_runtime_config(cfg)\n"
+        "    out.append(t.format_tools_summary(active, s._INITIAL_TOOL_SNAPSHOT.keys(), cfg))\n"
+        "print(json.dumps(out, ensure_ascii=False))\n"
+    )
     proc = subprocess.run(
-        [sys.executable, str(ROOT / "gas_mcp_server.py"), *cli_args],
+        [sys.executable, "-c", script, cases_json],
+        cwd=str(ROOT),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -371,12 +381,21 @@ def test_cli_list_tools_subprocess(cli_args, expected_count_str, expected_presen
         timeout=20,
     )
     assert proc.returncode == 0, proc.stderr
-    assert expected_count_str in proc.stdout
-    for name in expected_present:
-        assert f"- {name} " in proc.stdout
-    for name in expected_absent:
-        assert f"- {name} " not in proc.stdout
+    return json.loads(proc.stdout)
 
+
+@pytest.mark.parametrize(
+    "case_idx,expected_count_str,expected_present,expected_absent",
+    [(i, c[1], c[2], c[3]) for i, c in enumerate(_CLI_LIST_TOOLS_CASES)],
+)
+def test_cli_list_tools_subprocess(_cli_list_tools_outputs, case_idx, expected_count_str, expected_present, expected_absent):
+    """CLI 引数指定で起動した --list-tools が期待通りの件数・ツール一覧を返すこと"""
+    stdout = _cli_list_tools_outputs[case_idx]
+    assert expected_count_str in stdout
+    for name in expected_present:
+        assert f"- {name} " in stdout
+    for name in expected_absent:
+        assert f"- {name} " not in stdout
 
 
 # ----------------------------------------------------------------

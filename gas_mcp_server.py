@@ -3627,7 +3627,7 @@ def _apply_line_edits_to_text(cur_text: str, maj_nl: str, item_list: list,
             continue
         expect_first = le.get("expect_first")
         if expect_first is not None and str(expect_first) != "":
-            exp_s = str(expect_first)
+            exp_s = str(expect_first).strip()
             if sl_i > len(lines):
                 nm = _format_near_miss(maj_nl.join(lines), exp_s, radius=5)
                 errs.append(
@@ -3964,7 +3964,7 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
     sync_msg = _sync_combo_if_needed(rel_paths)
     if sync_msg:
         out.append(sync_msg)
-    if any(p.suffix == ".py" for p in plan):
+    if any(p.suffix == ".py" and not p.name.startswith("test_") for p in plan):
         out.append(_reload())
 
     t = (test or "").strip()
@@ -4136,13 +4136,15 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
         return ast_cache[p]
 
     def _find_defs_in_file(rel: str, p: _P, target: str):
-        _, lines = _read_lines(p)
+        txt, lines = _read_lines(p)
         hits = []
+        cls_filter, fn_filter = (target.split(".", 1) if "." in target else (None, target))
+        if fn_filter not in txt:
+            return hits
         if p.suffix.lower() == ".py":
             tree = _parse_py(p)
             if tree is None:
                 return hits
-            cls_filter, fn_filter = (target.split(".", 1) if "." in target else (None, target))
             for node in tree.body:
                 if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
                     if cls_filter is None and node.name == fn_filter:
@@ -4177,30 +4179,45 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
         return hits
 
     sections = []
+    total_chars = 0
     for target in targets:
+        cur_max_lines = max_lines if total_chars < 9000 else min(max_lines, 30)
         tok_pat = _re.compile(rf"\b{_re.escape(target.split('.')[-1])}\b")
         def_blocks = []
-        def_line_set = set()
+        def_ranges = []
         for rel, p in src_files:
             for d_rel, s_l, e_l, kind in _find_defs_in_file(rel, p, target):
                 _, lines = _read_lines(p)
-                def_line_set.add((d_rel, s_l))
+                def_ranges.append((d_rel, s_l, e_l))
                 total_l = e_l - s_l + 1
-                shown_end = min(e_l, s_l + max_lines - 1)
+                shown_end = min(e_l, s_l + cur_max_lines - 1)
                 body = [f"L{n}: {lines[n - 1]}" for n in range(s_l, shown_end + 1)]
                 if shown_end < e_l:
                     body.append(f"... (続きは L{shown_end + 1}〜L{e_l} / 全 {total_l} 行)")
+                    if p.suffix.lower() == ".py":
+                        nested = []
+                        for n_ln in range(shown_end + 1, e_l + 1):
+                            m_nest = _re.match(r"^\s+(?:async\s+)?(def|class)\s+([A-Za-z_]\w*)", lines[n_ln - 1])
+                            if m_nest:
+                                nested.append(f"L{n_ln} {m_nest.group(1)} {m_nest.group(2)}")
+                        if nested:
+                            body.append("内部定義: " + ", ".join(nested[:12]) + (f" 他{len(nested) - 12}件" if len(nested) > 12 else ""))
                 def_blocks.append(f"### {d_rel}:L{s_l}-L{e_l} ({kind})\n" + "\n".join(body))
 
         callers = []
         for rel, p in src_files:
-            _, lines = _read_lines(p)
+            txt_c, lines = _read_lines(p)
+            if target.split(".")[-1] not in txt_c:
+                continue
+            rel_ranges = [(s_r, e_r) for r_r, s_r, e_r in def_ranges if r_r == rel]
             for idx, ln in enumerate(lines, 1):
-                if (rel, idx) in def_line_set:
+                if any(s_r <= idx <= e_r for s_r, e_r in rel_ranges):
+                    continue
+                stripped = ln.lstrip()
+                if stripped.startswith("#") or stripped.startswith("//"):
                     continue
                 if tok_pat.search(ln):
-                    callers.append(f"- {rel}:L{idx}: {ln.strip()[:140]}")
-
+                    callers.append(f"- {rel}:L{idx}: {stripped[:120]}")
         test_hits = []
         if include_tests:
             for rel, tp in test_files:
@@ -4234,16 +4251,22 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
         blk.append("\n\n".join(def_blocks) if def_blocks else "（定義なし）")
         blk.append(f"#### 2. 呼び出し元・参照箇所（{len(callers)} 件）")
         if callers:
-            blk.extend(callers[:50])
-            if len(callers) > 50:
-                blk.append(f"... 他 {len(callers) - 50} 件")
+            blk.extend(callers[:20])
+            if len(callers) > 20:
+                blk.append(f"... 他 {len(callers) - 20} 件")
         else:
             blk.append("（参照なし）")
         if include_tests:
             blk.append(f"#### 3. 関連テスト（{len(test_hits)} 件）")
-            blk.extend(test_hits[:40] if test_hits else ["（関連テストなし）"])
-        sections.append("\n".join(blk))
-
+            if test_hits:
+                blk.extend(test_hits[:20])
+                if len(test_hits) > 20:
+                    blk.append(f"... 他 {len(test_hits) - 20} 件")
+            else:
+                blk.append("（関連テストなし）")
+        sec_txt = "\n".join(blk)
+        total_chars += len(sec_txt)
+        sections.append(sec_txt)
     return "\n\n".join(sections)
 
 
@@ -4303,7 +4326,6 @@ def _py_fix_run_tests(args, label="試験"):
         "test_gas_turbo.py",
         "test_gas_ws_ask.py",
         "test_gas_ws_parity.py",
-        "test_gas_ws_browser.py",
     }
     args_l = list(args)
     explicit_workers = any(
@@ -4317,7 +4339,7 @@ def _py_fix_run_tests(args, label="試験"):
         and bool(args_l)
         and (
             has_k_filter
-            or (0 < len(file_targets) <= 2 and not any(fn in heavy_suites for fn in file_targets))
+            or (0 < len(file_targets) <= 3 and not any(fn in heavy_suites for fn in file_targets))
         )
     )
     if use_single_proc:

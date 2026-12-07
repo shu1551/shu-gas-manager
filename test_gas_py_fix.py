@@ -346,4 +346,47 @@ def test_py_inspect_definitions_callers_and_tests(tmp_path):
 
 
 
+def test_py_inspect_filters_noise_and_outlines_nested_defs(tmp_path):
+    """py_inspect がコメント行・自己定義内参照を除外し、長大関数の省略区間内 def 目次を付与すること"""
+    (tmp_path / "mod.py").write_text(
+        "\n".join([
+            "def big_fn():",
+            "    # big_fn 自身のコメント",
+            "    a = 1",
+            "    b = 2",
+            "    c = 3",
+            "    def _inner_helper():",
+            "        return big_fn",
+            "    return _inner_helper()",
+            "# big_fn の外部コメント",
+            "res = big_fn()",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    out = srv._py_inspect_core(targets=["big_fn"], include_tests=False, max_lines_per_hit=5, root=tmp_path)
+    assert "内部定義: L6 def _inner_helper" in out
+    assert "呼び出し元・参照箇所（1 件）" in out
+    assert "mod.py:L10: res = big_fn()" in out
+    assert "外部コメント" not in out
+
+
+def test_py_fix_skips_reload_for_test_only_edits_and_indented_expect_first(tmp_path, monkeypatch):
+    """テストファイルのみ修正時は不要な reload をスキップし、インデント付き expect_first も許容すること"""
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))
+    calls, rf, rt = _setup(tmp_path)
+    out = srv._py_fix_core(
+        [{"file": "test_mod_a.py", "old": "import mod_a", "new": "import mod_a  # edited"}],
+        test="none", root=tmp_path, reload_fn=rf, run_tests=rt,
+    )
+    assert out.startswith("[OK]"), out
+    assert calls["reload"] == 0
+
+    ok_ind = srv._py_fix_core(
+        line_edits=[{"file": "mod_a.py", "start_line": 2, "end_line": 2, "expect_first": "    return 1", "new_text": "    return 42"}],
+        test="none", root=tmp_path, reload_fn=rf, run_tests=rt,
+    )
+    assert ok_ind.startswith("[OK]"), ok_ind
+    assert calls["reload"] == 1
+
+
 
