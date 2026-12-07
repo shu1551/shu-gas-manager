@@ -1168,7 +1168,8 @@ def test_turbo_insert_dim_format_inheritance_regression():
 @pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
 def test_turbo_boss_and_fuzz_regressions():
     """魔境テスト＆ランダム・ファジングで発見した 2 件の恒久回帰テスト（行挿入後getFormulaの安全FB／clearFormatのnumberFormat保持）"""
-    # 1. 行挿入直後に既存数式セルの getFormula() を呼んだ場合は自動シフトズレを防ぐため FORMULA_RECALC で安全フォールバックすること
+    # 1. 行挿入直後に既存数式セルの getFormula() を呼んだ場合は自動シフト後の正確な数式を返し、
+    #    参照先が消える行削除（#REF! 発生）の場合は FORMULA_RECALC で安全フォールバックすること
     out_f = D.run_script_core({
         "src": (
             'function __ws_script__() {\n'
@@ -1179,7 +1180,18 @@ def test_turbo_boss_and_fuzz_regressions():
         ),
         "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": _sample_sheet(),
     })
-    assert out_f["kind"] == "fallback" and out_f["code"] == "FORMULA_RECALC"
+    assert out_f["kind"] == "done" and out_f["retText"] == "=SUM(B3:B3)"
+    out_f_del = D.run_script_core({
+        "src": (
+            'function __ws_script__() {\n'
+            '  var sh = SpreadsheetApp.getActiveSheet();\n'
+            '  sh.deleteRow(2);\n'
+            '  return sh.getRange("B2").getFormula();\n'
+            '}\n'
+        ),
+        "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": _sample_sheet(),
+    })
+    assert out_f_del["kind"] == "fallback" and out_f_del["code"] == "FORMULA_RECALC"
 
     # 2. clearFormat() は背景色・太字などを消しつつ numberFormat を保持すること（本物 GAS 準拠）
     out_cf = D.run_script_core({
@@ -2679,6 +2691,106 @@ def test_docs_turbo_look_replace_append_dryrun_and_undo(tmp_path, monkeypatch):
     posts.clear()
     r_md = runner.try_do(st, tgt, [{"shelf": "doc.append", "markdown": "## 新しい見出し\n- 項目1"}])
     assert r_md is None and len(posts) == 0
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_turbo_98_boost_formula_shift_same_val_merge_grid_expand_and_sort():
+    """98.8%ブースト: 行挿入後の数式シフト・同値結合・getRange上限自動拡張・行内数式/横結合ソートが完走すること"""
+    # 1. 行挿入後の数式シフト＆再評価（struct_shifted 解消）
+    job_shift = {
+        "src": (
+            'function __ws_script__() {\n'
+            '  var sh = SpreadsheetApp.getActiveSheet();\n'
+            '  sh.insertRowBefore(2);\n'
+            '  sh.getRange("B2").setValue(50);\n'
+            '  return sh.getRange("B4").getFormula() + "|" + sh.getRange("B4").getValue();\n'
+            '}\n'
+        ),
+        "name": "__ws_script__",
+        "ssId": "SS1",
+        "sheetName": "データ",
+        "selection": "",
+        "pre": _sample_sheet(),
+    }
+    out_sh = D.run_script_core(job_shift)
+    assert out_sh["kind"] == "done"
+    assert out_sh["retText"] == "=SUM(B3:B3)|100"
+
+    # 2. 同値セルの結合（2段見出し等: データ消失ゼロで完走＋Undo に復元付き）
+    pre_mv = _sample_sheet()
+    pre_mv["sheets"][0]["data"][0]["rowData"][0]["values"] = [
+        {"userEnteredValue": {"stringValue": "上期"}, "effectiveValue": {"stringValue": "上期"}, "formattedValue": "上期"},
+        {"userEnteredValue": {"stringValue": "上期"}, "effectiveValue": {"stringValue": "上期"}, "formattedValue": "上期"},
+    ]
+    job_mv = {
+        "src": 'function __ws_script__() { SpreadsheetApp.getActiveSheet().getRange("A1:B1").merge(); return "ok"; }',
+        "name": "__ws_script__",
+        "ssId": "SS1",
+        "sheetName": "データ",
+        "selection": "",
+        "pre": pre_mv,
+    }
+    out_mv = D.run_script_core(job_mv)
+    assert out_mv["kind"] == "done"
+    assert any("mergeCells" in r for r in out_mv["requests"])
+    assert any("unmergeCells" in u for u in out_mv["undo"])
+    assert any("updateCells" in u for u in out_mv["undo"])
+
+    # 3. getRange のグリッド上限自動拡張（appendDimension 自動前置）
+    pre_gr = _sample_sheet()
+    pre_gr["sheets"][0]["properties"]["gridProperties"]["rowCount"] = 10
+    job_gr = {
+        "src": 'function __ws_script__() { var sh=SpreadsheetApp.getActiveSheet(); sh.getRange("A15").setValue("拡張済"); return sh.getMaxRows() + ":" + sh.getRange("A15").getValue(); }',
+        "name": "__ws_script__",
+        "ssId": "SS1",
+        "sheetName": "データ",
+        "selection": "",
+        "pre": pre_gr,
+    }
+    out_gr = D.run_script_core(job_gr)
+    assert out_gr["kind"] == "done" and out_gr["retText"] == "15:拡張済"
+    assert any("appendDimension" in r for r in out_gr["requests"])
+
+    # 4. 行内相対数式＆横結合を含む範囲の並べ替え
+    pre_sr = _sample_sheet()
+    pre_sr["sheets"][0]["data"][0]["rowData"] = [
+        {"values": [
+            {"userEnteredValue": {"stringValue": "名"}, "effectiveValue": {"stringValue": "名"}},
+            {"userEnteredValue": {"stringValue": "値"}, "effectiveValue": {"stringValue": "値"}},
+            {"userEnteredValue": {"stringValue": "倍"}, "effectiveValue": {"stringValue": "倍"}},
+        ]},
+        {"values": [
+            {"userEnteredValue": {"stringValue": "B"}, "effectiveValue": {"stringValue": "B"}},
+            {"userEnteredValue": {"numberValue": 30}, "effectiveValue": {"numberValue": 30}},
+            {"userEnteredValue": {"formulaValue": "=B2*2"}, "effectiveValue": {"numberValue": 60}},
+        ]},
+        {"values": [
+            {"userEnteredValue": {"stringValue": "A"}, "effectiveValue": {"stringValue": "A"}},
+            {"userEnteredValue": {"numberValue": 10}, "effectiveValue": {"numberValue": 10}},
+            {"userEnteredValue": {"formulaValue": "=B3*2"}, "effectiveValue": {"numberValue": 20}},
+        ]},
+    ]
+    pre_sr["sheets"][0]["merges"] = [
+        {"sheetId": 101, "startRowIndex": 1, "endRowIndex": 2, "startColumnIndex": 3, "endColumnIndex": 5}
+    ]
+    job_sr = {
+        "src": (
+            'function __ws_script__() {\n'
+            '  var sh = SpreadsheetApp.getActiveSheet();\n'
+            '  sh.getRange("A2:E3").sort(2);\n'
+            '  return sh.getRange("A2").getValue() + "|" + sh.getRange("C2").getFormula() + "|" + sh.getRange("C2").getValue();\n'
+            '}\n'
+        ),
+        "name": "__ws_script__",
+        "ssId": "SS1",
+        "sheetName": "データ",
+        "selection": "",
+        "pre": pre_sr,
+    }
+    out_sr = D.run_script_core(job_sr)
+    assert out_sr["kind"] == "done"
+    assert out_sr["retText"] == "A|=B2*2|20"
+
 
 
 
