@@ -563,8 +563,13 @@ def diagnose_workbook(sheets_payload):
     sheet_names = {str(s.get("sheet") or "") for s in sheets_payload}
     findings = []
 
-    def add_f(sheet, tag, priority, text):
-        findings.append({"sheet": sheet, "tag": tag, "priority": priority, "text": text})
+    def add_f(sheet, tag, priority, text, fix=None):
+        item = {"sheet": sheet, "tag": tag, "priority": priority, "text": text}
+        if fix is None:
+            fix = infer_quick_fix(sheet, tag, text)
+        if fix:
+            item["fix"] = fix
+        findings.append(item)
 
     for sp in sheets_payload:
         sh = str(sp.get("sheet") or "")
@@ -705,7 +710,13 @@ def diagnose_workbook(sheets_payload):
             if len(raw_set) > len(norm_map):
                 ex = next((vs for vs in norm_map.values() if len(vs) > 1), set())
                 ex_s = " / ".join(f"「{x}」" for x in sorted(ex)[:2])
-                add_f(sh, "key_whitespace_split", 2, f"[{sh}] 「{c['name']}」列（{c['col']}列）に表記ゆれ・空白違いがあり、集計時に別グループに割れます（{ex_s}）")
+                add_f(
+                    sh,
+                    "key_whitespace_split",
+                    2,
+                    f"[{sh}] 「{c['name']}」列（{c['col']}列）に表記ゆれ・空白違いがあり、集計時に別グループに割れます（{ex_s}）",
+                    fix={"label": f"「{c['name']}」列の空白・表記ゆれを整理", "ops": [{"shelf": "trim", "sheet": sh, "col": c["name"]}], "safe": True},
+                )
 
         # --- 型5: ユニークキー重複で他列が違う行 ---
         for c in col_infos:
@@ -803,6 +814,11 @@ def diagnose_workbook(sheets_payload):
                             "cross_sheet_mismatch",
                             1,
                             f"[{sh}] {c['col']}{r}（{c['name']}）が 0 になっています: 「{k_val}」（{kc['col']}{r}）が「{ref_sh}」側の「{partial[0]}」等と表記がずれています{est_hint}",
+                            fix={
+                                "label": f"{kc['col']}{r}「{k_val}」を「{partial[0]}」に揃える",
+                                "ops": [{"shelf": "replace", "sheet": sh, "range": f"{kc['col']}{r}", "find": k_val, "with": partial[0], "whole": True}],
+                                "safe": True,
+                            },
                         )
                         break
 
@@ -894,6 +910,65 @@ def diagnose_workbook(sheets_payload):
 
     findings.sort(key=lambda x: x["priority"])
     return findings
+
+
+def infer_quick_fix(sheet, tag, text):
+    """健診の気づきテキストとタグから、1クリックで実行可能な修正 ops 処方箋を推論する。"""
+    sh = str(sheet or "")
+    s = str(text or "")
+    m_col = re.search(r"「([^」]{1,24})」列", s)
+    col_name = m_col.group(1) if m_col else ""
+
+    def _op(shelf, **kw):
+        o = {"shelf": shelf}
+        if sh:
+            o["sheet"] = sh
+        if col_name and "col" not in kw:
+            o["col"] = col_name
+        o.update(kw)
+        return o
+
+    if "全角数字" in s or "文字列の数値" in s:
+        return {"label": f"{col_name or '数値'}を半角数値に統一", "ops": [_op("number.fix")], "safe": True}
+    if "日付表記" in s or "和暦" in s:
+        return {"label": f"{col_name or '日付'}の表記を統一", "ops": [_op("date.fix")], "safe": True}
+    if "電話番号" in s:
+        return {"label": f"{col_name or '電話番号'}の書式を統一", "ops": [_op("phone.fix")], "safe": True}
+    if "前後の空白" in s:
+        return {"label": f"{col_name or '列'}の前後空白を除去", "ops": [_op("trim")], "safe": True}
+    if "空行" in s:
+        return {"label": "途中の空行を削除", "ops": [{"shelf": "blank.rows.delete", **({"sheet": sh} if sh else {})}], "safe": False}
+    if "重複行" in s:
+        return {"label": "重複セルをハイライト確認", "ops": [{"shelf": "cf.dup", **({"sheet": sh} if sh else {})}], "safe": True}
+    return None
+
+
+def extract_quick_fixes(findings, sheet=None, max_items=5):
+    """diagnose_workbook の結果から、実行可能な処方箋(fix)付き項目のみを重要度順に抽出する。"""
+    out = []
+    seen = set()
+    for f in (findings or []):
+        if not isinstance(f, dict) or not f.get("fix"):
+            continue
+        if sheet and f.get("sheet") != sheet:
+            continue
+        fx = f["fix"]
+        key = (f.get("sheet") or "", fx.get("label") or "")
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "sheet": f.get("sheet") or "",
+            "tag": f.get("tag") or "",
+            "priority": int(f.get("priority") or 9),
+            "text": f.get("text") or "",
+            "label": fx.get("label") or "",
+            "ops": list(fx.get("ops") or []),
+            "safe": bool(fx.get("safe", True)),
+        })
+        if len(out) >= max_items:
+            break
+    return out
 
 
 # ====================================================================

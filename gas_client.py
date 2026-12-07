@@ -7444,6 +7444,140 @@ class GasClient(GasClientDiagMixin, GasClientRecipesMixin, GasClientUiMixin):
             "markdown_report": f"=== 🐍 Python 関数安全置換: [{get_res['name']}] ===\nファイル: {p} (構文検査: 🟢 PASS)\n置換箇所: {occurrences}箇所\n```diff\n{diff_text}```"
         }
 
+    def manage_triggers(self, project: str, action: str = "list", func_name: str = "", spec: str = "") -> dict:
+        """GAS プロジェクトのトリガーを一覧・追加（重複防止付き）・削除・全消去する（一時ヘルパー注入→実行→自動除去）。"""
+        act = str(action or "list").strip().lower()
+        if act not in ("list", "add", "delete", "clear"):
+            raise ValueError(f"未対応のトリガー操作です: {action}（list / add / delete / clear）")
+        if act == "add":
+            if not func_name or not spec:
+                raise ValueError("add には関数名とスケジュール指定が必要です（例: triggers MyProj add myFunc every-1h）")
+            parse_trigger_spec(spec)
+        elif act == "delete" and not func_name:
+            raise ValueError("delete には対象関数名またはトリガーIDが必要です")
+
+        sid = self.resolve_script_id(project)
+        helper_js = build_trigger_helper_js(act, func_name=func_name, spec=spec)
+        tmp_name = "__gm_triggers_tmp"
+        orig = self.get_content(sid, use_cache=False)
+        orig_files = list(orig.get("files") or [])
+        injected = [f for f in orig_files if f.get("name") != tmp_name]
+        injected.append({"name": tmp_name, "type": "SERVER_JS", "source": helper_js})
+        self.update_content(sid, injected, backup_reason=None)
+        try:
+            res = self.run_function(sid, "__gm_triggers_op_", args=[], keep_runner=False, fast=False)
+            return res
+        finally:
+            try:
+                cur = self.get_content(sid, use_cache=False)
+                cleaned = [f for f in (cur.get("files") or []) if f.get("name") != tmp_name]
+                if len(cleaned) != len(cur.get("files") or []):
+                    self.update_content(sid, cleaned, backup_reason=None)
+            except Exception:
+                pass
+
+
+def parse_trigger_spec(spec: str) -> dict:
+    """トリガー指定文字列を構造化辞書へ変換する（不正時は ValueError）。
+
+    対応形式:
+      - every-1m / every-5m / every-10m / every-15m / every-30m
+      - every-1h / every-2h / every-4h / every-6h / every-8h / every-12h
+      - daily-0 〜 daily-23（毎日指定時）
+      - on-open / on-edit / on-change / on-form-submit
+    """
+    s = str(spec or "").strip().lower()
+    m_min = re.fullmatch(r"every-(\d+)m", s)
+    if m_min:
+        n = int(m_min.group(1))
+        if n not in (1, 5, 10, 15, 30):
+            raise ValueError(f"分間隔トリガーは 1, 5, 10, 15, 30 のみ対応です: {spec}")
+        return {"kind": "clock", "event_type": "CLOCK", "unit": "minutes", "value": n, "label": f"{n}分おき"}
+    m_hr = re.fullmatch(r"every-(\d+)h", s)
+    if m_hr:
+        n = int(m_hr.group(1))
+        if n not in (1, 2, 4, 6, 8, 12):
+            raise ValueError(f"時間間隔トリガーは 1, 2, 4, 6, 8, 12 のみ対応です: {spec}")
+        return {"kind": "clock", "event_type": "CLOCK", "unit": "hours", "value": n, "label": f"{n}時間おき"}
+    m_day = re.fullmatch(r"daily-(\d{1,2})", s)
+    if m_day:
+        h = int(m_day.group(1))
+        if not (0 <= h <= 23):
+            raise ValueError(f"毎日トリガーの時刻は 0〜23 で指定してください: {spec}")
+        return {"kind": "clock", "event_type": "CLOCK", "unit": "daily", "value": h, "label": f"毎日 {h:02d}時台"}
+    ev_map = {
+        "on-open": ("ON_OPEN", "onOpen", "スプレッドシート起動時"),
+        "on-edit": ("ON_EDIT", "onEdit", "スプレッドシート編集時"),
+        "on-change": ("ON_CHANGE", "onChange", "スプレッドシート変更時"),
+        "on-form-submit": ("ON_FORM_SUBMIT", "onFormSubmit", "フォーム送信時"),
+    }
+    if s in ev_map:
+        et, method, lbl = ev_map[s]
+        return {"kind": "spreadsheet", "event_type": et, "method": method, "label": lbl}
+    raise ValueError(f"未対応のトリガー指定です: {spec}（例: every-10m, every-1h, daily-9, on-open, on-edit, on-form-submit）")
+
+
+def build_trigger_helper_js(action: str, func_name: str = "", spec: str = "") -> str:
+    """GAS 側でトリガーを安全に一覧・追加（重複防止）・削除する一時ヘルパーコードを生成する。"""
+    act = str(action or "list").strip().lower()
+    fn_lit = json.dumps(str(func_name or ""))
+    if act == "list":
+        return (
+            "function __gm_triggers_op_() {\n"
+            "  var ts = ScriptApp.getProjectTriggers();\n"
+            "  return ts.map(function (t) {\n"
+            "    return { id: t.getUniqueId(), handler: t.getHandlerFunction(), eventType: String(t.getEventType()), source: String(t.getTriggerSource()) };\n"
+            "  });\n"
+            "}\n"
+        )
+    if act == "delete":
+        return (
+            "function __gm_triggers_op_() {\n"
+            f"  var target = {fn_lit};\n"
+            "  var ts = ScriptApp.getProjectTriggers(), removed = [];\n"
+            "  for (var i = 0; i < ts.length; i++) {\n"
+            "    var t = ts[i];\n"
+            "    if (t.getHandlerFunction() === target || t.getUniqueId() === target) {\n"
+            "      removed.push({ id: t.getUniqueId(), handler: t.getHandlerFunction(), eventType: String(t.getEventType()) });\n"
+            "      ScriptApp.deleteTrigger(t);\n"
+            "    }\n"
+            "  }\n"
+            "  return { removed: removed, count: removed.length };\n"
+            "}\n"
+        )
+    if act == "clear":
+        return (
+            "function __gm_triggers_op_() {\n"
+            "  var ts = ScriptApp.getProjectTriggers(), n = ts.length;\n"
+            "  for (var i = 0; i < ts.length; i++) ScriptApp.deleteTrigger(ts[i]);\n"
+            "  return { cleared: n };\n"
+            "}\n"
+        )
+    sp = parse_trigger_spec(spec)
+    ev_lit = json.dumps(sp["event_type"])
+    if sp["kind"] == "clock":
+        if sp["unit"] == "minutes":
+            create_stmt = f"ScriptApp.newTrigger(fn).timeBased().everyMinutes({sp['value']}).create()"
+        elif sp["unit"] == "hours":
+            create_stmt = f"ScriptApp.newTrigger(fn).timeBased().everyHours({sp['value']}).create()"
+        else:
+            create_stmt = f"ScriptApp.newTrigger(fn).timeBased().everyDays(1).atHour({sp['value']}).create()"
+    else:
+        create_stmt = f"ScriptApp.newTrigger(fn).forSpreadsheet(SpreadsheetApp.getActive()).{sp['method']}().create()"
+    return (
+        "function __gm_triggers_op_() {\n"
+        f"  var fn = {fn_lit}, wantEv = {ev_lit};\n"
+        "  var ts = ScriptApp.getProjectTriggers();\n"
+        "  for (var i = 0; i < ts.length; i++) {\n"
+        "    if (ts[i].getHandlerFunction() === fn && String(ts[i].getEventType()) === wantEv) {\n"
+        "      return { created: false, duplicate: true, id: ts[i].getUniqueId(), handler: fn, eventType: wantEv };\n"
+        "    }\n"
+        "  }\n"
+        f"  var created = {create_stmt};\n"
+        "  return { created: true, duplicate: false, id: created.getUniqueId(), handler: fn, eventType: String(created.getEventType()) };\n"
+        "}\n"
+    )
+
 # ローカル拡張（Qクイック専用機能等）が存在する場合はメソッドをアタッチ
 try:
     import gas_local_extras

@@ -1754,8 +1754,10 @@
         WrapStrategy: mkEnum("WrapStrategy", ["WRAP", "OVERFLOW", "CLIP"]),
         Direction: mkEnum("Direction", ["UP", "DOWN", "PREVIOUS", "NEXT"]),
         Dimension: mkEnum("Dimension", ["COLUMNS", "ROWS"]),
-        BorderStyle: mkEnum("BorderStyle", ["DOTTED", "DASHED", "SOLID", "SOLID_MEDIUM", "SOLID_THICK", "DOUBLE"])
+        BorderStyle: mkEnum("BorderStyle", ["DOTTED", "DASHED", "SOLID", "SOLID_MEDIUM", "SOLID_THICK", "DOUBLE"]),
+        CopyPasteType: mkEnum("CopyPasteType", ["PASTE_NORMAL", "PASTE_NO_BORDERS", "PASTE_FORMAT", "PASTE_FORMULA", "PASTE_DATA_VALIDATION", "PASTE_VALUES", "PASTE_CONDITIONAL_FORMATTING", "PASTE_COLUMN_WIDTHS"])
       };
+      var rangeMeta = new WeakMap();
 
       // ---- 範囲 ----
       function parseA1(S, s) {
@@ -1918,8 +1920,11 @@
           mergeVertically: function () { writeMerge(S, rc, "MERGE_COLUMNS"); return R; },
           breakApart: function () { writeUnmerge(S, rc); return R; },
           sort: function (spec) { writeSort(S, rc, spec); return R; },
-          createFilter: function () { return writeCreateFilter(S, rc); }
+          createFilter: function () { return writeCreateFilter(S, rc); },
+          createTextFinder: function (findText) { return makeTextFinder([S], rc, findText); },
+          copyTo: function (dest, opt1, opt2) { writeCopyTo(S, rc, dest, opt1, opt2); }
         });
+        rangeMeta.set(R, { S: S, rc: rc });
         return R;
       }
       function rangeList(ranges) {
@@ -2033,8 +2038,26 @@
           appendRow: function (arr) {
             load(S);
             if (!Array.isArray(arr) || !arr.length) fail("appendRow の指定");
+            if (S.partial) fail("大きいシートでの appendRow", "LARGE_SHEET_BOUND", "appendRow");
             var r0 = lastOf(S).r;
-            if (r0 >= S.rowCount || arr.length > S.colCount) fail("行・列が足りない appendRow");
+            if (r0 >= S.rowCount) {
+              var addR = r0 - S.rowCount + 1;
+              var oldRC = S.rowCount;
+              reqs.push({ appendDimension: { sheetId: S.id, dimension: "ROWS", length: addR } });
+              undos.push({ deleteDimension: { range: { sheetId: S.id, dimension: "ROWS", startIndex: oldRC, endIndex: oldRC + addR } } });
+              for (var ar = 0; ar < addR; ar++) { S.rowPx.push(21); S.rowHidden.push(false); }
+              S.rowCount += addR;
+              dimChangeCount += addR;
+            }
+            if (arr.length > S.colCount) {
+              var addC = arr.length - S.colCount;
+              var oldCC = S.colCount;
+              reqs.push({ appendDimension: { sheetId: S.id, dimension: "COLUMNS", length: addC } });
+              undos.push({ deleteDimension: { range: { sheetId: S.id, dimension: "COLUMNS", startIndex: oldCC, endIndex: oldCC + addC } } });
+              for (var ac = 0; ac < addC; ac++) { S.colPx.push(100); S.colHidden.push(false); }
+              S.colCount += addC;
+              dimChangeCount += addC;
+            }
             writeValues(S, { r1: r0, c1: 0, r2: r0, c2: arr.length - 1 }, [arr]);
             return me;
           },
@@ -2055,7 +2078,8 @@
           deleteRows: function (pos, n) { writeDeleteDim(S, "ROWS", pos - 1, n); },
           deleteColumn: function (pos) { writeDeleteDim(S, "COLUMNS", pos - 1, 1); },
           deleteColumns: function (pos, n) { writeDeleteDim(S, "COLUMNS", pos - 1, n); },
-          getFilter: function () { load(S); return S.basicFilter ? filterObj(S) : null; }
+          getFilter: function () { load(S); return S.basicFilter ? filterObj(S) : null; },
+          createTextFinder: function (findText) { return makeTextFinder([S], null, findText); }
         });
         S.obj = me;
         return me;
@@ -2136,11 +2160,41 @@
         });
         S.flags = nextF;
       }
-      function guardStructOp(S, what) {
+      function shiftMerges(S, dim, start0, delta) {
+        if (!S.merges || !S.merges.length) return;
+        S.merges.forEach(function (m) {
+          if (dim === "ROWS") {
+            if (m.r1 >= start0) { m.r1 += delta; m.r2 += delta; }
+          } else {
+            if (m.c1 >= start0) { m.c1 += delta; m.c2 += delta; }
+          }
+        });
+        rebuildMergeAt(S);
+      }
+      function guardStructOp(S, what, dim, start0, count, isDelete, inheritFromBefore) {
         load(S);
         if (S.partial) fail("大きいシートでの" + what, "LARGE_SHEET_BOUND", what);
-        if (S.merges && S.merges.length) fail("結合のあるシートでの" + what);
-        if (S.basicFilter) fail("フィルタのあるシートでの" + what);
+        if (S.merges && S.merges.length) {
+          var hitMerge = S.merges.some(function (m) {
+            var a1 = dim === "ROWS" ? m.r1 : m.c1;
+            var a2 = dim === "ROWS" ? m.r2 : m.c2;
+            if (isDelete) return a1 <= start0 + count - 1 && a2 >= start0;
+            // 挿入位置が結合セルの内部を分断、または inheritFromBefore で複数行/列結合の直後に干渉する場合は安全側でフォールバック
+            if (a1 < start0 && start0 <= a2) return true;
+            if (inheritFromBefore && a2 === start0 - 1 && a2 > a1) return true;
+            return false;
+          });
+          if (hitMerge) fail("結合のあるシートでの" + what);
+        }
+        if (S.basicFilter) {
+          var fr = S.basicFilter.range;
+          var outside = false;
+          if (fr) {
+            var endIdx = dim === "ROWS" ? fr.endRowIndex : fr.endColumnIndex;
+            if (typeof endIdx === "number" && start0 >= endIdx) outside = true;
+          }
+          if (!outside) fail("フィルタのあるシートでの" + what);
+        }
       }
       function cloneFormatOnlyCell(srcCell) {
         if (!srcCell) return {};
@@ -2150,10 +2204,10 @@
         return out;
       }
       function writeInsertDim(S, dim, start0, count, inheritFromBefore) {
-        guardStructOp(S, dim === "ROWS" ? "行挿入" : "列挿入");
+        var inherit = !!inheritFromBefore && start0 > 0;
+        guardStructOp(S, dim === "ROWS" ? "行挿入" : "列挿入", dim, start0, count, false, inherit);
         var max = dim === "ROWS" ? S.rowCount : S.colCount;
         if (!isInt(start0) || !isInt(count) || start0 < 0 || count < 1 || start0 > max) fail("挿入の指定");
-        var inherit = !!inheritFromBefore && start0 > 0;
         var rg = { sheetId: S.id, dimension: dim, startIndex: start0, endIndex: start0 + count };
         reqs.push({ insertDimension: { range: rg, inheritFromBefore: inherit } });
         undos.push({ deleteDimension: { range: clone(rg) } });
@@ -2191,6 +2245,7 @@
           if (start0 < S.frozenCols) S.frozenCols += count;
         }
         shiftFlags(S, dim, start0, count);
+        shiftMerges(S, dim, start0, count);
         S.structShifted = true;
         valuesDirty = true;
         dimChangeCount += count;
@@ -2200,7 +2255,7 @@
       function writeDeleteDim(S, dim, start0, count) {
         usedDeleteOp = true;
         if (job.guardDelete) fail("承認なしの行列削除", "GUARD_DELETE", dim === "ROWS" ? "deleteRow" : "deleteColumn");
-        guardStructOp(S, dim === "ROWS" ? "行削除" : "列削除");
+        guardStructOp(S, dim === "ROWS" ? "行削除" : "列削除", dim, start0, count, true, false);
         var max = dim === "ROWS" ? S.rowCount : S.colCount;
         if (!isInt(start0) || !isInt(count) || start0 < 0 || count < 1 || start0 + count > max) fail("削除の指定");
         if (count >= max) fail("全行・全列の削除");
@@ -2293,11 +2348,217 @@
           if (start0 < S.frozenCols) S.frozenCols = Math.max(start0, S.frozenCols - count);
         }
         shiftFlags(S, dim, start0, -count);
+        shiftMerges(S, dim, start0, -count);
         S.structShifted = true;
         valuesDirty = true;
         dimChangeCount += count;
         changed.push((S.name === activeName ? "" : S.name + "!") + (dim === "ROWS" ? (start0 + 1) + "行目から" + count + "行削除" : colName(start0) + "列目から" + count + "列削除"));
         touched[S.name] = true;
+      }
+      function writeCopyTo(srcS, srcRc, destRange, opt1, opt2) {
+        var meta = destRange && rangeMeta.get(destRange);
+        if (!meta) fail("copyTo のコピー先");
+        var dstS = meta.S, dstRc0 = meta.rc;
+        load(srcS); load(dstS);
+        var mode = "NORMAL";
+        if (opt2 === true) fail("転置つき copyTo");
+        if (opt1 !== undefined && opt1 !== null) {
+          if (typeof opt1 === "object" && !opt1.name) {
+            var co = !!opt1.contentsOnly, fo = !!opt1.formatOnly;
+            if (co && fo) fail("copyTo のオプション指定");
+            mode = co ? "VALUES" : (fo ? "FORMAT" : "NORMAL");
+          } else {
+            var pn = typeof opt1 === "string" ? opt1 : (opt1 && typeof opt1.name === "function" ? opt1.name() : String(opt1));
+            if (pn === "PASTE_VALUES") mode = "VALUES";
+            else if (pn === "PASTE_FORMAT") mode = "FORMAT";
+            else if (pn === "PASTE_NORMAL") mode = "NORMAL";
+            else fail("未対応の copyTo: " + pn);
+          }
+        }
+        var nr = srcRc.r2 - srcRc.r1 + 1, nc = srcRc.c2 - srcRc.c1 + 1;
+        var dnr = dstRc0.r2 - dstRc0.r1 + 1, dnc = dstRc0.c2 - dstRc0.c1 + 1;
+        var dstRc;
+        if (dnr === 1 && dnc === 1) {
+          dstRc = { r1: dstRc0.r1, c1: dstRc0.c1, r2: dstRc0.r1 + nr - 1, c2: dstRc0.c1 + nc - 1 };
+        } else if (dnr === nr && dnc === nc) {
+          dstRc = { r1: dstRc0.r1, c1: dstRc0.c1, r2: dstRc0.r2, c2: dstRc0.c2 };
+        } else {
+          fail("copyTo の範囲サイズ不一致");
+        }
+        if (!inGridRc(dstS, dstRc)) fail("copyTo 先がシートの範囲外");
+        if (dstS.partial && dstS.bounds && (dstRc.r1 < dstS.bounds.r1 || dstRc.c1 < dstS.bounds.c1 || dstRc.r2 > dstS.bounds.r2 || dstRc.c2 > dstS.bounds.c2)) {
+          fail("大きいシートで読んだ範囲の外に触るマクロ");
+        }
+        if (mergeHits(srcS, srcRc).length || mergeHits(dstS, dstRc).length) fail("結合を含む範囲の copyTo");
+        if (mode === "NORMAL") {
+          for (var fr = srcRc.r1; fr <= srcRc.r2; fr++) {
+            for (var fc = srcRc.c1; fc <= srcRc.c2; fc++) {
+              if (isFormula(cellAt(srcS, fr, fc))) fail("数式を含む範囲の copyTo");
+            }
+          }
+        }
+        var copyVals = null, copyFmts = null;
+        if (mode === "VALUES" || mode === "NORMAL") {
+          copyVals = [];
+          for (var vr = srcRc.r1; vr <= srcRc.r2; vr++) {
+            var vrow = [];
+            for (var vc = srcRc.c1; vc <= srcRc.c2; vc++) vrow.push(gValue(srcS, vr, vc));
+            copyVals.push(vrow);
+          }
+        }
+        if (mode === "FORMAT" || mode === "NORMAL") {
+          noRuns(srcS, srcRc);
+          noRuns(dstS, dstRc);
+          copyFmts = [];
+          for (var mr = srcRc.r1; mr <= srcRc.r2; mr++) {
+            var mrow = [];
+            for (var mc = srcRc.c1; mc <= srcRc.c2; mc++) {
+              var sc = cellAt(srcS, mr, mc);
+              mrow.push(sc && sc.userEnteredFormat ? { userEnteredFormat: clone(sc.userEnteredFormat) } : {});
+            }
+            copyFmts.push(mrow);
+          }
+        }
+        if (copyVals) writeValues(dstS, dstRc, copyVals);
+        if (copyFmts) {
+          record(dstS, dstRc, ["userEnteredFormat"], null, copyFmts, function (cell, r, c) {
+            var p = copyFmts[r - dstRc.r1][c - dstRc.c1];
+            if (p && p.userEnteredFormat && p.userEnteredFormat.numberFormat) {
+              setPath(cell, "effectiveFormat.numberFormat", clone(p.userEnteredFormat.numberFormat));
+            }
+          });
+        }
+      }
+      function makeTextFinder(scopeSheets, scopeRc, findText) {
+        var needle = findText === undefined || findText === null ? "" : String(findText);
+        if (!needle) fail("空文字の TextFinder");
+        var opt = { matchCase: false, matchEntireCell: false, useRegex: false, matchFormula: false, ignoreDiacritics: false, start: null };
+        var curMatch = null;
+        var escRe = function (s) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); };
+        var buildRegex = function () {
+          if (opt.ignoreDiacritics) fail("ignoreDiacritics 付き TextFinder");
+          var pat = opt.useRegex ? needle : escRe(needle);
+          if (opt.matchEntireCell) pat = "^(?:" + pat + ")$";
+          var flags = (opt.matchCase ? "" : "i") + (opt.matchEntireCell ? "" : "g");
+          try { return new RegExp(pat, flags); } catch (e) { fail("TextFinder の正規表現"); }
+        };
+        var readCellStr = function (S, r, c) {
+          if (opt.matchFormula) {
+            var fm = gFormula(S, r, c);
+            if (fm) return fm;
+          }
+          return gDisplay(S, r, c);
+        };
+        var scan = function () {
+          var re = buildRegex();
+          var hits = [];
+          for (var si = 0; si < scopeSheets.length; si++) {
+            var S = scopeSheets[si];
+            load(S);
+            var r1, c1, r2, c2;
+            if (scopeRc) {
+              r1 = scopeRc.r1; c1 = scopeRc.c1; r2 = scopeRc.r2; c2 = scopeRc.c2;
+            } else {
+              var l = lastOf(S);
+              if (!l.r || !l.c) continue;
+              r1 = 0; c1 = 0; r2 = l.r - 1; c2 = l.c - 1;
+            }
+            for (var r = r1; r <= r2; r++) {
+              for (var c = c1; c <= c2; c++) {
+                var ce = cellAt(S, r, c);
+                if (!hasContent(ce)) continue;
+                var txt = readCellStr(S, r, c);
+                re.lastIndex = 0;
+                if (re.test(txt)) hits.push({ S: S, r: r, c: c, si: si });
+              }
+            }
+          }
+          return hits;
+        };
+        var cmpPos = function (a, b) {
+          if (a.si !== b.si) return a.si - b.si;
+          if (a.r !== b.r) return a.r - b.r;
+          return a.c - b.c;
+        };
+        var replaceOne = function (hit, rep) {
+          var ce = cellAt(hit.S, hit.r, hit.c);
+          if (!opt.matchFormula && isFormula(ce)) fail("数式セルへの TextFinder 置換");
+          var txt = readCellStr(hit.S, hit.r, hit.c);
+          var re = buildRegex();
+          var next = txt.replace(re, String(rep === undefined || rep === null ? "" : rep));
+          if (next === txt) return 0;
+          writeValues(hit.S, { r1: hit.r, c1: hit.c, r2: hit.r, c2: hit.c }, [[next]]);
+          return 1;
+        };
+        var tf;
+        tf = wrap("TextFinder", {
+          toString: function () { return "TextFinder"; },
+          matchCase: function (b) { opt.matchCase = !!b; return tf; },
+          matchEntireCell: function (b) { opt.matchEntireCell = !!b; return tf; },
+          useRegularExpression: function (b) { opt.useRegex = !!b; return tf; },
+          matchFormulaText: function (b) { opt.matchFormula = !!b; return tf; },
+          ignoreDiacritics: function (b) { opt.ignoreDiacritics = !!b; return tf; },
+          startFrom: function (rg) {
+            var m = rg && rangeMeta.get(rg);
+            if (!m) fail("startFrom の範囲");
+            var idx = scopeSheets.indexOf(m.S);
+            if (idx < 0) fail("startFrom のシート");
+            opt.start = { si: idx, r: m.rc.r1, c: m.rc.c1 };
+            curMatch = null;
+            return tf;
+          },
+          findAll: function () {
+            return scan().map(function (h) { return range(h.S, h.r, h.c, h.r, h.c); });
+          },
+          findNext: function () {
+            var hits = scan();
+            if (!hits.length) { curMatch = null; return null; }
+            var anchor = curMatch || opt.start;
+            var picked = null;
+            if (!anchor) {
+              picked = hits[0];
+            } else {
+              for (var i = 0; i < hits.length; i++) {
+                if (cmpPos(hits[i], anchor) > 0) { picked = hits[i]; break; }
+              }
+              if (!picked) picked = hits[0];
+            }
+            curMatch = picked;
+            return range(picked.S, picked.r, picked.c, picked.r, picked.c);
+          },
+          findPrevious: function () {
+            var hits = scan();
+            if (!hits.length) { curMatch = null; return null; }
+            var anchor = curMatch || opt.start;
+            var picked = null;
+            if (!anchor) {
+              picked = hits[hits.length - 1];
+            } else {
+              for (var i = hits.length - 1; i >= 0; i--) {
+                if (cmpPos(hits[i], anchor) < 0) { picked = hits[i]; break; }
+              }
+              if (!picked) picked = hits[hits.length - 1];
+            }
+            curMatch = picked;
+            return range(picked.S, picked.r, picked.c, picked.r, picked.c);
+          },
+          getCurrentMatch: function () {
+            return curMatch ? range(curMatch.S, curMatch.r, curMatch.c, curMatch.r, curMatch.c) : null;
+          },
+          replaceAllWith: function (rep) {
+            var hits = scan(), cnt = 0;
+            for (var i = 0; i < hits.length; i++) cnt += replaceOne(hits[i], rep);
+            return cnt;
+          },
+          replaceWith: function (rep) {
+            if (!curMatch) {
+              var nxt = tf.findNext();
+              if (!nxt) return 0;
+            }
+            return replaceOne(curMatch, rep);
+          }
+        });
+        return tf;
       }
       function parseSortSpecs(rc, specObj) {
         var list = Array.isArray(specObj) ? specObj : [specObj];
@@ -2483,7 +2744,11 @@
           }
           fail("ほかのシート: getSheets", "OTHER_SHEET", "Spreadsheet.getSheets");
         },
-        toast: function (m) { toasts.push(String(m || "")); }
+        toast: function (m) { toasts.push(String(m || "")); },
+        createTextFinder: function (findText) {
+          var shList = ss.getSheets().map(function (sh) { return sh.getName() === active.name ? active : model(sh.getName()); });
+          return makeTextFinder(shList, null, findText);
+        }
       });
       var app = wrap("SpreadsheetApp", {
         toString: function () { return "SpreadsheetApp"; },
@@ -2501,7 +2766,7 @@
             toast: function (m) { toasts.push(String(m || "")); }
           });
         },
-        ColorType: ENUM.ColorType, WrapStrategy: ENUM.WrapStrategy, Direction: ENUM.Direction, Dimension: ENUM.Dimension, BorderStyle: ENUM.BorderStyle
+        ColorType: ENUM.ColorType, WrapStrategy: ENUM.WrapStrategy, Direction: ENUM.Direction, Dimension: ENUM.Dimension, BorderStyle: ENUM.BorderStyle, CopyPasteType: ENUM.CopyPasteType
       });
 
       // ---- マクロの元を組み立てて走らせる（GAS の道と同じく全文を new Function で包む） ----

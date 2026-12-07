@@ -3328,6 +3328,10 @@ def _plan_py(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_s
     for _c in raw_cl:
         if len(raw_cl) > 1 and re.fullmatch(APPROVAL_ONLY_RE, nfkc(_c).strip()):
             continue     # 「上書きしてOKです」のような承認だけの節は手にしない（承認は道具が頼みの文から読む・12/3）
+        # 「顧客の表で、」「受注シートで、」のようなシート指定だけの前置き節は、直後の節と1つにまとめる
+        if cl and re.fullmatch(r"[^\s、。]{1,16}?(?:の?表|の?シート)(?:で|では)", nfkc(cl[-1]).strip()):
+            cl[-1] = cl[-1] + " " + _c
+            continue
         # 「〜が合っているか見て、違っていたら直して」の前半確認節は次の節と1つにまとめる
         if cl and re.search(r"(?:合って|正しい|問題ない|おかしく|ずれて).*?(?:見て|確かめて|確認して|チェックして)$", cl[-1]) and re.search(r"^(?:違っ|ずれて|おかしかっ|間違っ|合ってい?なかっ)", _c):
             cl[-1] = cl[-1] + " " + _c
@@ -3709,6 +3713,10 @@ def _plan_py(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_s
                 _ensure_boost("clear.values")
             elif re.search(r"提出前.*チェック|表を?チェック|エラーが?ないか|問題が?ないか|壊れていないか", c) and not re.search(r"ボックス|box", c, re.IGNORECASE) and "audit.check" in finder.cat.by_name:
                 _ensure_boost("audit.check")
+            elif re.search(r"(?:空欄|空白|未入力|未定|期限切れ|超過|未満|以上|以下)の?行.*(?:印を?付|色を?付|ハイライト|目立|塗り|塗っ)", c) and not re.search(r"条件付き書式|ルール", c) and "rows.highlight" in finder.cat.by_name:
+                _ensure_boost("rows.highlight")
+            elif re.search(r"(?:[2-4二三四多]段見出し|親見出し).*結合|2段見出し|二段見出し|多段見出し", c) and not re.search(r"解除|外|消|ばらし|分解", c) and "header.merge" in finder.cat.by_name:
+                _ensure_boost("header.merge")
             elif has_calc_diff_cue:
                 _ensure_boost("calc.diff")
             elif has_calc_cue:

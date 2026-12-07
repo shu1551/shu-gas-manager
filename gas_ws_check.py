@@ -286,6 +286,181 @@ def suggest_misses(limit=15, misses_path=None):
     return out
 
 
+def _is_portable_ops(ops):
+    """特定シートのセル番地・列名・固有値に依存せず、定型フレーズ(combo_phrases.json)として安全に汎用登録できる ops か判定する。"""
+    if not isinstance(ops, list) or not ops:
+        return False
+    deny_shelves = {"api", "script", "rows.delete", "cols.delete", "filter.delete", "sheet.delete", "drive.trash", "write"}
+    volatile_keys = {"cells", "range", "sheet", "at", "into", "col", "cols", "rows", "items", "find", "with", "expr", "name", "to", "value", "equals", "values", "ok"}
+    for o in ops:
+        if not isinstance(o, dict):
+            return False
+        sh = str(o.get("shelf") or "").strip()
+        if not sh or sh in deny_shelves:
+            return False
+        for k in o:
+            if k == "shelf":
+                continue
+            if k in volatile_keys:
+                return False
+    return True
+
+
+def grow_from_logs(limit=15, apply_phrases=False, ask_misses_path=None, api_uses_path=None, phrases_path=None):
+    """外れログ(.ws_ask_misses.tsv)のAI正解ペアを現行プランナーで再評価し、未解決の育成候補と即登録フレーズを抽出する。"""
+    import json
+    import gas_ws_ask
+
+    base_dir = Path(__file__).resolve().parent
+    amp = Path(ask_misses_path) if ask_misses_path else gas_ws_ask.ASK_MISSES_FILE
+    aup = Path(api_uses_path) if api_uses_path else (base_dir / ".ws_api_uses.tsv")
+    pp = Path(phrases_path) if phrases_path else (base_dir / "combo_phrases.json")
+
+    cat = gas_ws_catalog.load()
+    finder = gas_ws_find.Finder(cat)
+    sample_table = {
+        "header_row": 2,
+        "data": "3-10",
+        "last_col": "F",
+        "columns": [
+            {"col": "A", "name": "No"},
+            {"col": "B", "name": "部署"},
+            {"col": "C", "name": "氏名"},
+            {"col": "D", "name": "単価", "number": True},
+            {"col": "E", "name": "数量", "number": True},
+            {"col": "F", "name": "金額", "number": True},
+        ],
+    }
+
+    ai_pairs = {}
+    total_ai_rows = 0
+    if amp.exists():
+        for ln in amp.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.strip():
+                continue
+            cols = ln.split("\t")
+            if len(cols) < 6 or cols[3].strip() != "AIで通った":
+                continue
+            ask_s = cols[2].strip()
+            ops_raw = cols[5].strip()
+            if not ask_s or not ops_raw:
+                continue
+            try:
+                ops_obj = json.loads(ops_raw)
+            except Exception:
+                continue
+            if not isinstance(ops_obj, list) or not ops_obj:
+                continue
+            total_ai_rows += 1
+            ent = ai_pairs.get(ask_s)
+            if ent is None:
+                ai_pairs[ask_s] = {"ask": ask_s, "ops": ops_obj, "count": 1}
+            else:
+                ent["count"] += 1
+                ent["ops"] = ops_obj
+
+    already_solved = 0
+    portable = []
+    rule_candidates = []
+    for ask_s, ent in sorted(ai_pairs.items(), key=lambda kv: (-kv[1]["count"], kv[0])):
+        plan = gas_ws_ask.plan(ask_s, finder, table=sample_table)
+        if plan.fire:
+            already_solved += 1
+            continue
+        item = {
+            "ask": ask_s,
+            "count": ent["count"],
+            "ops": ent["ops"],
+            "shelves": [str(o.get("shelf") or "") for o in ent["ops"] if isinstance(o, dict)],
+            "reasons": list(plan.reasons[:2]),
+        }
+        if _is_portable_ops(ent["ops"]):
+            portable.append(item)
+        else:
+            rule_candidates.append(item)
+
+    applied = []
+    if apply_phrases and portable:
+        cur_phrases = {}
+        if pp.exists():
+            try:
+                loaded = json.loads(pp.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cur_phrases = loaded
+            except Exception:
+                cur_phrases = {}
+        for item in portable[:limit]:
+            key = item["ask"]
+            if key not in cur_phrases:
+                cur_phrases[key] = item["ops"]
+                applied.append(key)
+        if applied:
+            pp.write_text(json.dumps(cur_phrases, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+    api_top = []
+    if aup.exists():
+        acounts = {}
+        asamples = {}
+        for ln in aup.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.strip():
+                continue
+            cols = ln.split("\t")
+            rk = cols[1].strip() if len(cols) > 1 else ""
+            if not rk:
+                continue
+            acounts[rk] = acounts.get(rk, 0) + 1
+            if len(cols) > 2 and cols[2].strip():
+                asamples.setdefault(rk, cols[2].strip())
+        for rk, cnt in sorted(acounts.items(), key=lambda x: (-x[1], x[0]))[:limit]:
+            api_top.append({"type": rk, "count": cnt, "sample": asamples.get(rk, "")})
+
+    return {
+        "total_ai_rows": total_ai_rows,
+        "unique_ai_asks": len(ai_pairs),
+        "already_solved": already_solved,
+        "portable": portable[:limit],
+        "portable_total": len(portable),
+        "rule_candidates": rule_candidates[:limit],
+        "rule_total": len(rule_candidates),
+        "applied": applied,
+        "api_top": api_top,
+    }
+
+
+def format_grow_report(res, limit=15):
+    """grow_from_logs の結果を人間・AI が見やすい育成レポートへ整形する。"""
+    import json
+
+    lines = ["=== Workspace 棚当て自己育成レポート (ws-grow) ==="]
+    lines.append(
+        f"AI正解ログ: {res['total_ai_rows']} 件（ユニーク {res['unique_ai_asks']} 件）"
+        f" ／ 現行プランナーで解決済み: {res['already_solved']} 件"
+        f" ／ 未解決: {res['portable_total'] + res['rule_total']} 件"
+        f"（即登録候補 {res['portable_total']} 件・ルール育成候補 {res['rule_total']} 件）"
+    )
+    if res.get("applied"):
+        lines.append(f"[適用済み] combo_phrases.json に {len(res['applied'])} 件を自動登録しました: " + " / ".join(res["applied"][:5]))
+    if res["portable"]:
+        lines.append(f"\n[1. 定型フレーズ即登録候補（上位 {len(res['portable'])} 件）] ※ gas('ws-grow --apply') で一括登録可")
+        for it in res["portable"][:limit]:
+            ops_s = json.dumps(it["ops"], ensure_ascii=False, separators=(",", ":"))
+            lines.append(f"  - ({it['count']}回) {it['ask']} => {ops_s}")
+    else:
+        lines.append("\n[1. 定型フレーズ即登録候補] なし（すべて解決済みまたはルール育成対象）")
+    if res["rule_candidates"]:
+        lines.append(f"\n[2. ルール／棚育成候補（上位 {len(res['rule_candidates'])} 件）]")
+        for it in res["rule_candidates"][:limit]:
+            sh_s = "+".join(it["shelves"]) or "?"
+            why_s = f" | 理由: {it['reasons'][0]}" if it["reasons"] else ""
+            lines.append(f"  - ({it['count']}回) [{sh_s}] {it['ask']}{why_s}")
+    if res["api_top"]:
+        lines.append(f"\n[3. API逃げ上位（専用棚昇格候補・上位 {min(limit, len(res['api_top']))} 件）]")
+        for ap in res["api_top"][:limit]:
+            ex = f" (例: {ap['sample']})" if ap["sample"] else ""
+            lines.append(f"  - {ap['type']}: {ap['count']} 回{ex}")
+    return "\n".join(lines)
+
+
 def main(write=True, suggest=False):
     problems, notes, summary, _ = run(write=write)
     for p in problems:

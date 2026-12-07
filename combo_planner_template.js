@@ -4058,6 +4058,11 @@ var ComboPlanner = (function () {
       var rc0 = rawCl[rci0];
       // 「上書きしてOKです」のような承認だけの節は手にしない（Python と同じ・12/3）
       if (rawCl.length > 1 && /^(?:(?:(?:上書き|消|削除|置き換え|変更|書き換え)(?:して|しても|するのは|で)?)?(?:OK|ok|オーケー|よい|良い|いい|構いません|かまいません|大丈夫|問題ありません|問題ない)(?:です|だよ|ですよ|でお願いします)?[。!！]*|(?:はい|お願いします)[。!！]*)$/.test(nfkc(rc0).trim())) continue;
+      // 「顧客の表で、」「受注シートで、」のようなシート指定だけの前置き節は、直後の節と1つにまとめる
+      if (cl.length && /^[^\s、。]{1,16}?(?:の?表|の?シート)(?:で|では)$/.test(nfkc(cl[cl.length - 1]).trim())) {
+        cl[cl.length - 1] = cl[cl.length - 1] + " " + rc0;
+        continue;
+      }
       var mTs =/合計(?:行)?と(平均|最大値?|最小値?)(?:の?行)?/.exec(rc0);
       if (mTs && /一番下|表の下|下に|行を?(?:足|追加|入れ)|足して|追加して|入れて/.test(rc0) && !/ごと|別に|別シート|小計/.test(rc0)) {
         cl.push(rc0.replace(mTs[0], "合計行"));
@@ -4336,6 +4341,10 @@ var ComboPlanner = (function () {
           ensureBoost("clear.values");
         } else if (/提出前.*チェック|表を?チェック|エラーが?ないか|問題が?ないか|壊れていないか/.test(c) && !/ボックス|box/i.test(c) && _byName["audit.check"]) {
           ensureBoost("audit.check");
+        } else if (/(?:空欄|空白|未入力|未定|期限切れ|超過|未満|以上|以下)の?行.*(?:印を?付|色を?付|ハイライト|目立|塗り|塗っ)/.test(c) && !/条件付き書式|ルール/.test(c) && _byName["rows.highlight"]) {
+          ensureBoost("rows.highlight");
+        } else if (/(?:[2-4二三四多]段見出し|親見出し).*結合|2段見出し|二段見出し|多段見出し/.test(c) && !/解除|外|消|ばらし|分解/.test(c) && _byName["header.merge"]) {
+          ensureBoost("header.merge");
         } else if (hasCalcDiffCue) {
           ensureBoost("calc.diff");
         } else if (hasCalcCue) {

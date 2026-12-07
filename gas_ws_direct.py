@@ -10,6 +10,7 @@ gas_ws_direct.py - ws_do の直接の道（エンジンの往復を省いて She
   ・覚えている表の形が今のシートと違えば（見出しの文字が違う）、直接は撃たずエンジンの道へ（エンジンがその場で形を見直す）
 """
 
+import atexit
 import copy
 import hashlib
 import json
@@ -31,6 +32,8 @@ _FP_SESSION = requests.Session()
 _FOOTER_LABEL_RE = re.compile(r"^(合計|総計|小計|税込合計|税抜合計|消費税|外税|内税|税額|値引き?|割引|計|平均|最大値?|最小値?|件数|total|subtotal|tax|sum)", re.I)
 
 SHEETS = "https://sheets.googleapis.com/v4/spreadsheets/"
+DOCS = "https://docs.googleapis.com/v1/documents/"
+DIRECT_DOC_SHELVES = {"doc.replace", "doc.append"}
 TOKEN_LIFE = 45 * 60          # GAS の鍵はおよそ 1 時間。余裕を見て 45 分で取り直す
 TOKEN_AHEAD = 15 * 60         # 切れる 15 分前から裏で取り直す（頼みの最中に GAS の起き上がりを待たせない）
 TOKEN_KEEP = 3 * 3600         # 最後に使ってから 3 時間は、切れる前に取り直し続ける
@@ -721,20 +724,115 @@ def prefetch_script_pre(mgr, st, sid, sheet, partial_range=""):
     return box
 
 
+_TURBO_WORKER_LOCK = threading.Lock()
+_TURBO_WORKER = {"proc": None, "key": "", "env_hf": ""}
+
+
+def close_turbo_worker():
+    """常駐 GASターボ Node.js ワーカーを安全に終了する"""
+    with _TURBO_WORKER_LOCK:
+        proc = _TURBO_WORKER.get("proc")
+        _TURBO_WORKER.update(proc=None, key="", env_hf="")
+    if proc is not None:
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+atexit.register(close_turbo_worker)
+
+
+def _run_script_core_oneshot(node, path, payload_bytes, timeout):
+    import subprocess
+    kw = {"creationflags": 0x08000000} if os.name == "nt" else {}
+    p = subprocess.run([node, str(path)], input=payload_bytes,
+                       capture_output=True, timeout=timeout, **kw)
+    if p.returncode != 0:
+        raise Skip("代わりが落ちた: " + p.stderr.decode("utf-8", "replace")[:150])
+    return json.loads(p.stdout.decode("utf-8"))
+
+
 def run_script_core(job, timeout=20):
-    """代わりの上で 1 回走らせる（常駐させない。node の起き上がりは 0.1 秒ほど）"""
+    """GASターボコアを実行する（常駐 Node.js ワーカー経由で高速化。異常時はワンショットへ安全切替）"""
     import shutil
     import subprocess
     node = shutil.which("node")
     if not node:
         raise Skip("node が無い")
     path, _ = _script_core()
-    kw = {"creationflags": 0x08000000} if os.name == "nt" else {}
-    p = subprocess.run([node, str(path)], input=json.dumps(job, ensure_ascii=False).encode("utf-8"),
-                       capture_output=True, timeout=timeout, **kw)
-    if p.returncode != 0:
-        raise Skip("代わりが落ちた: " + p.stderr.decode("utf-8", "replace")[:150])
-    return json.loads(p.stdout.decode("utf-8"))
+    payload_str = json.dumps(job, ensure_ascii=False, separators=(",", ":"))
+    payload_bytes = payload_str.encode("utf-8")
+    if os.environ.get("GAS_TURBO_NO_WORKER") == "1":
+        return _run_script_core_oneshot(node, path, payload_bytes, timeout)
+    cur_key = f"{_CORE.get('key', '')}:{path.stat().st_mtime_ns if path.is_file() else 0}"
+    cur_hf = os.environ.get("GAS_TURBO_NO_HF", "")
+    with _TURBO_WORKER_LOCK:
+        proc = _TURBO_WORKER.get("proc")
+        if (proc is None or proc.poll() is not None
+                or _TURBO_WORKER.get("key") != cur_key
+                or _TURBO_WORKER.get("env_hf") != cur_hf):
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            kw = {"creationflags": 0x08000000} if os.name == "nt" else {}
+            proc = subprocess.Popen(
+                [node, str(path), "--worker"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+                **kw,
+            )
+            _TURBO_WORKER.update(proc=proc, key=cur_key, env_hf=cur_hf)
+        try:
+            proc.stdin.write(payload_bytes + b"\n")
+            proc.stdin.flush()
+            box = {}
+
+            def _read_line():
+                try:
+                    box["line"] = proc.stdout.readline()
+                except Exception as e_rd:
+                    box["err"] = e_rd
+
+            th = threading.Thread(target=_read_line, daemon=True)
+            th.start()
+            th.join(timeout)
+            if th.is_alive():
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                _TURBO_WORKER.update(proc=None, key="", env_hf="")
+                raise subprocess.TimeoutExpired([node, str(path), "--worker"], timeout)
+            if "err" in box:
+                raise box["err"]
+            line = box.get("line") or b""
+            if not line:
+                raise RuntimeError("worker eof")
+            return json.loads(line.decode("utf-8"))
+        except subprocess.TimeoutExpired:
+            raise
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            _TURBO_WORKER.update(proc=None, key="", env_hf="")
+    return _run_script_core_oneshot(node, path, payload_bytes, timeout)
 
 
 class Skip(Exception):
@@ -1000,7 +1098,10 @@ class DirectRunner:
         return tok
 
     def _call(self, st, method, url, **kw):
-        sess = self.mgr.client.session
+        cli = getattr(self.mgr, "client", None)
+        sess = getattr(cli, "session", None)
+        if sess is None:
+            raise Skip("HTTP session なし")
         if method != "GET":
             self.mgr._diag_pref = None   # 書いたら、まとめ読みした健診の材料も古い
         memo = getattr(self.mgr, "_look_memo", None)
@@ -1668,6 +1769,12 @@ class DirectRunner:
                 gp = ent["props"].get("gridProperties") or {}
                 fr = 0 if s == "unfreeze" else int(op.get("rows", 1) if op.get("rows") is not None else 1)
                 fc = 0 if s == "unfreeze" else int(op.get("cols", 0) if op.get("cols") is not None else 0)
+                if fr > 0 or fc > 0:
+                    for m in (ent.get("merges") or []):
+                        if fr > 0 and m.get("startRowIndex", 0) < fr < m.get("endRowIndex", 0):
+                            raise Skip("結合を跨ぐ行の固定")
+                        if fc > 0 and m.get("startColumnIndex", 0) < fc < m.get("endColumnIndex", 0):
+                            raise Skip("結合を跨ぐ列の固定")
                 f = "gridProperties.frozenRowCount,gridProperties.frozenColumnCount"
                 req.append({"updateSheetProperties": {"properties": {"sheetId": sid, "gridProperties": {"frozenRowCount": fr, "frozenColumnCount": fc}}, "fields": f}})
                 undo.insert(0, {"updateSheetProperties": {"properties": {"sheetId": sid, "gridProperties": {
@@ -2517,12 +2624,16 @@ class DirectRunner:
     def try_do(self, st, tgt, ops, tim=None):
         """直接撃てたら res（エンジンの返事と同じ形）を返す。乗らなければ None（エンジンの道へ）"""
         self._fix_note = ""
-        if st.get("direct_off") or tgt.get("kind") != "sheet" or not tgt.get("id") or tgt.get("new"):
+        t_do0 = time.perf_counter()
+        is_dry = bool(getattr(self, "dry_run", False))
+        if st.get("direct_off") or not tgt.get("id") or tgt.get("new"):
+            return None
+        if tgt.get("kind") == "doc":
+            return self._try_doc_do(st, tgt, ops, tim=tim, dry_run=is_dry)
+        if tgt.get("kind") != "sheet":
             return None
         if ops and len(ops) == 1 and ops[0].get("shelf") == "script":
-            return self._try_script(st, tgt, ops[0], tim, dry_run=bool(getattr(self, "dry_run", False)))
-        if getattr(self, "dry_run", False):
-            return None
+            return self._try_script(st, tgt, ops[0], tim, dry_run=is_dry)
         if not ops or any(o.get("shelf") not in DIRECT_SHELVES for o in ops):
             return None
         if any(o.get("shelf") == "write" for o in ops) and len(ops) > 1:
@@ -2584,6 +2695,7 @@ class DirectRunner:
                 out_t["sheet"] = sheet
                 return {
                     "ok": True,
+                    "dry_run": is_dry,
                     "target": out_t,
                     "changed": [],
                     "notes": [f"すでにその書式が当たっています（変更なし）: {'・'.join(already)}"],
@@ -2591,6 +2703,67 @@ class DirectRunner:
                     "backup": 0,
                     "direct": True,
                     "already": True,
+                }
+            if is_dry:
+                # 直接棚（DIRECT_SHELVES）のドライラン: 本番へ一切書かずに差分プレビューを返す
+                out_t = {k: tgt[k] for k in ("id", "name", "kind", "url") if tgt.get(k)}
+                out_t["sheet"] = sheet
+                samples = []
+                val_cells = 0
+                ow_cells = 0
+                cl_cells = 0
+                for v in vals:
+                    for shn, cells in v.items():
+                        ent_d = before.sheet(shn) if shn in before.sheets else None
+                        for k_a1, new_v in cells.items():
+                            val_cells += 1
+                            old_s = ""
+                            if ent_d:
+                                try:
+                                    r1d, c1d, _, _ = parse_a1(k_a1)
+                                    old_s = Snapshot.value_text(ent_d["cells"].get((r1d, c1d)))
+                                except Exception:
+                                    pass
+                            new_s = "" if new_v is None else str(new_v)
+                            if old_s != "":
+                                ow_cells += 1
+                                if new_s == "":
+                                    cl_cells += 1
+                            if len(samples) < 20:
+                                samples.append({"sheet": shn, "a1": k_a1, "before": old_s[:60], "after": new_s[:60]})
+                tot_cells = 0
+                for s_t, r1t, c1t, r2t, c2t in touched:
+                    if r1t and c1t and r2t >= r1t and c2t >= c1t:
+                        tot_cells += (r2t - r1t + 1) * (c2t - c1t + 1)
+                tot_cells = max(tot_cells, val_cells)
+                preview = {
+                    "totalCells": tot_cells,
+                    "valueCells": val_cells,
+                    "formatCells": max(0, tot_cells - val_cells),
+                    "overwriteCells": ow_cells,
+                    "clearedCells": cl_cells,
+                    "samples": samples,
+                }
+                pv_diffs = format_preview_diff_cells(preview, primary_sheet=sheet)
+                elapsed_ms = (time.perf_counter() - t_do0) * 1000
+                notes_d = ["ドライラン（試し見）のため本番シートには一切書き込んでいません"]
+                if changed:
+                    notes_d.append("変更予定: " + " ／ ".join(changed[:5]))
+                log_turbo_event("dry_run", code="DIRECT_PREVIEW",
+                                detail=f"reqs={len(req)},vals={val_cells},cells={tot_cells}",
+                                reason="", elapsed_ms=elapsed_ms, sheet=sheet)
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "target": out_t,
+                    "changed": list(changed),
+                    "notes": notes_d,
+                    "remaining": [],
+                    "backup": 0,
+                    "direct": True,
+                    "preview": preview,
+                    "diff_cells": pv_diffs,
+                    "dry_run_ms": round(elapsed_ms, 1),
                 }
             # 撃つ順: 書式など → 値 → 並べ替え（汚れを直した値で並べる）
             post = [r for r in req if "sortRange" in r or ("setBasicFilter" in r and r["setBasicFilter"]["filter"].get("filterSpecs"))] if vals else []
@@ -3337,6 +3510,17 @@ class DirectRunner:
         return None
 
     def undo(self, st, item, ok=False):
+        if item.get("kind") == "doc":
+            if not ok:
+                doc_now = self._doc_get(st, item["id"])
+                want = self._fp_of(item)
+                if want is None or self._doc_fp(doc_now) != want:
+                    return {"ok": False, "needs_ok": True,
+                            "error": f"道具が書いた後に手で直した所があります（戻すと消えます）: {item['what']}。それでも戻すなら ok=True"}
+            for undo_chunk in chunk_batch_requests(item["undo"]):
+                self._call(st, "POST", DOCS + item["id"] + ":batchUpdate", json={"requests": undo_chunk})
+            item["undone"] = True
+            return {"ok": True}
         if not ok:
             snap = self._get(st, item["id"], sorted(set(item["ranges"]) | {f"{q(s)}!{a1(r1, c1, r2, c2)}" for s, r1, c1, r2, c2 in item["touched"] if r1}))
             want = self._fp_of(item)
@@ -3349,6 +3533,240 @@ class DirectRunner:
         if item.get("shape", True):      # 値やシート名を戻したときだけ、表の形を見直す（書式だけなら形は変わらない）
             st.pop("table_cache", None)
         return {"ok": True}
+
+    # ------------------------------------------------------------ Docs ターボ（Google Docs API v1 直接の道）
+    def _doc_get(self, st, doc_id):
+        return self._call(st, "GET", DOCS + doc_id)
+
+    @staticmethod
+    def _doc_iter_text_runs(content_list):
+        """Docs API の body.content から (paragraph_no, startIndex, endIndex, text) を順に列挙する"""
+        runs = []
+        p_no = 0
+        for el in (content_list or []):
+            if "paragraph" in el:
+                p_no += 1
+                for pe in (el["paragraph"].get("elements") or []):
+                    tr = pe.get("textRun")
+                    if tr and isinstance(tr.get("content"), str):
+                        s_i = int(pe.get("startIndex") or 0)
+                        e_i = int(pe.get("endIndex") or (s_i + len(tr["content"])))
+                        runs.append((p_no, s_i, e_i, tr["content"]))
+            elif "table" in el:
+                p_no += 1
+                for row in (el["table"].get("tableRows") or []):
+                    for cell in (row.get("tableCells") or []):
+                        for sub in (cell.get("content") or []):
+                            if "paragraph" in sub:
+                                for pe in (sub["paragraph"].get("elements") or []):
+                                    tr = pe.get("textRun")
+                                    if tr and isinstance(tr.get("content"), str):
+                                        s_i = int(pe.get("startIndex") or 0)
+                                        e_i = int(pe.get("endIndex") or (s_i + len(tr["content"])))
+                                        runs.append((p_no, s_i, e_i, tr["content"]))
+        return runs
+
+    @classmethod
+    def _doc_fp(cls, doc_json):
+        body = (doc_json.get("body") or {}).get("content") or []
+        full = "".join(t for _, _, _, t in cls._doc_iter_text_runs(body))
+        return hashlib.sha1(full.encode("utf-8")).hexdigest()[:16]
+
+    def _look_doc_raw(self, st, tgt):
+        """Google Docs API v1 を直接叩いて actLook_ 互換の文書概要を返す。非対応・エラー時は None でエンジンへフォールバック。"""
+        doc_id = tgt.get("id")
+        if not doc_id or st.get("direct_off"):
+            return None
+        try:
+            doc = self._doc_get(st, doc_id)
+            title = doc.get("title") or tgt.get("name") or ""
+            content = (doc.get("body") or {}).get("content") or []
+            blocks = [el for el in content if "paragraph" in el or "table" in el]
+            headings = []
+            outline = []
+            for idx, el in enumerate(blocks):
+                if "paragraph" in el:
+                    p = el["paragraph"]
+                    txt = "".join(
+                        (pe.get("textRun") or {}).get("content") or ""
+                        for pe in (p.get("elements") or [])
+                    ).rstrip("\r\n")
+                    style = (p.get("paragraphStyle") or {}).get("namedStyleType") or ""
+                    m_h = re.fullmatch(r"HEADING_([1-6])", style)
+                    if m_h:
+                        headings.append({"no": idx, "level": int(m_h.group(1)), "text": txt})
+                    if idx < 80:
+                        prefix = "L" if p.get("bullet") else "P"
+                        outline.append(f"{idx}: {prefix} {txt[:40]}")
+                elif "table" in el:
+                    n_rows = len(el["table"].get("tableRows") or [])
+                    if idx < 80:
+                        outline.append(f"{idx}: T 〔表 {n_rows}行〕")
+            return {
+                "ok": True,
+                "target": {
+                    "id": doc_id,
+                    "name": title,
+                    "kind": "doc",
+                    "url": tgt.get("url") or f"https://docs.googleapis.com/document/d/{doc_id}/edit",
+                },
+                "paragraphs": len(blocks),
+                "headings": headings,
+                "outline": outline,
+                "direct": True,
+            }
+        except (Skip, DirectError):
+            return None
+        except Exception as e:
+            st["direct_last_skip"] = f"doc.look: {type(e).__name__}: {e}"[:160]
+            return None
+
+    def _try_doc_do(self, st, tgt, ops, tim=None, dry_run=False):
+        """Google Docs API v1 で doc.replace / プレーン doc.append を直接高速実行する（Undo・ドライラン対応）。乗らなければ None。"""
+        if not ops or len(ops) != 1:
+            return None
+        op = ops[0]
+        sh_name = op.get("shelf")
+        if sh_name not in DIRECT_DOC_SHELVES:
+            return None
+        t0 = time.perf_counter()
+        doc_id = tgt["id"]
+        out_t = {k: tgt[k] for k in ("id", "name", "kind", "url") if tgt.get(k)}
+        out_t.setdefault("url", f"https://docs.googleapis.com/document/d/{doc_id}/edit")
+        try:
+            doc = self._doc_get(st, doc_id)
+            if not out_t.get("name") and doc.get("title"):
+                out_t["name"] = doc["title"]
+            content = (doc.get("body") or {}).get("content") or []
+            reqs = []
+            undos = []
+            changed = []
+            notes = []
+            samples = []
+            if sh_name == "doc.replace":
+                find_s = str(op.get("find") or "")
+                if not find_s:
+                    raise Skip("find が空")
+                rep_s = "" if op.get("with") is None else str(op.get("with"))
+                match_case = op.get("match_case") is not False
+                flags = 0 if match_case else re.IGNORECASE
+                pat = re.compile(re.escape(find_s), flags)
+                runs = self._doc_iter_text_runs(content)
+                hits = []
+                for p_no, s_i, _e_i, txt in runs:
+                    for m in pat.finditer(txt):
+                        ms, me = m.start(), m.end()
+                        # 置換後文字列に検索語が含まれる場合の二重置換を回避（doc.gs と同じ挙動）
+                        if rep_s and find_s in rep_s:
+                            k = rep_s.index(find_s)
+                            if ms - k >= 0 and txt[ms - k:ms - k + len(rep_s)] == rep_s:
+                                continue
+                        hits.append((p_no, s_i + ms, s_i + me, m.group(0)))
+                if not hits:
+                    notes.append(f"「{find_s}」は見つかりませんでした")
+                    return {"ok": True, "dry_run": bool(dry_run), "target": out_t, "changed": [], "notes": notes, "remaining": [], "backup": 0, "direct": True}
+                # 後ろから順に置換するとインデックスがずれない。Undo は正順（昇順の削除→元テキスト挿入）で元に戻る
+                hits.sort(key=lambda x: x[1])
+                for p_no, hs, he, old_txt in reversed(hits):
+                    reqs.append({"deleteContentRange": {"range": {"startIndex": hs, "endIndex": he}}})
+                    if rep_s:
+                        reqs.append({"insertText": {"location": {"index": hs}, "text": rep_s}})
+                    if len(samples) < 20:
+                        samples.append({"sheet": "", "a1": f"段落{p_no}", "before": old_txt[:60], "after": rep_s[:60]})
+                for _p_no, hs, _he, old_txt in hits:
+                    if rep_s:
+                        undos.append({"deleteContentRange": {"range": {"startIndex": hs, "endIndex": hs + len(rep_s)}}})
+                    undos.append({"insertText": {"location": {"index": hs}, "text": old_txt}})
+                ps = sorted({h[0] for h in hits})
+                p_str = "・".join(str(x) for x in ps[:6]) + (" ほか" if len(ps) > 6 else "")
+                changed.append(f"段落 {p_str} 番目: 「{find_s}」→「{rep_s}」{len(hits)} か所")
+            elif sh_name == "doc.append":
+                if op.get("under"):
+                    raise Skip("under 指定の追記はエンジン経由")
+                md = str(op.get("markdown") or "").replace("\r", "")
+                lines_md = [ln.strip() for ln in md.split("\n") if ln.strip()]
+                if not lines_md:
+                    raise Skip("追記内容が空")
+                # 見出し・箇条書き・表・装飾・水平線を含む Markdown はエンジン側で正確に描画する
+                if any(re.match(r"^(#{1,6}\s|[-*+]\s|\d+[.)]\s|\||-{3,}|\*{3,})", ln) or "*" in ln for ln in lines_md):
+                    raise Skip("装飾付き Markdown の追記はエンジン経由")
+                para_texts = []
+                end_idx = 1
+                for el in content:
+                    if el.get("endIndex"):
+                        end_idx = max(end_idx, int(el["endIndex"]))
+                    if "paragraph" in el:
+                        pt = "".join((pe.get("textRun") or {}).get("content") or "" for pe in (el["paragraph"].get("elements") or [])).rstrip("\r\n")
+                        if pt:
+                            para_texts.append(pt)
+                if len(lines_md) == 1 and para_texts and para_texts[-1] == lines_md[0]:
+                    notes.append("同じ行がすでにあります（変更なし）")
+                    return {"ok": True, "dry_run": bool(dry_run), "target": out_t, "changed": [], "notes": notes, "remaining": [], "backup": 0, "direct": True}
+                insert_at = max(1, end_idx - 1)
+                prefix_nl = "\n" if (para_texts or insert_at > 1) else ""
+                ins_text = prefix_nl + "\n".join(lines_md)
+                reqs.append({"insertText": {"location": {"index": insert_at}, "text": ins_text}})
+                undos.append({"deleteContentRange": {"range": {"startIndex": insert_at, "endIndex": insert_at + len(ins_text)}}})
+                samples.append({"sheet": "", "a1": "末尾", "before": "", "after": lines_md[0][:60]})
+                changed.append(f"末尾: {len(lines_md)} ブロックを追記")
+            if dry_run:
+                elapsed_ms = (time.perf_counter() - t0) * 1000
+                preview = {
+                    "totalCells": len(samples),
+                    "valueCells": len(samples),
+                    "formatCells": 0,
+                    "overwriteCells": len(samples) if sh_name == "doc.replace" else 0,
+                    "clearedCells": 0,
+                    "samples": samples,
+                }
+                pv_diffs = format_preview_diff_cells(preview)
+                notes_d = ["ドライラン（試し見）のため本番文書には一切書き込んでいません"]
+                log_turbo_event("dry_run", code="DOC_PREVIEW", detail=f"reqs={len(reqs)}", reason="", elapsed_ms=elapsed_ms, sheet=out_t.get("name", ""))
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "target": out_t,
+                    "changed": changed,
+                    "notes": notes_d,
+                    "remaining": [],
+                    "backup": 0,
+                    "direct": True,
+                    "preview": preview,
+                    "diff_cells": pv_diffs,
+                    "dry_run_ms": round(elapsed_ms, 1),
+                }
+            if reqs:
+                self._call(st, "POST", DOCS + doc_id + ":batchUpdate", json={"requests": reqs})
+            if tim:
+                tim.lap("直接:文書撃つ")
+            doc_after = self._doc_get(st, doc_id)
+            fp = self._doc_fp(doc_after)
+            led = st.setdefault("direct_ledger", [])
+            n = max([x["n"] for x in led], default=0) + 1
+            led.append({
+                "n": n,
+                "kind": "doc",
+                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "ts": time.time(),
+                "id": doc_id,
+                "name": out_t.get("name", ""),
+                "sheet": "",
+                "what": (" ／ ".join(changed))[:120],
+                "undo": undos,
+                "touched": [],
+                "fp": fp,
+                "ranges": [],
+                "shape": False,
+            })
+            del led[:-LEDGER_KEEP]
+            log_turbo_event("ok", code="DOC_APPLIED", detail=f"reqs={len(reqs)}", reason="",
+                            elapsed_ms=(time.perf_counter() - t0) * 1000, sheet=out_t.get("name", ""))
+            return {"ok": True, "target": out_t, "changed": changed, "notes": notes, "remaining": [], "backup": f"D{n}", "direct": True}
+        except (Skip, DirectError):
+            return None
+        except Exception as e:
+            st["direct_last_skip"] = f"doc.do: {type(e).__name__}: {e}"[:160]
+            return None
 
     # ------------------------------------------------------------ ws_look 直接の道
     def look(self, st, tgt, sheet="", range_str=""):
@@ -3363,8 +3781,12 @@ class DirectRunner:
         return out
 
     def _look_raw(self, st, tgt, sheet="", range_str=""):
-        """Sheets API を直接叩いて actLook_ 互換の結果を返す。非対応時は None を返しエンジンへフォールバック。"""
-        if tgt.get("kind") != "sheet" or not tgt.get("id") or st.get("direct_off"):
+        """Sheets API / Docs API を直接叩いて actLook_ 互換の結果を返す。非対応時は None を返しエンジンへフォールバック。"""
+        if not tgt.get("id") or st.get("direct_off"):
+            return None
+        if tgt.get("kind") == "doc":
+            return self._look_doc_raw(st, tgt)
+        if tgt.get("kind") != "sheet":
             return None
         sid = tgt["id"]
         range_str = str(range_str or "").strip()

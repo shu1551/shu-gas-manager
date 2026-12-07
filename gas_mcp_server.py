@@ -2129,7 +2129,8 @@ def _gas_dispatch(command: str) -> str:
             "  tools                             - 現在の階層 (Tier) ・読み取り専用状態・有効ツール一覧を表示\n"
             "  setup [--open]                    - 環境点検・初期設定案内（未導入時も安全実行）\n"
             "  list [limit]                      - プロジェクト一覧取得\n"
-            "  alias [list|<名前> <ID>|delete <名前>] - プロジェクト別名の一覧・登録・解除\n"
+            "  alias [list|<名前> <ID>|delete <名前>|discover [--apply]] - プロジェクト別名管理・ブラウザ検知バインド自動発見\n"
+            "  triggers <p> [list|add <fn> <spec>|delete <fn>|clear] - トリガー一覧・重複防止追加・削除\n"
             "  files <project>                   - プロジェクト内ファイル一覧\n"
             "  outline <project> [file]          - 関数一覧・構造マップ（funcs でも可）\n"
             "  diagnose <project>                - プロジェクト健康診断（diag でも可）\n"
@@ -2160,6 +2161,7 @@ def _gas_dispatch(command: str) -> str:
             "  combo <window|install|quick|...> - GASコンボ配備・実行・マイマクロ\n"
             "  ws-check                          - Workspace棚（ws_shelves）の札・ガード整合性検査\n"
             "  ws-misses [limit]                 - Workspace棚の外れ(.ws_misses.tsv)とapi逃げ(.ws_api_uses.tsv)集計\n"
+            "  ws-grow [limit] [--apply]         - 外れログのAI正解ペアを再評価し、未解決育成候補を抽出（--applyで定型フレーズ登録）\n"
             "  ws-turbo-stats [limit]            - GASターボの成功率・平均時間・フォールバック理由集計\n"
             "  ws-active [--recent]              - ブラウザ連動・今開いているスプレッドシート/文書の検知状態確認\n"
             "  ws-recent [limit]                 - Driveで最近開いたスプレッドシート・文書一覧\n"
@@ -2187,6 +2189,75 @@ def _gas_dispatch(command: str) -> str:
     if sub == "list":
         limit = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 20
         return list_projects(limit=limit)
+
+    if sub == "alias" and len(parts) >= 2 and parts[1] in ("discover", "auto", "find"):
+        import gas_ws_browser
+        apply_flag = "--apply" in parts or "apply" in parts
+        found = gas_ws_browser.list_discovered_scripts()
+        if not found:
+            return "ブラウザ連動で検知された Apps Script はまだありません（Chrome で Apps Script エディタを開くと自動記録されます）。"
+        cur_aliases = get_client().list_aliases()
+        id_to_name = {v: k for k, v in cur_aliases.items()}
+        lines = [f"=== コンテナバインド等 Apps Script 自動発見 ({len(found)} 件) ==="]
+        added = []
+        for idx, ent in enumerate(found, 1):
+            sid = ent["id"]
+            existing = id_to_name.get(sid)
+            cand_name = ent["name"] or f"バインドGAS_{sid[:6]}"
+            if existing:
+                lines.append(f"  {idx}. [登録済: {existing}] {sid}")
+            else:
+                if apply_flag:
+                    # 同名衝突を避けて安全に登録
+                    reg_name = cand_name
+                    if reg_name in cur_aliases and cur_aliases[reg_name] != sid:
+                        reg_name = f"{cand_name}_{sid[:4]}"
+                    get_client().set_alias(reg_name, sid)
+                    cur_aliases[reg_name] = sid
+                    id_to_name[sid] = reg_name
+                    added.append(f"{reg_name}={sid}")
+                    lines.append(f"  {idx}. [自動登録] {reg_name} -> {sid}")
+                else:
+                    lines.append(f"  {idx}. [未登録] {cand_name} ({sid})  ※ gas('alias \"{cand_name}\" {sid}')")
+        if apply_flag:
+            lines.append(f"\n自動登録: {len(added)} 件")
+        elif any(ent["id"] not in id_to_name for ent in found):
+            lines.append("\n※ gas('alias discover --apply') で未登録のものを一括エイリアス登録できます。")
+        return "\n".join(lines)
+
+    if sub in ("triggers", "trigger"):
+        if len(parts) < 2:
+            return "プロジェクト名またはIDを指定してください: triggers <project> [list|add <fn> <spec>|delete <fn_or_id>|clear]"
+        project = parts[1]
+        act = parts[2].lower() if len(parts) >= 3 else "list"
+        fn_arg = parts[3] if len(parts) >= 4 else ""
+        spec_arg = parts[4] if len(parts) >= 5 else ""
+        try:
+            res = get_client().manage_triggers(project, action=act, func_name=fn_arg, spec=spec_arg)
+        except Exception as e:
+            return f"トリガー操作エラー: {e}"
+        if not isinstance(res, dict) or not res.get("ok"):
+            return f"トリガー実行に失敗しました: {res}"
+        ret = res.get("result")
+        if act == "list":
+            items = ret if isinstance(ret, list) else []
+            if not items:
+                return f"プロジェクト「{project}」に設定されているトリガーはありません。"
+            out_l = [f"=== トリガー一覧 ({project} / {len(items)} 件) ==="]
+            for it in items:
+                out_l.append(f"  - {it.get('handler')} | {it.get('eventType')} ({it.get('source')}) | id={it.get('id')}")
+            return "\n".join(out_l)
+        if act == "add":
+            if isinstance(ret, dict) and ret.get("duplicate"):
+                return f"既存の同一トリガーがあるため重複作成をスキップしました: {ret.get('handler')} ({ret.get('eventType')}, id={ret.get('id')})"
+            return f"トリガーを追加しました: {fn_arg} ({spec_arg} / id={(ret or {}).get('id', '')})"
+        if act == "delete":
+            cnt = (ret or {}).get("count", 0) if isinstance(ret, dict) else 0
+            return f"トリガーを削除しました（対象: {fn_arg} / {cnt} 件）"
+        if act == "clear":
+            cnt = (ret or {}).get("cleared", 0) if isinstance(ret, dict) else 0
+            return f"プロジェクト「{project}」のトリガーを全消去しました（{cnt} 件）"
+        return json.dumps(ret, ensure_ascii=False)
 
     if sub in ("aliases", "list-aliases") or (sub == "alias" and (len(parts) == 1 or parts[1] in ("list", "ls"))):
         return list_aliases()
@@ -3089,6 +3160,14 @@ def _gas_dispatch(command: str) -> str:
                     for ask_s, rs in am_sugs:
                         lines.append(f"  - {ask_s}  # {rs}")
         return "\n".join(lines)
+
+    if sub in ("ws-grow", "ws_grow"):
+        import gas_ws_check
+        apply_flag = "--apply" in parts or "apply" in parts
+        num_parts = [p for p in parts[1:] if p.isdigit()]
+        limit = int(num_parts[0]) if num_parts else 15
+        res = gas_ws_check.grow_from_logs(limit=limit, apply_phrases=apply_flag)
+        return gas_ws_check.format_grow_report(res, limit=limit)
 
     if sub in ("ws-active", "ws_active", "ws-now", "ws_now"):
         return get_ws().inspect_active_target(include_recent="--recent" in parts)

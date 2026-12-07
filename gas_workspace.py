@@ -1467,6 +1467,21 @@ class WorkspaceManager:
         lines.append(("⚠ " + " ／ ".join(bad)) if bad else "エラー・検算の食い違い: なし")
         if here:
             lines.append("この表の気づき: " + " ／ ".join(here[:6]))
+            try:
+                import gas_ws_insights as _gwi_fx
+                here_set = set(here)
+                qfixes = [
+                    fx for fx in _gwi_fx.extract_quick_fixes(diag, sheet=sheet, max_items=4)
+                    if fx["text"] in here_set
+                ][:2]
+                if qfixes:
+                    fx_parts = [
+                        f"{fx['label']} → ops={json.dumps(fx['ops'], ensure_ascii=False, separators=(',', ':'))}"
+                        for fx in qfixes
+                    ]
+                    lines.append("ワンクリック処方箋: " + " ／ ".join(fx_parts))
+            except Exception:
+                pass
         if other:
             lines.append("ほかのシートの気づき: " + " ／ ".join(other[:4]))
         if bad:

@@ -107,14 +107,28 @@ async function recordTabContextUrl(url, title) {
   const gm = u.match(SCRIPT_URL_RE);
   if (gm) {
     const scriptId = gm[1];
+    const cleanScriptTitle = String(title || "")
+      .replace(/\s*-\s*Apps\s*Script\s*$/i, "")
+      .replace(/\s*-\s*プロジェクト\s*エディタ.*$/i, "")
+      .trim();
+    let parentId = "";
     try {
       const st = await chrome.storage.local.get(["lastSheetId", "sheetScriptMap"]);
       const map = (st && st.sheetScriptMap && typeof st.sheetScriptMap === "object") ? st.sheetScriptMap : {};
       if (st && st.lastSheetId) {
-        map[st.lastSheetId] = scriptId;
+        parentId = String(st.lastSheetId);
+        map[parentId] = scriptId;
       }
       await chrome.storage.local.set({ lastScriptId: scriptId, sheetScriptMap: map });
     } catch (_e) {}
+    postToGasCombo({
+      id: scriptId,
+      kind: "script",
+      url: u,
+      name: cleanScriptTitle,
+      parentId: parentId,
+      ts: Date.now() / 1000,
+    });
   }
 }
 

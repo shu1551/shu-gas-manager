@@ -691,3 +691,66 @@ DYNAMIC['borders.group'] = {
   touch: function () { return ['書式']; },
   sheets: function (ctx, op) { return [op.sheet || ctx.sheetName || ctx.ss.getSheets()[0].getName()]; }
 };
+
+// 棚: header.merge
+// 題: 2段見出しの同じ親見出しを自動で結合する
+// 分類: 見た目
+// 語: 2段見出し|二段見出し|親見出しを結合|見出しを2段|見出しの結合|多段見出し
+// 違い: 任意の1範囲を結合するなら format の merge:true。結合を外すなら merge.unmerge
+// 引数: header_row=数, rows=数=2, align=選択(center/left/right)=center
+// 頼み: rows~([2-4])段 ; align=left<左寄せ|左揃え ; align=right<右寄せ|右揃え ; align=center<中央寄せ|中央揃え
+// 例: 「2段見出しを結合して」 → {"shelf":"header.merge"}
+// 例: 「2行目からの2段見出しを結合して中央揃えに」 → {"shelf":"header.merge","header_row":2,"rows":2,"align":"center"}
+// 触る: 書式
+// 控え: 今
+SHELF['header.merge'] = function (ctx, op) {
+  var sh = sheetCtx_(ctx, op), t = needTable_(sh);
+  var hr = Number(op.header_row || t.headerRow || 1);
+  var hRows = Math.max(2, Math.min(4, Number(op.rows || t.headerRows || 2)));
+  var fc = t.firstCol || 1, lc = t.lastCol || sh.getLastColumn();
+  var nc = lc - fc + 1;
+  if (nc < 2) { note_(ctx, '結合対象の見出し列が足りません'); return; }
+  var align = String(op.align || 'center').toLowerCase();
+  var hdrRg = sh.getRange(hr, fc, hRows, nc);
+  var vals = hdrRg.getDisplayValues();
+  var mergedCount = 0;
+  var c = 0;
+  while (c < nc) {
+    var topVal = String(vals[0][c] == null ? '' : vals[0][c]).trim();
+    if (!topVal) { c++; continue; }
+    var span = 1;
+    while (c + span < nc && String(vals[0][c + span] == null ? '' : vals[0][c + span]).trim() === topVal) {
+      span++;
+    }
+    if (span >= 2) {
+      var hRg = sh.getRange(hr, fc + c, 1, span);
+      if (!(typeof hRg.isPartOfMerge === 'function' && hRg.isPartOfMerge())) {
+        hRg.merge().setHorizontalAlignment(align).setVerticalAlignment('middle');
+        mergedCount++;
+      }
+      c += span;
+    } else {
+      var belowBlank = true;
+      for (var r = 1; r < hRows; r++) {
+        if (String(vals[r][c] == null ? '' : vals[r][c]).trim() !== '') { belowBlank = false; break; }
+      }
+      if (belowBlank) {
+        var vRg = sh.getRange(hr, fc + c, hRows, 1);
+        if (!(typeof vRg.isPartOfMerge === 'function' && vRg.isPartOfMerge())) {
+          vRg.merge().setHorizontalAlignment(align).setVerticalAlignment('middle');
+          mergedCount++;
+        }
+      }
+      c++;
+    }
+  }
+  if (!mergedCount) {
+    note_(ctx, '新しく結合する2段見出し箇所はありませんでした（変更なし）');
+    return;
+  }
+  chg_(ctx, sh, colLetter_(fc) + hr + ':' + colLetter_(lc) + (hr + hRows - 1), '2段見出し ' + mergedCount + ' 箇所を結合');
+};
+DYNAMIC['header.merge'] = {
+  touch: function () { return ['書式']; },
+  sheets: function (ctx, op) { return [op.sheet || ctx.sheetName || ctx.ss.getSheets()[0].getName()]; }
+};

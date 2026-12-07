@@ -2035,6 +2035,23 @@ class ComboLocalWatcher:
                 elif self.path.startswith("/ping"):
                     self._reply({"ok": True, "pid": os.getpid(), "direct": True, "directOnly": True,
                                  "localWindow": True, "hasUiCache": watcher._has_ui_cache()})
+                elif self.path.startswith("/quick-fixes"):
+                    from urllib.parse import parse_qs, urlsplit
+                    qs = parse_qs(urlsplit(self.path).query)
+                    if not (self._token_ok() or self._query_token_ok((qs.get("token") or [""])[0])):
+                        self._reply({"ok": False, "error": "invalid bridge token"}, code=403)
+                        return
+                    ss_id = (qs.get("ssId") or qs.get("id") or [""])[0]
+                    sh_name = (qs.get("sheet") or [""])[0]
+                    try:
+                        import gas_ws_insights as _gwi_q
+                        st_path = HERE / ".ws_state.json"
+                        st_obj = json.loads(st_path.read_text(encoding="utf-8")) if st_path.exists() else {}
+                        diag_ent = (st_obj.get("book_diagnosis") or {}).get(ss_id) or {}
+                        fixes = _gwi_q.extract_quick_fixes(diag_ent.get("findings") or [], sheet=sh_name or None, max_items=5)
+                        self._reply({"ok": True, "ssId": ss_id, "sheet": sh_name, "fixes": fixes})
+                    except Exception as e:
+                        self._reply({"ok": False, "error": str(e), "fixes": []}, code=500)
                 elif self.path.startswith("/window"):
                     from urllib.parse import parse_qs, urlsplit
                     qs = parse_qs(urlsplit(self.path).query)

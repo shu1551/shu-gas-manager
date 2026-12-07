@@ -379,3 +379,61 @@ def test_cross_sheet_diagnosis_and_planner_fixes():
 
     p_wr = A.plan("社員のD2を2022/04/01にして", F.Finder(), "sheet", tb_emp)
     assert p_wr.fire and p_wr.ops[0]["shelf"] == "write" and p_wr.ops[0]["cells"] == {"D2": "2022/04/01"}
+
+
+def test_quick_fix_prescriptions_in_diagnose_workbook():
+    """ブック健診の気づきに1クリック修正用 ops 処方箋(fix)が自動付与・抽出されること"""
+    payload = [
+        {
+            "sheet": "名簿",
+            "table": {
+                "header_row": 1,
+                "data": "2-4",
+                "columns": [
+                    {"col": "A", "name": "部署", "number": False},
+                    {"col": "B", "name": "入社日", "number": False},
+                    {"col": "C", "name": "金額", "number": True},
+                ],
+            },
+            "values": [
+                ["部署", "入社日", "金額"],
+                ["営業部", "2024/04/01", 1000],
+                ["営業部 ", "R6.4.1", "２０００"],
+                ["開発部", "2024/05/01", 3000],
+            ],
+            "formulas": [],
+            "side": [],
+        },
+        {
+            "sheet": "予算",
+            "table": {
+                "header_row": 1,
+                "data": "2-2",
+                "columns": [
+                    {"col": "A", "name": "部署", "number": False},
+                    {"col": "B", "name": "実績", "number": True},
+                ],
+            },
+            "values": [
+                ["部署", "実績"],
+                ["開発", 0],
+            ],
+            "formulas": [
+                ["", ""],
+                ["", '=SUMIF(名簿!A2:A4, A2, 名簿!C2:C4)'],
+            ],
+            "side": [],
+        },
+    ]
+    findings = I.diagnose_workbook(payload)
+    fixes_meibo = I.extract_quick_fixes(findings, sheet="名簿", max_items=5)
+    shelves_meibo = {op["shelf"] for fx in fixes_meibo for op in fx["ops"]}
+    assert "trim" in shelves_meibo
+    assert "date.fix" in shelves_meibo or "number.fix" in shelves_meibo
+
+    fixes_yosan = I.extract_quick_fixes(findings, sheet="予算", max_items=5)
+    assert any(
+        fx["ops"] == [{"shelf": "replace", "sheet": "予算", "range": "A2", "find": "開発", "with": "開発部", "whole": True}]
+        for fx in fixes_yosan
+    )
+    assert all(isinstance(fx["safe"], bool) and fx["label"] for fx in fixes_meibo + fixes_yosan)

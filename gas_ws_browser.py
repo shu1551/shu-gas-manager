@@ -57,6 +57,30 @@ def save_browser_active(data, path=None, source="ext"):
         return None
 
     kind = str(data.get("kind") or "sheet").strip().lower()
+    if kind == "script":
+        # Apps Script エディタのタブ検知: シート/文書のアクティブ状態は維持しつつ recent_scripts に記録する
+        p = Path(path) if path else BROWSER_ACTIVE_PATH
+        now = float(data.get("ts") or time.time())
+        if now > 1e12:
+            now = now / 1000.0
+        entry = {
+            "id": fid,
+            "name": str(data.get("name") or "").strip(),
+            "parent_id": str(data.get("parentId") or data.get("parent_id") or "").strip(),
+            "url": str(data.get("url") or f"https://script.google.com/home/projects/{fid}/edit").strip(),
+            "ts": now,
+            "source": source,
+        }
+        with _FILE_LOCK:
+            prev = _read_json_unlocked(p)
+            rec_s = [x for x in (prev.get("recent_scripts") or []) if isinstance(x, dict) and x.get("id") != fid]
+            rec_s.insert(0, entry)
+            prev["last_script"] = entry
+            prev["recent_scripts"] = rec_s[:20]
+            tmp = p.with_suffix(p.suffix + ".tmp")
+            tmp.write_text(json.dumps(prev, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, p)
+        return entry
     if kind not in ("sheet", "doc"):
         kind = "sheet"
 
@@ -409,3 +433,27 @@ def diagnose_browser_sync(port=MCP_SYNC_PORT, watch_port=18766, chrome_user_data
         "duplicate_ids": duplicate_ids,
         "hints": hints,
     }
+
+
+def list_discovered_scripts(path=None):
+    """Chrome 拡張経由で自動検知したコンテナバインド等の Apps Script 一覧を新しい順で返す。"""
+    p = Path(path) if path else BROWSER_ACTIVE_PATH
+    with _FILE_LOCK:
+        data = _read_json_unlocked(p)
+    out = []
+    seen = set()
+    for ent in (data.get("recent_scripts") or []):
+        if not isinstance(ent, dict):
+            continue
+        sid = str(ent.get("id") or "").strip()
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        out.append({
+            "id": sid,
+            "name": str(ent.get("name") or "").strip(),
+            "parent_id": str(ent.get("parent_id") or "").strip(),
+            "url": str(ent.get("url") or f"https://script.google.com/home/projects/{sid}/edit").strip(),
+            "ts": float(ent.get("ts") or 0.0),
+        })
+    return out

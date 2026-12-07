@@ -402,3 +402,72 @@ def test_reload_tools_covers_gas_dispatch_and_get_ws():
     ws_calls = [c.func.id for c in ast.walk(funcs["get_ws"]) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)]
     assert "_gas_dispatch" in gas_calls
     assert "_get_ws" in ws_calls
+
+
+def test_discover_bound_scripts_and_preserves_sheet_active(tmp_path):
+    """Apps Script タブ検知(kind=script)がシートのアクティブ状態を壊さず recent_scripts に記録されること"""
+    p = tmp_path / ".ws_browser_active.json"
+    gas_ws_browser.save_browser_active({"id": "SS_ACTIVE_1", "kind": "sheet", "name": "案件管理表"}, path=p)
+    gas_ws_browser.save_browser_active(
+        {
+            "id": "1AbCdEfGhIjKlMnOpQrStUvWxYz",
+            "kind": "script",
+            "name": "案件管理マクロ",
+            "parentId": "SS_ACTIVE_1",
+            "url": "https://script.google.com/home/projects/1AbCdEfGhIjKlMnOpQrStUvWxYz/edit",
+        },
+        path=p,
+    )
+    # アクティブシートは上書きされず保持されること
+    active = json.loads(p.read_text(encoding="utf-8"))
+    assert active["id"] == "SS_ACTIVE_1" and active["kind"] == "sheet"
+    found = gas_ws_browser.list_discovered_scripts(path=p)
+    assert len(found) == 1
+    assert found[0]["id"] == "1AbCdEfGhIjKlMnOpQrStUvWxYz"
+    assert found[0]["name"] == "案件管理マクロ"
+    assert found[0]["parent_id"] == "SS_ACTIVE_1"
+
+
+def test_trigger_spec_parser_and_helper_js():
+    """トリガー指定パーサ・重複防止ヘルパーJS生成・manage_triggers の一時注入＆クリーンアップが正しく動くこと"""
+    import gas_client as gc
+
+    assert gc.parse_trigger_spec("every-10m")["value"] == 10
+    assert gc.parse_trigger_spec("every-6h")["value"] == 6
+    assert gc.parse_trigger_spec("daily-9")["unit"] == "daily"
+    assert gc.parse_trigger_spec("on-edit")["event_type"] == "ON_EDIT"
+    with pytest.raises(ValueError):
+        gc.parse_trigger_spec("every-7m")
+    with pytest.raises(ValueError):
+        gc.parse_trigger_spec("daily-25")
+
+    js_add = gc.build_trigger_helper_js("add", func_name="syncDaily", spec="daily-8")
+    assert "syncDaily" in js_add and "everyDays(1).atHour(8)" in js_add and "duplicate: true" in js_add
+    js_list = gc.build_trigger_helper_js("list")
+    assert "ScriptApp.getProjectTriggers()" in js_list
+    js_del = gc.build_trigger_helper_js("delete", func_name="syncDaily")
+    assert "ScriptApp.deleteTrigger" in js_del
+
+    # manage_triggers が一時ファイル注入→実行→必ず除去すること
+    client = gc.GasClient.__new__(gc.GasClient)
+    files_state = [{"name": "Code", "type": "SERVER_JS", "source": "function syncDaily() {}"}]
+    client.resolve_script_id = lambda p: "SID_TRG"
+    client.get_content = lambda sid, use_cache=False: {"files": list(files_state)}
+
+    def fake_update(sid, flist, backup_reason=None):
+        files_state[:] = list(flist)
+        return {"ok": True}
+
+    client.update_content = fake_update
+    seen_during_run = {}
+
+    def fake_run(sid, fn, args=None, keep_runner=False, fast=False):
+        seen_during_run["has_tmp"] = any(f["name"] == "__gm_triggers_tmp" for f in files_state)
+        return {"ok": True, "result": [{"id": "t1", "handler": "syncDaily", "eventType": "CLOCK", "source": "CLOCK"}]}
+
+    client.run_function = fake_run
+    res = client.manage_triggers("MyProj", action="list")
+    assert res["ok"] is True and len(res["result"]) == 1
+    assert seen_during_run["has_tmp"] is True
+    assert all(f["name"] != "__gm_triggers_tmp" for f in files_state)
+

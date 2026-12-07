@@ -400,3 +400,67 @@ def test_finder_search_and_ai_shelf_prompt_covers_all_searchable_sheet_shelves(f
     ]
     missing = [nm for nm in searchable_sheet if nm not in prompt]
     assert missing == [], missing
+
+
+def test_header_merge_shelf_and_sheet_prefix_clause(finder):
+    import gas_ws_ask as A
+
+    tb = {
+        "header_row": 2,
+        "data": "3-10",
+        "last_col": "F",
+        "columns": [
+            {"col": "A", "name": "No"},
+            {"col": "B", "name": "電話"},
+            {"col": "C", "name": "氏名"},
+        ],
+    }
+    p_hm = A.plan("2段見出しを結合して中央揃えに", finder, table=tb)
+    assert p_hm.fire and p_hm.ops == [{"shelf": "header.merge", "rows": 2, "align": "center"}]
+
+    p_pref = A.plan("顧客の表で、電話番号の書き方をそろえて", finder, table=tb, sheets=["顧客", "受注"], cur_sheet="受注")
+    assert p_pref.fire and p_pref.ops[0]["shelf"] == "phone.fix"
+    assert p_pref.ops[0].get("col") == "電話"
+
+
+def test_ws_grow_extracts_unresolved_and_applies_portable_phrases(tmp_path):
+    import json
+
+    ask_log = tmp_path / ".ws_ask_misses.tsv"
+    api_log = tmp_path / ".ws_api_uses.tsv"
+    phrases_file = tmp_path / "combo_phrases.json"
+    phrases_file.write_text("{}", encoding="utf-8")
+
+    ask_log.write_text(
+        "\n".join([
+            # 既に解決済みの依頼（除外されるべき）
+            "2026-12-07 10:00:00\tmcp_ai\t2段見出しを結合して\tAIで通った\t\t[{\"shelf\":\"header.merge\"}]",
+            # 未解決かつ汎用定型 ops（portable 候補 → --apply で登録される）
+            "2026-12-07 10:01:00\tmcp_ai\t見栄えをよしなにして\tAIで通った\t\t[{\"shelf\":\"tidy\"}]",
+            "2026-12-07 10:02:00\tmcp_ai\t見栄えをよしなにして\tAIで通った\t\t[{\"shelf\":\"tidy\"}]",
+            # 未解決だが特定セル依存（rule_candidates へ分類され、--apply では登録されない）
+            "2026-12-07 10:03:00\tmcp_ai\t謎の独自計算をして\tAIで通った\t\t[{\"shelf\":\"write\",\"cells\":{\"K2\":\"=SUM(D3:D10)\"}}]",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    api_log.write_text("2026-12-07\tmergeCells\t2段見出しの結合\n", encoding="utf-8")
+
+    res = gas_ws_check.grow_from_logs(
+        limit=10,
+        apply_phrases=True,
+        ask_misses_path=ask_log,
+        api_uses_path=api_log,
+        phrases_path=phrases_file,
+    )
+    assert res["already_solved"] == 1
+    assert res["portable_total"] == 1
+    assert res["rule_total"] == 1
+    assert res["applied"] == ["見栄えをよしなにして"]
+    saved = json.loads(phrases_file.read_text(encoding="utf-8"))
+    assert saved == {"見栄えをよしなにして": [{"shelf": "tidy"}]}
+
+    report = gas_ws_check.format_grow_report(res)
+    assert "Workspace 棚当て自己育成レポート" in report
+    assert "見栄えをよしなにして" in report
+    assert "謎の独自計算をして" in report
+    assert "mergeCells: 1 回" in report

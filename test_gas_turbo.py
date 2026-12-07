@@ -123,8 +123,8 @@ def test_turbo_runner_basic_values_and_undo():
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
 @pytest.mark.parametrize("body,exp_code,exp_detail_sub", [
-    ('sheet.getRange("A1").createTextFinder("x");', "UNSUPPORTED_METHOD", "Range.createTextFinder"),
-    ('try { sheet.getRange("A1").createTextFinder("x"); } catch (e) {}', "UNSUPPORTED_METHOD", "Range.createTextFinder"),
+    ('sheet.getRange("A1").protect();', "UNSUPPORTED_METHOD", "Range.protect"),
+    ('try { sheet.getRange("A1").protect(); } catch (e) {}', "UNSUPPORTED_METHOD", "Range.protect"),
     ('GmailApp.sendEmail("a@example.com", "s", "b");', "EXTERNAL_GLOBAL", "GmailApp.sendEmail"),
     ('ss.getSheetByName("別シート");', "OTHER_SHEET", "別シート"),
     ('var d = new Date();', "DATE_UNSUPPORTED", "new Date"),
@@ -201,7 +201,7 @@ def test_try_script_logs_guards_and_core_fallbacks(tmp_path, monkeypatch):
     many = [f"S{i}" for i in range(D.TURBO_MAX_PREFETCH_SHEETS + 2)]
     assert runner._try_script(st, tgt, {"shelf": "script", "sheets": many, "code": 'return 1;'}) is None
     # 4. コアからの UNSUPPORTED_METHOD
-    assert runner._try_script(st, tgt, {"shelf": "script", "code": 'sheet.getRange("A1").createTextFinder("x");'}) is None
+    assert runner._try_script(st, tgt, {"shelf": "script", "code": 'sheet.getRange("A1").protect();'}) is None
     # 5. NOOP 成功
     res = runner._try_script(st, tgt, {"shelf": "script", "code": 'return sheet.getRange("B2").getValue();'})
     assert res and res["ok"] is True and res["script_fast"] is True
@@ -434,7 +434,7 @@ def test_turbo_dry_run_never_falls_back_to_live_write(tmp_path, monkeypatch):
     st = {}
     tgt = {"id": "SS_DRY2", "name": "テストブック", "kind": "sheet", "sheet": "データ"}
 
-    r_unsup = runner._try_script(st, tgt, {"shelf": "script", "code": 'sheet.getRange("A1").createTextFinder("x");'}, dry_run=True)
+    r_unsup = runner._try_script(st, tgt, {"shelf": "script", "code": 'sheet.getRange("A1").protect();'}, dry_run=True)
     assert r_unsup is not None and r_unsup["ok"] is False and r_unsup["dry_run"] is True and r_unsup["blocked"] is True
     r_deny = runner._try_script(st, tgt, {"shelf": "script", "code": 'GmailApp.sendEmail("a","b","c");'}, dry_run=True)
     assert r_deny is not None and r_deny["ok"] is False and r_deny["dry_run"] is True and r_deny["blocked"] is True
@@ -2357,6 +2357,330 @@ def test_phase4_6_text_format_runs_and_cell_parity():
     }
     mgr._prime_before()
     assert saved["last_sheet_values"]["SS_LG:大表"]["_bounds"] == "200,1,205,2"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_turbo_text_finder_find_and_replace():
+    """TextFinder（findAll/findNext/replaceAllWith/正規表現/大文字小文字/数式保護）がターボ上で動くこと"""
+    pre = _sample_sheet()
+    pre["sheets"][0]["data"][0]["rowData"].append({
+        "values": [
+            {"userEnteredValue": {"stringValue": "Alpha-01"}, "effectiveValue": {"stringValue": "Alpha-01"}, "formattedValue": "Alpha-01"},
+            {"userEnteredValue": {"stringValue": "alpha-02"}, "effectiveValue": {"stringValue": "alpha-02"}, "formattedValue": "alpha-02"},
+        ]
+    })
+    job = {
+        "src": (
+            'function __ws_script__() {\n'
+            '  var sh = SpreadsheetApp.getActiveSheet();\n'
+            '  var found = sh.getRange("A1:B4").createTextFinder("alpha").findAll();\n'
+            '  var exact = sh.createTextFinder("Alpha-01").matchCase(true).matchEntireCell(true).findNext();\n'
+            '  var n = sh.getRange("A4:B4").createTextFinder("alpha-\\\\d+").useRegularExpression(true).replaceAllWith("OK");\n'
+            '  return found.length + "|" + (exact ? exact.getA1Notation() : "") + "|" + n + "|" + sh.getRange("A4").getValue();\n'
+            '}\n'
+        ),
+        "name": "__ws_script__",
+        "ssId": "SS1",
+        "sheetName": "データ",
+        "selection": "",
+        "pre": pre,
+    }
+    out = D.run_script_core(job)
+    assert out["kind"] == "done"
+    assert out["retText"] == "2|A4|2|OK"
+    assert len(out["requests"]) >= 2
+    assert len(out["undo"]) >= 2
+
+    # 数式セルに対する非 matchFormulaText 置換は安全にフォールバックすること
+    job_fml = {
+        "src": (
+            'function __ws_script__() {\n'
+            '  var sh = SpreadsheetApp.getActiveSheet();\n'
+            '  return sh.getRange("B3").createTextFinder("100").replaceAllWith("200");\n'
+            '}\n'
+        ),
+        "name": "__ws_script__",
+        "ssId": "SS1",
+        "sheetName": "データ",
+        "selection": "",
+        "pre": pre,
+    }
+    out_fml = D.run_script_core(job_fml)
+    assert out_fml["kind"] == "fallback"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_turbo_copy_to_values_format_and_normal():
+    """Range.copyTo（値のみ・書式のみ・通常コピー・1x1展開）がターボ上で動き、数式通常コピーは安全にフォールバックすること"""
+    pre = _sample_sheet()
+    pre["sheets"][0]["data"][0]["rowData"][1]["values"][0]["userEnteredFormat"] = {
+        "backgroundColorStyle": {"rgbColor": {"red": 1, "green": 1, "blue": 0}}
+    }
+    job = {
+        "src": (
+            'function __ws_script__() {\n'
+            '  var sh = SpreadsheetApp.getActiveSheet();\n'
+            '  sh.getRange("A2:B2").copyTo(sh.getRange("D2"));\n'
+            '  sh.getRange("B3").copyTo(sh.getRange("E3"), { contentsOnly: true });\n'
+            '  return sh.getRange("D2").getValue() + "|" + sh.getRange("E2").getValue() + "|" + sh.getRange("E3").getValue() + "|" + sh.getRange("D2").getBackground();\n'
+            '}\n'
+        ),
+        "name": "__ws_script__",
+        "ssId": "SS1",
+        "sheetName": "データ",
+        "selection": "",
+        "pre": pre,
+    }
+    out = D.run_script_core(job)
+    assert out["kind"] == "done"
+    assert out["retText"] == "A|100|100|#ffff00"
+
+    # 数式セルの通常 copyTo（相対参照シフトが必要）は安全側でフォールバック
+    job_fml = {
+        "src": (
+            'function __ws_script__() {\n'
+            '  var sh = SpreadsheetApp.getActiveSheet();\n'
+            '  sh.getRange("B3").copyTo(sh.getRange("D3"));\n'
+            '}\n'
+        ),
+        "name": "__ws_script__",
+        "ssId": "SS1",
+        "sheetName": "データ",
+        "selection": "",
+        "pre": pre,
+    }
+    assert D.run_script_core(job_fml)["kind"] == "fallback"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_turbo_struct_ops_with_non_overlapping_merges_and_filter():
+    """結合セル・フィルタと交差しない位置の行挿入/削除はターボ完走し、交差する位置は安全にフォールバックすること"""
+    pre = _sample_sheet()
+    # 1〜2行目に縦結合（A1:A2）、1〜3行目に基本フィルタを設定
+    pre["sheets"][0]["merges"] = [
+        {"sheetId": 101, "startRowIndex": 0, "endRowIndex": 2, "startColumnIndex": 0, "endColumnIndex": 1}
+    ]
+    pre["sheets"][0]["basicFilter"] = {
+        "range": {"sheetId": 101, "startRowIndex": 0, "endRowIndex": 3, "startColumnIndex": 0, "endColumnIndex": 2}
+    }
+    # フィルタ・結合の下（4行目）への行挿入は完走すること
+    job_ok = {
+        "src": (
+            'function __ws_script__() {\n'
+            '  var sh = SpreadsheetApp.getActiveSheet();\n'
+            '  sh.insertRowAfter(4);\n'
+            '  return sh.getMaxRows();\n'
+            '}\n'
+        ),
+        "name": "__ws_script__",
+        "ssId": "SS1",
+        "sheetName": "データ",
+        "selection": "",
+        "pre": pre,
+    }
+    out_ok = D.run_script_core(job_ok)
+    assert out_ok["kind"] == "done"
+    assert out_ok["retText"] == "21"
+
+    # 結合を分断する位置（2行目への挿入）は安全側でフォールバックすること
+    job_ng = {
+        "src": (
+            'function __ws_script__() {\n'
+            '  var sh = SpreadsheetApp.getActiveSheet();\n'
+            '  sh.insertRowBefore(2);\n'
+            '}\n'
+        ),
+        "name": "__ws_script__",
+        "ssId": "SS1",
+        "sheetName": "データ",
+        "selection": "",
+        "pre": pre,
+    }
+    assert D.run_script_core(job_ng)["kind"] == "fallback"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_turbo_append_row_auto_expands_grid():
+    """行・列が上限に達したシートで appendRow が appendDimension を自動発行して完走すること"""
+    pre = _sample_sheet()
+    pre["sheets"][0]["properties"]["gridProperties"]["rowCount"] = 3
+    pre["sheets"][0]["properties"]["gridProperties"]["columnCount"] = 2
+    job = {
+        "src": (
+            'function __ws_script__() {\n'
+            '  var sh = SpreadsheetApp.getActiveSheet();\n'
+            '  sh.appendRow(["新規", 999, "追加列"]);\n'
+            '  return sh.getMaxRows() + "x" + sh.getMaxColumns() + ":" + sh.getRange("C4").getValue();\n'
+            '}\n'
+        ),
+        "name": "__ws_script__",
+        "ssId": "SS1",
+        "sheetName": "データ",
+        "selection": "",
+        "pre": pre,
+    }
+    out = D.run_script_core(job)
+    assert out["kind"] == "done"
+    assert out["retText"] == "4x3:追加列"
+    assert any("appendDimension" in r for r in out["requests"])
+    assert any("deleteDimension" in u for u in out["undo"])
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_turbo_warm_worker_repeated_calls():
+    """常駐 Node.js ワーカーが複数ジョブで再利用され、終了後も自動再起動して動作すること"""
+    job = {
+        "src": 'function __ws_script__() { return SpreadsheetApp.getActiveSheet().getRange("B2").getValue(); }',
+        "name": "__ws_script__",
+        "ssId": "SS1",
+        "sheetName": "データ",
+        "selection": "",
+        "pre": _sample_sheet(),
+    }
+    out1 = D.run_script_core(job)
+    pid1 = D._TURBO_WORKER["proc"].pid if D._TURBO_WORKER.get("proc") else None
+    out2 = D.run_script_core(job)
+    pid2 = D._TURBO_WORKER["proc"].pid if D._TURBO_WORKER.get("proc") else None
+    assert out1["kind"] == "done" and out1["retText"] == "100"
+    assert out2["kind"] == "done" and out2["retText"] == "100"
+    assert pid1 is not None and pid1 == pid2
+    D.close_turbo_worker()
+    assert D._TURBO_WORKER.get("proc") is None
+    out3 = D.run_script_core(job)
+    assert out3["kind"] == "done" and out3["retText"] == "100"
+
+
+def test_direct_shelves_dry_run_preview_and_freeze_merge_guard(tmp_path, monkeypatch):
+    """DIRECT_SHELVES の dry_run が書込ゼロでプレビューを返し、freeze の結合跨ぎが事前 Skip されること"""
+    log_file = tmp_path / ".ws_turbo_fallbacks.tsv"
+    monkeypatch.setattr(D, "TURBO_LOG_FILE", log_file)
+
+    class DummyMgr:
+        _script_pre = None
+
+        def _cached_table(self, st, tgt):
+            return {"sheet": "データ", "sheets": ["データ"]}
+
+    runner = D.DirectRunner(DummyMgr())
+    runner.dry_run = True
+    pre = _sample_sheet()
+    pre["sheets"][0]["merges"] = [
+        {"sheetId": 101, "startRowIndex": 0, "endRowIndex": 2, "startColumnIndex": 0, "endColumnIndex": 1}
+    ]
+    calls = []
+
+    def fake_call(st, method, url, params=None, json=None):
+        calls.append(method)
+        return pre
+
+    monkeypatch.setattr(runner, "_call", fake_call)
+    st = {}
+    tgt = {"id": "SS_DRY_DIR", "name": "テストブック", "kind": "sheet", "sheet": "データ"}
+
+    # write 棚のドライランは POST せずに差分プレビューを返すこと
+    res = runner.try_do(st, tgt, [{"shelf": "write", "cells": {"B2": 500}}])
+    assert res is not None and res["ok"] is True and res["dry_run"] is True and res["direct"] is True
+    assert "POST" not in calls
+    assert res["preview"]["valueCells"] == 1
+    assert any("B2: 100 → 500" in d for d in res["diff_cells"])
+
+    # freeze 棚で結合を跨ぐ行固定（1行固定で A1:A2 を分断）は HTTP 400 を叩かず Skip（None）すること
+    runner.dry_run = False
+    calls.clear()
+    res_frz = runner.try_do(st, tgt, [{"shelf": "freeze", "rows": 1}])
+    assert res_frz is None
+    assert "POST" not in calls
+
+
+def test_docs_turbo_look_replace_append_dryrun_and_undo(tmp_path, monkeypatch):
+    """Google Docs API v1 直接化（look / doc.replace / doc.append / dry_run / 指紋付き undo）が安全に動くこと"""
+    log_file = tmp_path / ".ws_turbo_fallbacks.tsv"
+    monkeypatch.setattr(D, "TURBO_LOG_FILE", log_file)
+
+    class DummyMgr:
+        _script_pre = None
+
+        def _cached_table(self, st, tgt):
+            return {}
+
+    doc_state = {
+        "documentId": "DOC_1",
+        "title": "議事録テスト",
+        "body": {
+            "content": [
+                {"startIndex": 0, "endIndex": 1, "sectionBreak": {}},
+                {
+                    "startIndex": 1,
+                    "endIndex": 8,
+                    "paragraph": {
+                        "paragraphStyle": {"namedStyleType": "HEADING_1"},
+                        "elements": [{"startIndex": 1, "endIndex": 8, "textRun": {"content": "定例会議メモ\n"}}],
+                    },
+                },
+                {
+                    "startIndex": 8,
+                    "endIndex": 27,
+                    "paragraph": {
+                        "paragraphStyle": {"namedStyleType": "NORMAL_TEXT"},
+                        "elements": [{"startIndex": 8, "endIndex": 27, "textRun": {"content": "担当は山田と山田（総務）です。\n"}}],
+                    },
+                },
+            ]
+        },
+    }
+    posts = []
+
+    runner = D.DirectRunner(DummyMgr())
+
+    def fake_call(st, method, url, params=None, json=None):
+        if method == "GET":
+            assert url == D.DOCS + "DOC_1"
+            return doc_state
+        posts.append((url, json))
+        return {"replies": []}
+
+    monkeypatch.setattr(runner, "_call", fake_call)
+    st = {}
+    tgt = {"id": "DOC_1", "name": "議事録テスト", "kind": "doc"}
+
+    # 1. Docs API 直接 look（見出し・段落数・アウトラインが actLook_ 互換で返ること）
+    lk = runner.look(st, tgt)
+    assert lk and lk["ok"] is True and lk["direct"] is True
+    assert lk["paragraphs"] == 2
+    assert lk["headings"] == [{"no": 0, "level": 1, "text": "定例会議メモ"}]
+    assert lk["outline"][0].startswith("0: P 定例会議メモ")
+
+    # 2. doc.replace ドライラン（既置換の「山田（総務）」を飛ばして1か所のみ検出し、POST しないこと）
+    runner.dry_run = True
+    r_dry = runner.try_do(st, tgt, [{"shelf": "doc.replace", "find": "山田", "with": "山田（総務）"}])
+    assert r_dry and r_dry["ok"] is True and r_dry["dry_run"] is True and r_dry["direct"] is True
+    assert len(posts) == 0
+    assert "1 か所" in r_dry["changed"][0]
+
+    # 3. doc.replace 本番適用 → batchUpdate + direct_ledger(kind="doc") + 指紋付き undo
+    runner.dry_run = False
+    r_rep = runner.try_do(st, tgt, [{"shelf": "doc.replace", "find": "山田", "with": "山田（総務）"}])
+    assert r_rep and r_rep["ok"] is True and r_rep["backup"] == "D1"
+    assert len(posts) == 1 and posts[0][0] == D.DOCS + "DOC_1:batchUpdate"
+    item = runner.latest(st, "DOC_1")
+    assert item and item["kind"] == "doc" and len(item["undo"]) == 2
+
+    # 4. 手直しなしなら undo 成功、手直しがあれば ok=False で安全停止
+    u_ok = runner.undo(st, item, ok=False)
+    assert u_ok["ok"] is True and item["undone"] is True
+    assert len(posts) == 2
+
+    # 5. doc.append（プレーン追記は直接実行、見出し付き Markdown は安全に None でエンジン送り）
+    posts.clear()
+    r_app = runner.try_do(st, tgt, [{"shelf": "doc.append", "markdown": "次回は12/10です。"}])
+    assert r_app and r_app["ok"] is True and len(posts) == 1
+    assert posts[0][1]["requests"][0]["insertText"]["text"] == "\n次回は12/10です。"
+
+    posts.clear()
+    r_md = runner.try_do(st, tgt, [{"shelf": "doc.append", "markdown": "## 新しい見出し\n- 項目1"}])
+    assert r_md is None and len(posts) == 0
+
+
 
 
 

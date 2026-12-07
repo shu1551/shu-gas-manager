@@ -65,16 +65,8 @@ if (require.main === module) {
 
   const core = createCore();
   const extEval = createOptionalFormulaEval(tryLoadOptionalHyperFormula());
-  const chunks = [];
-
-  process.stdin.on("data", function (c) {
-    chunks.push(c);
-  });
-
-  process.stdin.on("end", function () {
-    let out;
+  const runOneJob = function (raw) {
     try {
-      const raw = Buffer.concat(chunks).toString("utf8");
       const job = JSON.parse(raw);
       const io = {
         http: function () {
@@ -82,18 +74,37 @@ if (require.main === module) {
         }
       };
       if (extEval) io.evalFormula = extEval;
-      out = core.run(job, io);
+      return core.run(job, io);
     } catch (e) {
       const msg = (e && e.message) ? String(e.message) : String(e);
-      out = {
+      return {
         kind: "fallback",
         code: "RUNNER_ERROR",
         detail: msg.slice(0, 120),
         reason: "走り手の失敗: " + msg
       };
     }
-    process.stdout.write(JSON.stringify(out));
-  });
+  };
+
+  if (process.argv.includes("--worker")) {
+    const readline = require("readline");
+    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    rl.on("line", function (line) {
+      if (!line || !line.trim()) return;
+      const out = runOneJob(line);
+      process.stdout.write(JSON.stringify(out) + "\n");
+    });
+  } else {
+    const chunks = [];
+    process.stdin.on("data", function (c) {
+      chunks.push(c);
+    });
+    process.stdin.on("end", function () {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const out = runOneJob(raw);
+      process.stdout.write(JSON.stringify(out));
+    });
+  }
 } else {
   module.exports = {
     createOptionalFormulaEval: createOptionalFormulaEval,

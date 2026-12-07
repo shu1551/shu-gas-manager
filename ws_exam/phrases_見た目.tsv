@@ -67,3 +67,7 @@ borders.group	日付が変わる行の下に二重線の区切り線を引いて
 format	タイトルの本当の色を青に変えて
 format	タイトルの持ちの色を赤に変えて
 cf.dup	重複を黄色で印を付けて
+header.merge	2段見出しを結合して
+header.merge	2行目からの2段見出しを結合して中央揃えに
+?header.merge	親見出しを結合して多段見出しに整えて
+?header.merge	二段見出し 見出しの結合 2段見出し
