@@ -2080,7 +2080,7 @@ console.log(JSON.stringify({ kind: out.kind, ret: out.retText, seenSheets }));
                 "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": pre_m,
             }
         }, ensure_ascii=False).encode("utf-8"),
-        capture_output=True, timeout=15,
+        capture_output=True, timeout=15, cwd=HERE,
     )
     assert p.returncode == 0, p.stderr.decode("utf-8", "replace")
     res = _json.loads(p.stdout.decode("utf-8"))

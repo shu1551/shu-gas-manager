@@ -2178,7 +2178,7 @@ class ComboLocalWatcher:
         except Exception:
             pass
         print(f"[{self._ts_now()}][direct] 受け手を起動 pid={os.getpid()} port={listen_port}")
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         try:
             import gas_ws_agent as _gwa
             _pre_model = os.environ.get("GAS_COMBO_AGENT_MODEL", "").strip() or self.model or "sonnet"

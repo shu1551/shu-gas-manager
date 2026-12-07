@@ -3495,6 +3495,23 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
                 _json.loads(st["cur"])
             except ValueError as je:
                 return f"[NG] 1 文字も書いていません（JSON が壊れる）\n- {p.relative_to(root)}: {je}"
+        elif p.suffix == ".js":
+            node_bin = shutil.which("node")
+            if node_bin:
+                import subprocess as _sp_js
+                kw_js = {"creationflags": 0x08000000} if _os.name == "nt" else {}
+                tmp_js = bak_base / "_syntax_check.js"
+                bak_base.mkdir(parents=True, exist_ok=True)
+                tmp_js.write_text(st["cur"], encoding="utf-8")
+                try:
+                    r_js = _sp_js.run([node_bin, "--check", str(tmp_js)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, **kw_js)
+                    if r_js.returncode != 0:
+                        return f"[NG] 1 文字も書いていません（JS 構文が壊れる）\n- {p.relative_to(root)}: {(r_js.stderr or r_js.stdout).strip()[:240]}"
+                finally:
+                    try:
+                        tmp_js.unlink()
+                    except Exception:
+                        pass
 
     bak_dir = bak_base / _time.strftime("%Y%m%d_%H%M%S")
     bak_dir.mkdir(parents=True, exist_ok=True)
@@ -3522,6 +3539,15 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
     last_file.write_text(_json.dumps({"files": rec}, ensure_ascii=False), encoding="utf-8")
 
     out = [f"[OK] 直しました（{len(plan)} ファイル・{len(edits)} か所）"] + report
+    # GASコンボの部品・ターボコアを直したらテンプレートを自動で同期（0.02秒）
+    rel_paths = [str(p.relative_to(root)).replace("\\", "/") for p in plan]
+    if any(rp == "gas_turbo_core.js" or rp.startswith("combo_ui_parts/") or rp.startswith("combo_server_parts/") for rp in rel_paths):
+        try:
+            import build_combo_templates as _bct
+            _bct.build_all()
+            out.append("テンプレート同期: 済み（build_combo_templates）")
+        except Exception as e_bct:
+            out.append(f"テンプレート同期: 失敗（{e_bct}）")
     if any(p.suffix == ".py" for p in plan):
         out.append(_reload())
 
@@ -3545,11 +3571,43 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
                 continue
             if any(_re.search(rf"^\s*(import|from)\s+[\w., ]*\b{_re.escape(s)}\b", src, _re.M) for s in stems):
                 tests.append(tf.name)
+        for rp in rel_paths:
+            if rp in ("gas_turbo_core.js", "gas_turbo_runner.js") or rp.startswith("combo_ui_parts/"):
+                for tn in ("test_gas_turbo.py", "test_gas_ws_combo.py"):
+                    if tn not in tests and (root / tn).is_file():
+                        tests.append(tn)
+            elif rp == "combo_planner_template.js":
+                for tn in ("test_gas_ws_ask.py", "test_gas_ws_parity.py"):
+                    if tn not in tests and (root / tn).is_file():
+                        tests.append(tn)
+            elif rp.startswith("ws_shelves/") or rp.startswith("ws_exam/"):
+                for tn in ("test_gas_ws_find.py", "test_gas_ws_catalog.py"):
+                    if tn not in tests and (root / tn).is_file():
+                        tests.append(tn)
+            elif rp.startswith("ws_browser_ext/"):
+                if "test_gas_ws_browser.py" not in tests and (root / "test_gas_ws_browser.py").is_file():
+                    tests.append("test_gas_ws_browser.py")
         args = tests or None
         if not tests:
             out.append("試験: 直したモジュールを読み込む試験が無いので回していません（全部なら test=\"all\"）")
     if args is not None and run_tests is not None:
-        out.append(run_tests(args))
+        t_res = run_tests(args)
+        out.append(t_res)
+        # 全試験（args == []）に合格したら publish 用の合格スタンプを自動更新
+        if args == [] and str(t_res).startswith("[OK]"):
+            try:
+                import hashlib as _hl
+                import subprocess as _sp_st
+                kw_st = {"creationflags": 0x08000000} if _os.name == "nt" else {}
+                h_st = _hl.sha1()
+                for c_g in (["rev-parse", "HEAD"], ["diff", "HEAD"]):
+                    r_g = _sp_st.run(["git", "-C", str(root)] + c_g, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, **kw_st)
+                    h_st.update((r_g.stdout or "").encode("utf-8", "replace"))
+                    h_st.update(b"\0")
+                st_f = _P(tempfile.gettempdir()) / "gas_manager_test_ok.json"
+                st_f.write_text(_json.dumps({"fp": h_st.hexdigest()[:16], "scope": "full", "ts": _time.time()}, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
     out.append(f"（全体 {_time.perf_counter() - t0:.1f} 秒・戻すなら py_fix(undo=True)）")
     return "\n".join(x for x in out if x)
 
@@ -3570,8 +3628,11 @@ def py_fix(edits: list | str = "", test: str = "", undo: bool = False) -> str:
 
 
 def _py_fix_run_tests(args):
-    return _run_repo_check([sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", "--tb=short"] + list(args),
-                           "試験")
+    return _run_repo_check(
+        [sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", "--tb=short"]
+        + _pytest_worker_args(list(args)) + list(args),
+        "試験",
+    )
 
 
 @mcp.tool()

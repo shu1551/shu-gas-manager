@@ -1506,7 +1506,9 @@ def test_direct_watch_server_blocks_external_origin_and_allows_fixed_ext(monkeyp
             assert r.headers.get("Access-Control-Allow-Origin") == ext_origin
     finally:
         try:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/stop", timeout=2).read()
+            btok = combo_mod.BRIDGE_TOKEN_PATH.read_text(encoding="utf-8").strip() if combo_mod.BRIDGE_TOKEN_PATH.exists() else ""
+            sreq = urllib.request.Request(f"http://127.0.0.1:{port}/stop", headers={"X-Combo-Token": btok} if btok else {})
+            urllib.request.urlopen(sreq, timeout=2).read()
         except Exception:
             pass
         th.join(timeout=3)

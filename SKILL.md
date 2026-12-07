@@ -85,10 +85,10 @@ Google Apps Script (GAS) および Google スプレッドシート／ドキュ�
 | **一括修正・同期** | `gas('batch <p> <ops_json>')` / `gas('push <p> <dir> --deploy')` / `gas('pull <p> <dir>')` | アトミック一括置換・ローカル同期 |
 | **診断・レシピ・骨格・UI** | `gas('dock <p>')` / `gas('recipe <p>')` / `gas('scaffold <p>')` / `gas('skin <p>')` / `gas('xray <p>')` | 総合診断・高速化・骨格・デザイン・レントゲン |
 | **実行・ベンチ・復元** | `gas('run <p> <fn>')` / `gas('bench <p> <fn>')` / `gas('diff-prod <p>')` / `gas('restore-version <p> <v>')` | リモート実行・速度計測・本番差分・バージョン復元 |
-| **別名・環境点検** | `gas('alias <名> <id>')` / `gas('aliases')` / `gas('setup --open')` | コンテナバインド紐付け・認証点検 |
+| **別名・トリガー・環境点検** | `gas('alias <名> <id>')` / `gas('alias discover [--apply]')` / `gas('triggers <p> ...')` / `gas('setup --open')` | コンテナバインド自動発見・トリガー重複防止管理・認証点検 |
 | **GASコンボ＆マイマクロ** | `gas('combo window')` / `gas('combo quick <id> list|run <名>')` | 配備・マイマクロ一覧/実行・言い方登録 (`combo phrase`) |
-| **Workspace 棚育成・検査** | `gas('ws-check')` / `gas('ws-misses [limit]')` / `gas('ws-turbo-stats [limit]')` | 全 182 棚の札/ガード検査・外れ/api逃げ集計・GASターボ成功率とフォールバック理由集計 |
-| **道具を直す（直す→読み直し→撃つ→試験）** | `gas('py-func <file> <fn>')` / `gas('py-patch ...')` → `reload_tools` → `ws_do` / `gas('combo plan "頼み" ...')` → `gas('test [ファイル|-k 語]')` / `gas('publish-check')` | 台本を書かずに MCP の中で回す。`combo plan` は撃たずに棚当ての読みだけ・`combo watch` で受け手の起こし直し・push の前に `publish-check` を 1 回 |
+| **Workspace 棚育成・検査** | `gas('ws-check')` / `gas('ws-misses [limit]')` / `gas('ws-grow [limit] [--apply]')` / `gas('ws-turbo-stats [limit]')` | 全 183 棚の札/ガード検査・外れ集計・AI正解からの自己育成・GASターボ統計 |
+| **道具を直す・上げる（最速 1 発）** | `py_fix(edits=[...], test="")` → `gas('publish "<msg>"')` | **道具本体の改修は `edit_file` + `reload_tools` に分けず必ず `py_fix` 1 発**（構文検査・テンプレート自動同期・再読込・関連試験・全試験時は合格スタンプ発行まで完結）。GitHub 反映は `gas('publish "<msg>"')` 1 発（公開物検査＋構文検査＋合格スタンプ/差分試験→`add/commit/push`） |
 | **ブラウザ連動・最近一覧** | `gas('ws-active [--recent]')` / `gas('ws-recent [limit]')` | 拡張・ウィンドウ検知の診断、Drive の最近開いたファイル一覧 |
 
 #### Workspace 最速 1 発直撃ルール（長考・無駄な往復の禁止）
