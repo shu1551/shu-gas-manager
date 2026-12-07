@@ -715,3 +715,16 @@ def test_py_inspect_includes_import_summary_and_expands_lines(tmp_path):
     assert "[imports: import math as mt]" in out
     assert "return x_99" in out
 
+
+
+def test_ai_turn_tracker_and_budget_warning():
+    """_track_ai_turn が経過秒数・呼出回数を出力し、inspect>=4 で警告を出すこと。"""
+    srv._track_ai_turn(reset=True)
+    s1 = srv._track_ai_turn("inspect")
+    assert "inspect:1 / fix:0" in s1 and "ターン過多注意" not in s1
+    srv._track_ai_turn("inspect")
+    srv._track_ai_turn("inspect")
+    s4 = srv._track_ai_turn("inspect")
+    assert "inspect:4 / fix:0" in s4 and "ターン過多注意" in s4
+    srv._track_ai_turn(reset=True)
+

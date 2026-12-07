@@ -3216,7 +3216,33 @@ def _gas_dispatch(command: str) -> str:
             for a_bt in parts[1:]:
                 if a_bt.isdigit():
                     top_n = max(1, min(50, int(a_bt)))
-            return _py_fix_run_tests([f"--durations={top_n}", "-q"], label=f"遅い試験上位{top_n}件")
+            res_bt = _py_fix_run_tests([f"--durations={top_n}", "-q"], label=f"遅い試験上位{top_n}件")
+            # 上位 5 件の遅いテストの定義行範囲を自動添付し、場所探しの追加ターンを省く
+            locs = []
+            seen_t = set()
+            for ln_bt in res_bt.splitlines():
+                m_bt = re.search(r"([0-9.]+s)\s+call\s+(test_[\w./\\-]+\.py)::([A-Za-z_]\w*)", ln_bt)
+                if not m_bt:
+                    continue
+                sec_s, tf_rel, fn_nm = m_bt.group(1), m_bt.group(2).replace("\\", "/"), m_bt.group(3)
+                if (tf_rel, fn_nm) in seen_t:
+                    continue
+                seen_t.add((tf_rel, fn_nm))
+                tp_bt = root_dir / tf_rel
+                if tp_bt.is_file():
+                    try:
+                        tree_bt = ast.parse(tp_bt.read_text(encoding="utf-8-sig", errors="replace"))
+                        for nd_bt in tree_bt.body:
+                            if isinstance(nd_bt, (ast.FunctionDef, ast.AsyncFunctionDef)) and nd_bt.name == fn_nm:
+                                locs.append(f"- {sec_s} {tf_rel}:L{nd_bt.lineno}-L{getattr(nd_bt, 'end_lineno', nd_bt.lineno)} ({fn_nm})")
+                                break
+                    except Exception:
+                        pass
+                if len(locs) >= 5:
+                    break
+            if locs:
+                res_bt += "\n[上位テスト定義位置（そのまま py_inspect の targets に指定可）]\n" + "\n".join(locs)
+            return res_bt
 
         if sub in ("publish-check", "publish_check"):
             fast_mode = "--fast" in parts
@@ -4329,7 +4355,31 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
             except Exception:
                 pass
     out.append(f"（全体 {_time.perf_counter() - t0:.1f} 秒・戻すなら py_fix(undo=True)）")
+    out.append(_track_ai_turn("fix"))
     return "\n".join(x for x in out if x)
+
+
+def _track_ai_turn(kind: str = "", reset: bool = False) -> str:
+    """AI の経過時間・ツール呼出回数を可視化し、小出し調査やターン浪費を毎ターン自己検知させる。"""
+    import time as _t
+    now = _t.time()
+    st = globals().setdefault("_AI_TURN_STATE", {"start_ts": now, "last_ts": now, "inspect": 0, "fix": 0})
+    if reset or (now - st.get("last_ts", now) > 600):
+        st["start_ts"] = now
+        st["last_ts"] = now
+        st["inspect"] = 0
+        st["fix"] = 0
+        if reset:
+            return ""
+    st["last_ts"] = now
+    if kind in ("inspect", "fix"):
+        st[kind] = st.get(kind, 0) + 1
+    elapsed = int(max(0, now - st.get("start_ts", now)))
+    ic, fc = st.get("inspect", 0), st.get("fix", 0)
+    warn = ""
+    if ic >= 4 or elapsed >= 120:
+        warn = " | ⚠️ ターン過多注意: 調査は並列一括で切り上げ py_fix_batch へ移行"
+    return f"[⏱ 経過 {elapsed}s | inspect:{ic} / fix:{fc}{warn}]"
 
 
 def _py_fix_batch_core(edits, test="auto", force_large=False, root=None, reload_fn=None, run_tests=None):
@@ -4798,7 +4848,7 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
             sec_txt = "\n".join(kept_sec)
         total_chars += len(sec_txt)
         sections.append(sec_txt)
-    return "\n\n".join(sections)
+    return "\n\n".join(sections) + "\n" + _track_ai_turn("inspect")
 
 @mcp.tool()
 @safe_tool
