@@ -2171,7 +2171,8 @@ def _gas_dispatch(command: str) -> str:
             "  py-func <file> <func>             - Pythonコード内関数定義抽出\n"
             "  py-patch <file> <func> <t> <r>    - Pythonコード内安全ピンポイント置換\n"
             "  test [ファイル|-k 語|--durations=N] - 道具の試験（pytest・並べて回す・通信なし）。引数なしで全部\n"
-            "  publish-check                     - 公開前の点検（公開物の検査＋全部の試験）。push の前に 1 回\n"
+            "  publish-check [--fast]            - 公開前の点検（公開物の検査＋試験。--fastで変更関連テストのみ）\n"
+            "  publish <msg> [--full|--no-test]  - 公開前検査→差分テスト→add/commit/pushを1発で最速実行\n"
         )
 
     if sub == "setup":
@@ -3053,14 +3054,108 @@ def _gas_dispatch(command: str) -> str:
         return _run_repo_check([sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider",
                                 "--tb=short"] + _pytest_worker_args(extra) + extra, "試験")
 
-    if sub in ("publish-check", "publish_check"):
-        # publish_check.py は公開物の検査だけ（試験は回さない）。push の前の 1 回で済むよう、全部の試験も続けて回す
-        chk = _run_repo_check([sys.executable, str(Path(__file__).resolve().parent / "publish_check.py")] + parts[1:],
-                              "公開物の検査")
+    if sub in ("publish-check", "publish_check", "publish"):
+        import subprocess
+        import time
+        root_dir = Path(__file__).resolve().parent
+        t_pub0 = time.perf_counter()
+
+        def _git_run(args_g):
+            kw_g = {"creationflags": 0x08000000} if os.name == "nt" else {}
+            return subprocess.run(["git", "-C", str(root_dir)] + args_g, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, **kw_g)
+
+        def _pick_changed_tests(changed_paths):
+            picked = []
+            unknown = False
+            for fp in changed_paths:
+                norm = fp.replace("\\", "/").strip()
+                base = Path(norm).name
+                if base.startswith("test_") and base.endswith(".py"):
+                    picked.append(base)
+                elif norm.startswith("combo_ui_parts/") or base in ("combo_sidebar_template.html", "gas_turbo_core.js", "gas_turbo_runner.js"):
+                    picked.extend(["test_gas_turbo.py", "test_gas_ws_combo.py"])
+                elif base == "gas_ws_direct.py":
+                    picked.extend(["test_gas_turbo.py", "test_gas_ws_direct_extra.py"])
+                elif base in ("gas_ws_ask.py", "combo_planner_template.js", "ws_ask_rules.json"):
+                    picked.extend(["test_gas_ws_ask.py", "test_gas_ws_parity.py"])
+                elif base in ("gas_ws_find.py", "gas_ws_check.py") or norm.startswith("ws_shelves/") or norm.startswith("ws_exam/"):
+                    picked.extend(["test_gas_ws_find.py", "test_gas_ws_catalog.py"])
+                elif base == "gas_ws_insights.py":
+                    picked.append("test_gas_ws_insights.py")
+                elif base == "gas_ws_browser.py" or norm.startswith("ws_browser_ext/"):
+                    picked.append("test_gas_ws_browser.py")
+                elif base == "gas_ws_combo.py" or norm.startswith("combo_server_parts/"):
+                    picked.append("test_gas_ws_combo.py")
+                elif base == "gas_mcp_server.py" or base.startswith("gas_client"):
+                    picked.extend(["test_gas_ws_browser.py", "test_gas_mcp_tiers.py"])
+                elif base in ("README.md", "SKILL.md", "WORKSPACE.md"):
+                    continue
+                else:
+                    unknown = True
+            if unknown or not picked:
+                return []
+            seen_t = set()
+            return [t for t in picked if not (t in seen_t or seen_t.add(t)) and (root_dir / t).is_file()]
+
+        st_p = _git_run(["status", "--porcelain"])
+        changed_files = [ln[3:].strip().strip('"') for ln in (st_p.stdout or "").splitlines() if len(ln) >= 4 and not ln.startswith("??")]
+
+        if sub in ("publish-check", "publish_check"):
+            fast_mode = "--fast" in parts
+            chk_args = [a for a in parts[1:] if a != "--fast"]
+            chk = _run_repo_check([sys.executable, str(root_dir / "publish_check.py")] + chk_args, "公開物の検査")
+            if not chk.startswith("[OK]"):
+                return chk
+            t_files = _pick_changed_tests(changed_files) if fast_mode else []
+            lbl = f"差分試験({len(t_files)}本)" if t_files else "全部の試験"
+            return chk + "\n" + _run_repo_check(
+                [sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", "--tb=short"]
+                + _pytest_worker_args(t_files) + t_files,
+                lbl,
+            )
+
+        # sub == "publish": 1発高速 公開前検査 → 差分テスト → add/commit/push
+        full_mode = "--full" in parts
+        no_test = "--no-test" in parts
+        msg_parts = [p for p in parts[1:] if p not in ("--full", "--fast", "--no-test")]
+        commit_msg = " ".join(msg_parts).strip()
+        if not commit_msg:
+            return "コミットメッセージを指定してください: gas('publish \"変更内容\" [--full|--no-test]')"
+        if not changed_files:
+            return "コミット対象の追跡ファイルに変更はありません。"
+        chk = _run_repo_check([sys.executable, str(root_dir / "publish_check.py")], "公開物の検査")
         if not chk.startswith("[OK]"):
             return chk
-        return chk + "\n" + _run_repo_check([sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider",
-                                             "--tb=short"] + _pytest_worker_args([]), "全部の試験")
+        test_res = ""
+        if not no_test:
+            t_files = [] if full_mode else _pick_changed_tests(changed_files)
+            lbl = f"差分試験({len(t_files)}本)" if t_files else "全部の試験"
+            test_res = _run_repo_check(
+                [sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", "--tb=short"]
+                + _pytest_worker_args(t_files) + t_files,
+                lbl,
+            )
+            if not test_res.startswith("[OK]"):
+                return chk + "\n" + test_res
+        br_p = _git_run(["branch", "--show-current"])
+        branch = (br_p.stdout or "").strip() or "main"
+        add_p = _git_run(["add", "-u"])
+        if add_p.returncode != 0:
+            return f"[NG] git add 失敗: {(add_p.stderr or add_p.stdout).strip()}"
+        cm_p = _git_run(["commit", "-m", commit_msg])
+        if cm_p.returncode != 0:
+            return f"[NG] git commit 失敗: {(cm_p.stderr or cm_p.stdout).strip()}"
+        ps_p = _git_run(["push", "origin", branch])
+        if ps_p.returncode != 0:
+            return f"[NG] git push 失敗: {(ps_p.stderr or ps_p.stdout).strip()}"
+        sha_p = _git_run(["rev-parse", "--short", "HEAD"])
+        sha = (sha_p.stdout or "").strip()
+        sec = time.perf_counter() - t_pub0
+        out_lines = [chk]
+        if test_res:
+            out_lines.append(test_res)
+        out_lines.append(f"[OK] push 完了 ({sec:.1f} 秒): {branch} @ {sha} ({len(changed_files)} ファイル)")
+        return "\n".join(out_lines)
 
     if sub in ("ws-check", "ws_check"):
         import gas_ws_catalog
