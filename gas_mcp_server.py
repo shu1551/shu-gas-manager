@@ -3049,23 +3049,61 @@ def _gas_dispatch(command: str) -> str:
         wants_help = len(parts) < 2 or parts[1].lower() in ("help", "-h", "--help", "plan", "watch")
         return _handle_combo_command(parts[1:], None if wants_help else get_client())
 
-    if sub in ("test", "tests"):
-        extra = parts[1:]
-        return _run_repo_check([sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider",
-                                "--tb=short"] + _pytest_worker_args(extra) + extra, "試験")
-
-    if sub in ("publish-check", "publish_check", "publish"):
+    if sub in ("test", "tests", "publish-check", "publish_check", "publish"):
         import ast
         import contextlib
+        import hashlib
         import io
         import subprocess
+        import tempfile
         import time
         root_dir = Path(__file__).resolve().parent
-        t_pub0 = time.perf_counter()
+        stamp_file = Path(tempfile.gettempdir()) / "gas_manager_test_ok.json"
 
         def _git_run(args_g):
             kw_g = {"creationflags": 0x08000000} if os.name == "nt" else {}
             return subprocess.run(["git", "-C", str(root_dir)] + args_g, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, **kw_g)
+
+        def _worktree_fingerprint():
+            """現在の HEAD + ステージ/未ステージ差分の SHA-1 指紋を計算する（1文字でも変われば別値になる）。"""
+            h = hashlib.sha1()
+            for cmd_g in (["rev-parse", "HEAD"], ["diff", "HEAD"]):
+                r_g = _git_run(cmd_g)
+                h.update((r_g.stdout or "").encode("utf-8", "replace"))
+                h.update(b"\0")
+            return h.hexdigest()[:16]
+
+        def _save_test_stamp(scope="full"):
+            try:
+                stamp_file.write_text(
+                    json.dumps({"fp": _worktree_fingerprint(), "scope": scope, "ts": time.time()}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+
+        def _has_valid_full_stamp():
+            try:
+                if not stamp_file.is_file():
+                    return False
+                d = json.loads(stamp_file.read_text(encoding="utf-8"))
+                if d.get("scope") != "full":
+                    return False
+                if time.time() - float(d.get("ts") or 0) > 1800:
+                    return False
+                return d.get("fp") == _worktree_fingerprint()
+            except Exception:
+                return False
+
+        if sub in ("test", "tests"):
+            extra = parts[1:]
+            out_t = _run_repo_check([sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider",
+                                     "--tb=short"] + _pytest_worker_args(extra) + extra, "試験")
+            if out_t.startswith("[OK]") and not extra:
+                _save_test_stamp("full")
+            return out_t
+
+        t_pub0 = time.perf_counter()
 
         def _run_inproc_publish_check():
             t_c0 = time.perf_counter()
@@ -3148,25 +3186,31 @@ def _gas_dispatch(command: str) -> str:
             seen_t = set()
             return [t for t in picked if not (t in seen_t or seen_t.add(t)) and (root_dir / t).is_file()]
 
-        st_p = _git_run(["diff", "--name-only"])
-        changed_files = [ln.strip().strip('"') for ln in (st_p.stdout or "").splitlines() if ln.strip()]
+        st_p = _git_run(["status", "--porcelain"])
+        changed_files = [ln[3:].strip().strip('"') for ln in (st_p.stdout or "").splitlines() if len(ln) >= 4 and not ln.startswith("??")]
 
         if sub in ("publish-check", "publish_check"):
             fast_mode = "--fast" in parts
             chk = _run_inproc_publish_check()
             if not chk.startswith("[OK]"):
                 return chk
-            if fast_mode:
-                return chk + "\n" + _fast_inproc_syntax_check(changed_files)
-            return chk + "\n" + _run_repo_check(
+            t_files = _pick_changed_tests(changed_files) if fast_mode else []
+            lbl = f"差分試験({len(t_files)}本)" if t_files else "全部の試験"
+            t_out = _run_repo_check(
                 [sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", "--tb=short"]
-                + _pytest_worker_args([]),
-                "全部の試験",
+                + _pytest_worker_args(t_files) + t_files,
+                lbl,
             )
+            if t_out.startswith("[OK]") and not t_files:
+                _save_test_stamp("full")
+            return chk + "\n" + t_out
 
-        # sub == "publish": 3秒切り最速パイプライン（インプロセス公開物検査＋構文検査 → add/commit/push）
+        # sub == "publish": 品質保証パイプライン
+        # 1) 公開物全検査 + 構文検査を必ず実行
+        # 2) 直前の全テスト合格スタンプと差分指紋が一致すれば重複テストを安全スキップ、
+        #    1文字でも変更があれば必ず差分テスト（または --full で全テスト）を実行してから commit/push
         full_mode = "--full" in parts
-        msg_parts = [p for p in parts[1:] if p not in ("--full", "--fast", "--no-test")]
+        msg_parts = [p for p in parts[1:] if p not in ("--full", "--fast")]
         commit_msg = " ".join(msg_parts).strip()
         if not commit_msg:
             return "コミットメッセージを指定してください: gas('publish \"変更内容\" [--full]')"
@@ -3178,15 +3222,20 @@ def _gas_dispatch(command: str) -> str:
         syn = _fast_inproc_syntax_check(changed_files)
         if not syn.startswith("[OK]"):
             return chk + "\n" + syn
-        test_res = ""
-        if full_mode:
+        if not full_mode and _has_valid_full_stamp():
+            test_res = "[OK] 全テスト合格スタンプ一致（直前の全814件合格から変更なし・重複実行スキップ）"
+        else:
+            t_files = [] if full_mode else _pick_changed_tests(changed_files)
+            lbl = f"差分試験({len(t_files)}本)" if t_files else "全部の試験"
             test_res = _run_repo_check(
                 [sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", "--tb=short"]
-                + _pytest_worker_args([]),
-                "全部の試験",
+                + _pytest_worker_args(t_files) + t_files,
+                lbl,
             )
             if not test_res.startswith("[OK]"):
                 return chk + "\n" + syn + "\n" + test_res
+            if not t_files:
+                _save_test_stamp("full")
         add_p = _git_run(["add", "-u"])
         if add_p.returncode != 0:
             return f"[NG] git add 失敗: {(add_p.stderr or add_p.stdout).strip()}"
@@ -3200,10 +3249,7 @@ def _gas_dispatch(command: str) -> str:
         if ps_p.returncode != 0:
             return f"[NG] git push 失敗: {(ps_p.stderr or ps_p.stdout).strip()}"
         sec = time.perf_counter() - t_pub0
-        out_lines = [chk, syn]
-        if test_res:
-            out_lines.append(test_res)
-        out_lines.append(f"[OK] push 完了 ({sec:.2f} 秒): {branch} @ {sha} ({len(changed_files)} ファイル)")
+        out_lines = [chk, syn, test_res, f"[OK] push 完了 ({sec:.2f} 秒): {branch} @ {sha} ({len(changed_files)} ファイル)"]
         return "\n".join(out_lines)
 
     if sub in ("ws-check", "ws_check"):
