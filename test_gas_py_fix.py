@@ -576,3 +576,103 @@ def test_py_fix_rolls_back_on_reload_error_and_ws_smart_tests_and_append(tmp_pat
         tmp_path, ["gas_mcp_server.py"], changed_funcs_map={"gas_mcp_server.py": {"ws_do"}}
     )
     assert picked == ["test_gas_ws_167.py", "test_gas_ws_api.py", "test_gas_mcp_tiers.py"]
+
+
+def test_expect_last_auto_snap_and_mismatch_context(tmp_path):
+    """expect_last の ±5 行安全自動スナップと、不一致時の前後±3行コンテキスト提示を検証する。"""
+    p = tmp_path / "mod.py"
+    p.write_text(
+        "def calc():\n"
+        "    a = 1\n"
+        "    b = 2\n"
+        "    c = a + b\n"
+        "    return c\n",
+        encoding="utf-8",
+    )
+    # 1. end_line が 1 行ズレ（L4 指定だが expect_last は L5 の return c）→ 自動補正で成功
+    out_ok = srv._py_fix_core(
+        edits=[],
+        line_edits=[{
+            "file": "mod.py",
+            "start_line": 2,
+            "end_line": 4,
+            "expect_first": "a = 1",
+            "expect_last": "return c",
+            "new_text": "    return 99",
+        }],
+        test="none",
+        root=tmp_path,
+        reload_fn=lambda: "ok",
+    )
+    assert out_ok.startswith("[OK]"), out_ok
+    assert "終了行自動補正 L4→L5" in out_ok
+    assert "return 99" in p.read_text(encoding="utf-8")
+
+    # 2. expect_last が存在しない文字 → ブロックされ前後行プレビューが返る
+    out_ng = srv._py_fix_core(
+        edits=[],
+        line_edits=[{
+            "file": "mod.py",
+            "start_line": 1,
+            "end_line": 2,
+            "expect_first": "def calc():",
+            "expect_last": "nonexistent_line",
+            "new_text": "def calc():\n    return 0",
+        }],
+        test="none",
+        root=tmp_path,
+        reload_fn=lambda: "ok",
+    )
+    assert out_ng.startswith("[NG]"), out_ng
+    assert "expect_last 不一致" in out_ng
+    assert ">> L2:" in out_ng
+
+
+def test_multi_match_preview_and_batch_flat_normalization(tmp_path):
+    """複数一致時のヒット箇所プレビューと py_fix_batch のフラット形式自動正規化を検証する。"""
+    p = tmp_path / "dup.py"
+    p.write_text(
+        "def f1():\n"
+        "    x = 10\n"
+        "    return x\n"
+        "\n"
+        "def f2():\n"
+        "    x = 10\n"
+        "    return x + 1\n",
+        encoding="utf-8",
+    )
+    # 1. 2か所一致時は L2 と L6 の前後文脈プレビューが返る
+    out_dup = srv._py_fix_core(
+        edits=[{"file": "dup.py", "old": "    x = 10", "new": "    x = 20"}],
+        test="none",
+        root=tmp_path,
+        reload_fn=lambda: "ok",
+    )
+    assert out_dup.startswith("[NG]"), out_dup
+    assert "2 か所" in out_dup
+    assert "L2:" in out_dup and "L6:" in out_dup
+
+    # 2. py_fix_batch にフラットな old/new を渡しても自動正規化されて成功する
+    out_batch = srv._py_fix_batch_core(
+        edits=[{"path": "dup.py", "old": "def f1():\n    x = 10", "new": "def f1():\n    x = 20"}],
+        test="none",
+        root=tmp_path,
+        reload_fn=lambda: "ok",
+    )
+    assert out_batch.startswith("[OK]"), out_batch
+    assert "x = 20" in p.read_text(encoding="utf-8")
+
+
+def test_py_inspect_auto_finds_test_functions_without_files(tmp_path):
+    """py_inspect が files 未指定・include_tests=False でも test_ 関数定義を自動発見すること。"""
+    (tmp_path / "app.py").write_text("def hello():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "test_app.py").write_text("def test_hello_case():\n    assert 1 == 1\n", encoding="utf-8")
+    out = srv._py_inspect_core(
+        targets=["test_hello_case"],
+        include_tests=False,
+        include_callers=False,
+        root=tmp_path,
+    )
+    assert "test_app.py:L1-L2 (def test_hello_case)" in out
+    assert "assert 1 == 1" in out
+

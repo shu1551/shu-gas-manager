@@ -3847,11 +3847,31 @@ def _apply_line_edits_to_text(cur_text: str, maj_nl: str, item_list: list,
             exp_l = str(expect_last).strip()
             actual_last = lines[el_i - 1].strip()
             if exp_l not in actual_last:
-                errs.append(
-                    f"line_edits {idx_orig} 本目 {rel_label}: L{el_i} の expect_last 不一致 "
-                    f"(期待: '{exp_l}' / 実際: '{actual_last[:80]}')"
-                )
-                continue
+                # 終了行も ±5 行以内で一意に一致する行があれば安全に自動補正する（1行ズレによるブロック破壊を防止）
+                lo_e = max(sl_i, el_i - 5)
+                hi_e = min(len(lines), el_i + 5)
+                cands_e = [ln_i for ln_i in range(lo_e, hi_e + 1) if exp_l in lines[ln_i - 1].strip()]
+                snapped_e = False
+                if len(cands_e) == 1:
+                    new_el = cands_e[0]
+                    if new_el >= sl_i and not _overlaps_other(sl_i, new_el, idx_orig):
+                        orig_el = el_i
+                        el_i = new_el
+                        snapped_e = True
+                        if notes is not None:
+                            notes.append(f"{rel_label}: 終了行自動補正 L{orig_el}→L{new_el}")
+                if not snapped_e:
+                    ctx_lo = max(1, el_i - 3)
+                    ctx_hi = min(len(lines), el_i + 3)
+                    ctx_lines = "\n".join(
+                        f"  {'>>' if ln_i == el_i else '  '} L{ln_i}: {lines[ln_i - 1][:100]}"
+                        for ln_i in range(ctx_lo, ctx_hi + 1)
+                    )
+                    errs.append(
+                        f"line_edits {idx_orig} 本目 {rel_label}: L{el_i} の expect_last 不一致 "
+                        f"(期待: '{exp_l}' / 実際: '{actual_last[:80]}')\n{ctx_lines}"
+                    )
+                    continue
 
         target_cnt = max(0, el_i - sl_i + 1)
         old_slice_lf = "\n".join(lines[sl_i - 1: el_i])
@@ -4063,6 +4083,22 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
             hits = [str(k) for k, ln in enumerate(st["cur"].splitlines(), 1) if key and key in ln][:5]
             hint = f"（1 行目「{key[:40]}」は {', '.join(hits)} 行目にある）" if hits else "（1 行目も見つからない）"
             hint += _format_near_miss(st["cur"], old_lf, radius=5)
+        elif c > 1:
+            # 複数一致時は各ヒット箇所の行番号と前後1行を提示し、py_inspect無しで即再送できるようにする
+            cur_lines = st["cur"].splitlines()
+            first_ln = old_lf.splitlines()[0] if old_lf.splitlines() else old_lf
+            hit_lns = [k for k, ln in enumerate(cur_lines, 1) if first_ln in ln]
+            if not hit_lns:
+                key = next((ln.strip() for ln in old_lf.splitlines() if ln.strip()), "")
+                hit_lns = [k for k, ln in enumerate(cur_lines, 1) if key and key in ln]
+            if hit_lns:
+                previews = []
+                for hl in hit_lns[:5]:
+                    lo_h = max(1, hl - 1)
+                    hi_h = min(len(cur_lines), hl + 1)
+                    seg = " / ".join(f"L{n}:{cur_lines[n - 1].strip()[:55]}" for n in range(lo_h, hi_h + 1))
+                    previews.append(f"  - {seg}")
+                hint = "\n" + "\n".join(previews)
         errs.append(f"{i} 本目 {f}: 直す前の文が {c} か所{hint}。1 か所に決まるよう前後を足してください")
 
     le_notes = []
@@ -4290,6 +4326,12 @@ def _py_fix_batch_core(edits, test="auto", force_large=False, root=None, reload_
             continue
         reps = entry.get("replacements") or []
         les = entry.get("line_edits") or []
+        # フラット形式（entry 直下に old/new や start_line/append）も自動正規化して1ターン空振りを防ぐ
+        if not reps and not les:
+            if "old" in entry and "new" in entry:
+                reps = [{k: v for k, v in entry.items() if k not in ("path", "file")}]
+            elif "start_line" in entry or entry.get("append"):
+                les = [{k: v for k, v in entry.items() if k not in ("path", "file")}]
         if not reps and not les:
             errs.append(f"{f_idx} ファイル目 ({f_path}): replacements または line_edits が要ります")
             continue
@@ -4377,7 +4419,7 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
                     p = _P(dirpath) / fn
                     rel = str(p.relative_to(root)).replace("\\", "/")
                     if _is_test_rel(rel):
-                        if include_tests and low.endswith(".py") and (rel.count("/") == 0 or rel.startswith("tests/")):
+                        if low.endswith(".py") and (rel.count("/") == 0 or rel.startswith("tests/")):
                             test_files.append((rel, p))
                     else:
                         src_files.append((rel, p))
@@ -4563,12 +4605,20 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
                     if snips:
                         kw_blocks.append(f"### {rel_kw} (@{kw_part})\n" + "\n---\n".join(snips))
                 else:
-                    for rel, p in src_files:
+                    search_pool = list(src_files) + (list(test_files) if sym_part.startswith("test_") else [])
+                    for rel, p in search_pool:
                         for d_rel, s_l, e_l, kind in _find_defs_in_file(rel, p, sym_part):
                             _, lines_kw = _read_lines(p)
                             snips = _extract_kw_snippets(lines_kw, kw_part, s_l, e_l)
                             if snips:
                                 kw_blocks.append(f"### {d_rel}:L{s_l}-L{e_l} ({kind} @{kw_part})\n" + "\n---\n".join(snips))
+                    if not kw_blocks and not sym_part.startswith("test_"):
+                        for rel, p in test_files:
+                            for d_rel, s_l, e_l, kind in _find_defs_in_file(rel, p, sym_part):
+                                _, lines_kw = _read_lines(p)
+                                snips = _extract_kw_snippets(lines_kw, kw_part, s_l, e_l)
+                                if snips:
+                                    kw_blocks.append(f"### {d_rel}:L{s_l}-L{e_l} ({kind} @{kw_part})\n" + "\n---\n".join(snips))
                 sec_kw = f"## Target: {target}\n" + ("\n\n".join(kw_blocks) if kw_blocks else f"（'{kw_part}' に一致する行なし）")
                 total_chars += len(sec_kw)
                 sections.append(sec_kw)
@@ -4576,7 +4626,8 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
         tok_pat = _re.compile(rf"\b{_re.escape(target.split('.')[-1])}\b")
         def_blocks = []
         def_ranges = []
-        for rel, p in src_files:
+        def_search_files = list(test_files) + list(src_files) if target.startswith("test_") else list(src_files)
+        for rel, p in def_search_files:
             for d_rel, s_l, e_l, kind in _find_defs_in_file(rel, p, target):
                 _, lines = _read_lines(p)
                 def_ranges.append((d_rel, s_l, e_l))
@@ -4594,6 +4645,17 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
                         if nested:
                             body.append("内部定義: " + ", ".join(nested[:12]) + (f" 他{len(nested) - 12}件" if len(nested) > 12 else ""))
                 def_blocks.append(f"### {d_rel}:L{s_l}-L{e_l} ({kind})\n" + "\n".join(body))
+        if not def_blocks and not target.startswith("test_"):
+            for rel, p in test_files:
+                for d_rel, s_l, e_l, kind in _find_defs_in_file(rel, p, target):
+                    _, lines = _read_lines(p)
+                    def_ranges.append((d_rel, s_l, e_l))
+                    total_l = e_l - s_l + 1
+                    shown_end = min(e_l, s_l + cur_max_lines - 1)
+                    body = [f"L{n}: {lines[n - 1]}" for n in range(s_l, shown_end + 1)]
+                    if shown_end < e_l:
+                        body.append(f"... (続きは L{shown_end + 1}〜L{e_l} / 全 {total_l} 行 / {d_rel}:L{shown_end + 1}-L{e_l})")
+                    def_blocks.append(f"### {d_rel}:L{s_l}-L{e_l} ({kind})\n" + "\n".join(body))
 
         callers_total = 0
         caller_lines = []

@@ -43,14 +43,18 @@ _lock = threading.Lock()
 _proc = None
 _src_key = None
 _dead = False
+_has_node = None
 
 
 def enabled():
+    global _has_node
     if _dead:
         return False
     if (os.environ.get("GAS_PLANNER") or "").lower() == "py":
         return False
-    return shutil.which("node") is not None
+    if _has_node is None:
+        _has_node = shutil.which("node") is not None
+    return _has_node
 
 
 def _planner_source():
@@ -110,7 +114,7 @@ def plan_js(ask, finder, kind="", table=None, sheets=None, cur_sheet="", last_sc
 
 def reset():
     """棚の元を直した後に、次の頼みで JS を読み直させる（常駐の node を畳む）。"""
-    global _proc
+    global _proc, _has_node
     with _lock:
         if _proc is not None:
             try:
@@ -118,6 +122,7 @@ def reset():
             except Exception:
                 pass
         _proc = None
+        _has_node = None
 
 
 def mark_dead():

@@ -2707,9 +2707,12 @@ def test_inspect_ui_offline_and_mcp_command(mock_client):
     assert res["total_elements_checked"] >= 1
     assert len(res["dangers"]) == 0
 
-    # gas_mcp_server 経由のコマンド呼び出し
-    with patch("gas_mcp_server.get_client", return_value=mock_client):
+    # gas_mcp_server 経由のコマンド呼び出し（実機 Playwright は上で検証済みのため、2回目起動を省き引数連携と整形を検証）
+    with patch("gas_mcp_server.get_client", return_value=mock_client), \
+         patch.object(mock_client, "inspect_ui", return_value=res) as m_ui:
         out = gas_mcp_server.gas("inspect-ui dummy_id Index --theme dark")
+        assert m_ui.called
+        assert m_ui.call_args.kwargs.get("theme") == "dark"
         assert "inspect_ui" in out
         assert "[PASS]" in out
 

@@ -1473,7 +1473,8 @@ def test_direct_watch_server_blocks_external_origin_and_allows_fixed_ext(monkeyp
     th = threading.Thread(target=w.watch, kwargs={}, daemon=True)
     th.start()
     try:
-        # 起動待ち
+        # 起動待ち（bind 完了を待ってから /ping することで未リッスンポートへのタイムアウト空振りを防ぐ）
+        w._ready_ev.wait(2.0)
         for _ in range(30):
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{port}/ping", timeout=0.5).read()
@@ -1910,6 +1911,7 @@ def test_postbox_watcher_resolve_direct_and_http(monkeypatch):
     srv_thread = threading.Thread(target=lambda: w.watch(port=free_port, pid_path=str(Path(__import__("tempfile").mkdtemp()) / "watch.pid")), daemon=True)
     srv_thread.start()
 
+    w._ready_ev.wait(2.0)
     ping_data = None
     for _ in range(100):
         try:

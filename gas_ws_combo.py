@@ -8,6 +8,7 @@ gas_ws_combo.py - GASコンボ ビルダー・インストーラー・PC の AI 
 """
 
 import argparse
+import functools
 import hmac
 import json
 import os
@@ -108,6 +109,7 @@ def _patch_engine_sheets_guards(engine_src):
     return out
 
 
+@functools.lru_cache(maxsize=32)
 def _strip_js_comments_ws(src):
     """文字列・正規表現リテラルを保護しつつ // と /* */ コメントおよび余分な空白行を除去する。"""
     out = []
@@ -1028,6 +1030,7 @@ class ComboLocalWatcher:
         self._last_error = ""
         import threading as _th
         self._ai_lock = _th.Lock()
+        self._ready_ev = _th.Event()
 
     def get_health(self):
         """直結受け手のヘルス情報（稼働時間・直近AI所要時間・バージョン等）を返す。"""
@@ -1941,6 +1944,7 @@ class ComboLocalWatcher:
         listen_port = COMBO_WATCH_PORT if port is None else int(port)
         pid_file = Path(pid_path) if pid_path else WATCH_PID_PATH
         self._started_at = time.time()
+        self._ready_ev.clear()
         # 窓なし（pythonw）で起きたときは標準出力が無い＝書き先を手元のログにする（無いと途中で黙って止まる）
         if sys.stdout is None or sys.stderr is None or Path(sys.executable).name.lower() == "pythonw.exe":
             _log = _open_watch_log()
@@ -2179,6 +2183,7 @@ class ComboLocalWatcher:
             pass
         print(f"[{self._ts_now()}][direct] 受け手を起動 pid={os.getpid()} port={listen_port}")
         threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self._ready_ev.set()
         try:
             import gas_ws_agent as _gwa
             _pre_model = os.environ.get("GAS_COMBO_AGENT_MODEL", "").strip() or self.model or "sonnet"
@@ -2243,9 +2248,22 @@ EXT_FIXED_ID = "mbkcmenmaeaiemdppphmbokhbfckpjhm"
 
 def _is_watch_running(pid_path=None, port=None):
     """PID ファイルと /ping でローカル受け手の実生存を確認する。古い PID ファイルは掃除する。"""
+    import socket
     import urllib.request
     p = Path(pid_path) if pid_path else WATCH_PID_PATH
     listen_port = COMBO_WATCH_PORT if port is None else int(port)
+    # 誰も listen していないポートへの /ping は Windows で timeout まで待つため、bind 可否で 0.1ms 即判定する
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _probe:
+            _probe.bind(("127.0.0.1", listen_port))
+        if p.is_file():
+            try:
+                p.unlink()
+            except Exception:
+                pass
+        return False, None
+    except OSError:
+        pass
     pid_val = None
     if p.is_file():
         try:

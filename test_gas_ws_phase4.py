@@ -53,6 +53,7 @@ def test_watcher_health_streaming_and_pid_guard(tmp_path):
     th.start()
 
     # 起動待ち
+    w._ready_ev.wait(2.0)
     health = None
     for _ in range(40):
         try:

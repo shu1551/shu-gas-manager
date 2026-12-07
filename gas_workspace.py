@@ -2626,12 +2626,23 @@ class WorkspaceManager:
             if res.get("values"):
                 lines.append(f"中身 {res['range']}:")
                 fm = res.get("formulas") or []
-                for i, row in enumerate(res["values"][:60]):
+                vals = res["values"]
+                row_lines = []
+                for i, row in enumerate(vals[:60]):
                     cells = []
                     for j, v in enumerate(row):
                         f = fm[i][j] if i < len(fm) and j < len(fm[i]) else ""
                         cells.append(f"{v}{'  {' + f + '}' if f else ''}")
-                    lines.append("\t".join(cells))
+                    # 行末の空セルを落として無意味な連続タブ（省トークン）を削る
+                    while cells and cells[-1] == "":
+                        cells.pop()
+                    row_lines.append("\t".join(cells))
+                # 末尾の連続する全空行をトリム（途中の空行は行対応維持のため残す）
+                while row_lines and row_lines[-1] == "":
+                    row_lines.pop()
+                lines.extend(row_lines)
+                if len(vals) > 60:
+                    lines.append(f"... (全 {len(vals)} 行中 60 行を表示。続きは range 指定で取得)")
             if res.get("insights"):
                 lines.append("気づき:")
                 for ins in res["insights"][:8]:

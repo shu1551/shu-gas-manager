@@ -343,3 +343,25 @@ def test_format_look_prints_side_lines_after_the_table_lines():
     assert lines[-2:] == res["side"] and lines.index("入力規則: C2:C5 プルダウン（未着手/完了）") > [i for i, x in enumerate(lines) if x.startswith("列:")][0]
     res.pop("side")
     assert "入力規則" not in gw.WorkspaceManager.format_look(res)                      # 無ければ何も出さない
+
+
+def test_format_look_trims_trailing_empty_cells_and_rows():
+    """format_look が行末の空セルタブと末尾連続空行を削り、途中の空行・列位置は維持すること。"""
+    import gas_workspace as _gw
+    res = {
+        "target": {"id": "s1", "name": "表テスト", "kind": "sheet", "url": "https://example.com", "sheet": "Sheet1"},
+        "sheets": [{"name": "Sheet1", "rows": 100, "cols": 26}],
+        "table": None,
+        "range": "A1:Z10",
+        "values": [
+            ["名前", "金額", "", "", "", ""],
+            ["", "", "", "", "", ""],
+            ["A", "100", "", "", "", ""],
+            ["", "", "", "", "", ""],
+            ["", "", "", "", "", ""],
+        ],
+    }
+    out = _gw.WorkspaceManager.format_look(res)
+    body = out.split("中身 A1:Z10:\n", 1)[1].splitlines()
+    assert body == ["名前\t金額", "", "A\t100"]
+
