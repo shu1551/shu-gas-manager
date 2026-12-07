@@ -2193,6 +2193,7 @@ def _gas_dispatch(command: str) -> str:
             "  py-func <file> <func>             - Pythonコード内関数定義抽出\n"
             "  py-patch <file> <func> <t> <r>    - Pythonコード内安全ピンポイント置換\n"
             "  test [ファイル|-k 語|--durations=N] - 道具の試験（pytest・並べて回す・通信なし）。引数なしで全部\n"
+            "  bench-tests [N]                   - 遅いテスト上位 N 件（既定15）を1発計測（シェル不要）\n"
             "  publish-check [--fast]            - 公開前の点検（公開物の検査＋試験。--fastで変更関連テストのみ）\n"
             "  publish <msg> [--full|--no-test]  - 公開前検査→差分テスト→add/commit/pushを1発で最速実行\n"
         )
@@ -3082,7 +3083,7 @@ def _gas_dispatch(command: str) -> str:
         wants_help = len(parts) < 2 or parts[1].lower() in ("help", "-h", "--help", "plan", "watch")
         return _handle_combo_command(parts[1:], None if wants_help else get_client())
 
-    if sub in ("test", "tests", "publish-check", "publish_check", "publish"):
+    if sub in ("test", "tests", "bench-tests", "publish-check", "publish_check", "publish"):
         import ast
         import contextlib
         import hashlib
@@ -3209,6 +3210,13 @@ def _gas_dispatch(command: str) -> str:
 
         st_p = _git_run(["status", "--porcelain"])
         changed_files = _parse_porcelain_paths(st_p.stdout)
+
+        if sub == "bench-tests":
+            top_n = 15
+            for a_bt in parts[1:]:
+                if a_bt.isdigit():
+                    top_n = max(1, min(50, int(a_bt)))
+            return _py_fix_run_tests([f"--durations={top_n}", "-q"], label=f"遅い試験上位{top_n}件")
 
         if sub in ("publish-check", "publish_check"):
             fast_mode = "--fast" in parts
@@ -4164,7 +4172,17 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
         if p.suffix == ".py" and not st["created"]:
             undef_errs = _check_py_undefined_names(st["orig"], st["cur"])
             if undef_errs:
-                return "[NG] 1 文字も書いていません（未定義変数の疑い・NameError 防止）\n" + "\n".join(f"- {p.relative_to(root)}: {u}" for u in undef_errs[:8])
+                # 確認ターンを省くため、そのファイルのトップレベル import 一覧をその場で併記する
+                imp_lines = [
+                    ln.strip() for ln in st["cur"].splitlines()[:60]
+                    if ln.startswith(("import ", "from "))
+                ][:12]
+                imp_hint = ("\n[このファイルの import]\n  " + "\n  ".join(imp_lines)) if imp_lines else ""
+                return (
+                    "[NG] 1 文字も書いていません（未定義変数の疑い・NameError 防止）\n"
+                    + "\n".join(f"- {p.relative_to(root)}: {u}" for u in undef_errs[:8])
+                    + imp_hint
+                )
         pc_path = root / "publish_check.py"
         if pc_path.is_file():
             try:
@@ -4266,10 +4284,22 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
     elif t.lower() in ("all", "全部"):
         args = []
     elif t:
-        args = [
+        raw_args = [
             a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a
             for a in _shlex.split(t, posix=False)
         ]
+        # 存在しない .py テスト名指定による空振り失敗を防ぎ、存在するファイルのみ実行（空なら自動選定へ）
+        args = []
+        skipped_t = []
+        for a in raw_args:
+            if not a.startswith("-") and a.endswith(".py") and "::" not in a and not (root / a).exists():
+                skipped_t.append(a)
+            else:
+                args.append(a)
+        if skipped_t:
+            out.append(f"試験指定の自動補正: 存在しない {', '.join(skipped_t)} を除外")
+        if not args:
+            args = _select_related_tests_for_paths(root, rel_paths, fallback_all=True)
     else:
         changed_funcs_map = {}
         for p_cf, st_cf in plan.items():
@@ -4562,7 +4592,9 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
             sections.append(f"... (max_chars={char_budget} 上限のため残り {left_t} 件を省略: {', '.join(targets[t_idx:])})")
             break
         per_budget = (rem_chars // left_t) if char_budget > 0 else 10**9
-        cur_max_lines = max_lines if char_budget == 0 else min(max_lines, max(8, (per_budget - 400) // 55))
+        # 既定値(80)かつ予算に余裕がある少数ターゲット時のみ最大 160 行まで自動拡張し続き読みターンを省く
+        eff_max_lines = max(max_lines, min(160, (per_budget - 400) // 50)) if (max_lines == 80 and char_budget > 0 and per_budget >= 4500) else max_lines
+        cur_max_lines = max_lines if char_budget == 0 else min(eff_max_lines, max(8 if max_lines >= 8 else max_lines, (per_budget - 400) // 55))
         # 1) 行範囲ターゲット (例: "gas_mcp_server.py:L3900-L3960")
         m_rng = _range_re.match(target)
         if m_rng:
@@ -4644,7 +4676,12 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
                                 nested.append(f"L{n_ln} {m_nest.group(1)} {m_nest.group(2)}")
                         if nested:
                             body.append("内部定義: " + ", ".join(nested[:12]) + (f" 他{len(nested) - 12}件" if len(nested) > 12 else ""))
-                def_blocks.append(f"### {d_rel}:L{s_l}-L{e_l} ({kind})\n" + "\n".join(body))
+                imp_hdr = ""
+                if p.suffix.lower() == ".py":
+                    imps = [ln.strip() for ln in lines[:50] if ln.startswith(("import ", "from "))][:8]
+                    if imps:
+                        imp_hdr = "[imports: " + "; ".join(imps) + "]\n"
+                def_blocks.append(f"### {d_rel}:L{s_l}-L{e_l} ({kind})\n{imp_hdr}" + "\n".join(body))
         if not def_blocks and not target.startswith("test_"):
             for rel, p in test_files:
                 for d_rel, s_l, e_l, kind in _find_defs_in_file(rel, p, target):

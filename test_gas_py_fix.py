@@ -676,3 +676,42 @@ def test_py_inspect_auto_finds_test_functions_without_files(tmp_path):
     assert "test_app.py:L1-L2 (def test_hello_case)" in out
     assert "assert 1 == 1" in out
 
+
+
+def test_undef_shows_imports_and_missing_test_fallback(tmp_path):
+    """未定義変数ブロック時の import 併記と、存在しないテスト名指定の自動補正を検証する。"""
+    p = tmp_path / "m.py"
+    p.write_text("import json as js\n\ndef f():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "test_m.py").write_text("import m\ndef test_ok(): assert m.f() == 1\n", encoding="utf-8")
+
+    # 1. 未定義変数ブロック時に import 一覧が併記される
+    out_ng = srv._py_fix_core(
+        edits=[{"file": "m.py", "old": "    return 1", "new": "    return json.dumps({})"}],
+        test="none",
+        root=tmp_path,
+        reload_fn=lambda: "ok",
+    )
+    assert out_ng.startswith("[NG]") and "import json as js" in out_ng
+
+    # 2. 存在しないテストファイル名が混ざっても除外して実行される
+    ran = []
+    out_ok = srv._py_fix_core(
+        edits=[{"file": "m.py", "old": "    return 1", "new": "    return js.dumps({})"}],
+        test="test_m.py test_nonexistent_xyz.py",
+        root=tmp_path,
+        reload_fn=lambda: "ok",
+        run_tests=lambda args: (ran.append(list(args)), "[OK] 試験")[1],
+    )
+    assert out_ok.startswith("[OK]")
+    assert "test_nonexistent_xyz.py" in out_ok
+    assert ran == [["test_m.py"]]
+
+
+def test_py_inspect_includes_import_summary_and_expands_lines(tmp_path):
+    """py_inspect が import 1行サマリーを添付し、予算に余裕があれば 80 行超も1回で返すこと。"""
+    body = "\n".join(f"    x_{i} = {i}" for i in range(100))
+    (tmp_path / "big.py").write_text(f"import math as mt\n\ndef long_fn():\n{body}\n    return x_99\n", encoding="utf-8")
+    out = srv._py_inspect_core(targets=["long_fn"], include_callers=False, include_tests=False, root=tmp_path)
+    assert "[imports: import math as mt]" in out
+    assert "return x_99" in out
+
