@@ -51,7 +51,7 @@ def test_manifest_matches_registered_tools():
     all_names = list(gas_mcp_server._INITIAL_TOOL_SNAPSHOT.keys())
     problems = gas_mcp_tiers.validate_manifest(all_names)
     assert problems == [], f"マニフェスト不整合: {problems}"
-    assert len(all_names) in (59, 60)
+    assert len(all_names) in (61, 62)
 
 
 def test_core_matches_legacy_core_constant():
@@ -61,7 +61,7 @@ def test_core_matches_legacy_core_constant():
         name for name, meta in manifest["tools"].items() if meta["tier"] == "core"
     }
     assert core_in_manifest == set(gas_mcp_server.CORE_MCP_TOOLS)
-    assert len(core_in_manifest) == 11
+    assert len(core_in_manifest) == 13
 
 
 def test_tier_cumulative_counts():
@@ -73,9 +73,9 @@ def test_tier_cumulative_counts():
     ext_set = gas_mcp_tiers.resolve_allowed_tools(all_names, gas_mcp_tiers.TierConfig(tier="extended"))
     comp_set = gas_mcp_tiers.resolve_allowed_tools(all_names, gas_mcp_tiers.TierConfig(tier="complete"))
 
-    assert len(core_set) == 11
-    assert len(ext_set) == 32
-    assert len(comp_set) == (60 if has_optional else 59)
+    assert len(core_set) == 13
+    assert len(ext_set) == 34
+    assert len(comp_set) == (62 if has_optional else 61)
     assert core_set < ext_set < comp_set
 
 
@@ -164,8 +164,9 @@ def test_domain_filtering_without_explicit_tier_includes_all_tiers():
 # 3. --read-only 4層防御テスト
 # ----------------------------------------------------------------
 
-def test_layer1_registry_exposure_in_read_only_modes():
+def test_layer1_registry_exposure_in_read_only_modes(monkeypatch):
     """第1層: read-only 時の公開ツール数が各ティア期待値と一致し、書き込み系が除去されること"""
+    monkeypatch.delenv("GAS_MCP_PY_FIX", raising=False)
     # core + read-only = 6本
     active_core_ro = gas_mcp_server.apply_runtime_config(
         gas_mcp_tiers.TierConfig(tier="core", read_only=True)

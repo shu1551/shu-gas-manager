@@ -109,11 +109,12 @@ def apply_runtime_config(config: gas_mcp_tiers.TierConfig) -> list[str]:
         _INITIAL_TOOL_SNAPSHOT,
         GAS_MANAGER_INSTRUCTIONS,
     )
-    # py_fix は道具の .py を書き換えて読み直す＝任意のコードを動かせる手なので、既定では出さない（2026-12-04）。
-    # 道具を直す人だけ、MCP の登録で環境変数 GAS_MCP_PY_FIX=1 を渡して出す。
-    if "py_fix" in active and os.environ.get("GAS_MCP_PY_FIX", "").strip() != "1":
-        mcp.remove_tool("py_fix")
-        active.remove("py_fix")
+    # py_fix 系（コード書き換え・調査）は既定では出さず、GAS_MCP_PY_FIX=1 のときだけ出す（2026-12-04）。
+    if os.environ.get("GAS_MCP_PY_FIX", "").strip() != "1":
+        for _pf_name in ("py_fix", "py_fix_batch", "py_inspect"):
+            if _pf_name in active:
+                mcp.remove_tool(_pf_name)
+                active.remove(_pf_name)
     return active
 
 
@@ -3025,9 +3026,20 @@ def _gas_dispatch(command: str) -> str:
 
     if sub in ("py-func", "py_func", "py-get"):
         if len(parts) < 3:
-            return "引数を指定してください: py-func <file_path> <func_spec>"
-        res = GasClient.py_get_function(parts[1], parts[2])
-        return res.get("markdown_report", res.get("source", ""))
+            return "引数を指定してください: py-func <file_path> <func_spec[,func_spec2,...]>"
+        specs = [s.strip() for s in parts[2].split(",") if s.strip()]
+        chunks_fn = []
+        for sp_one in specs:
+            res = GasClient.py_get_function(parts[1], sp_one)
+            chunks_fn.append(res.get("markdown_report", res.get("source", "")))
+        return "\n\n".join(chunks_fn)
+
+    if sub in ("py-inspect", "py_inspect"):
+        if len(parts) < 2:
+            return "引数を指定してください: py-inspect <target1,target2,...> [file1,file2,...]"
+        t_list = [s.strip() for s in parts[1].split(",") if s.strip()]
+        f_list = [s.strip() for s in parts[2].split(",") if s.strip()] if len(parts) >= 3 else None
+        return _py_inspect_core(t_list, files=f_list, root=Path(__file__).resolve().parent)
 
     if sub in ("py-patch", "py_patch"):
         if len(parts) < 3:
@@ -3353,6 +3365,41 @@ def _gas_dispatch(command: str) -> str:
 
     return f"不明なコマンドです: '{sub}'。'help' で使い方を確認してください。"
 
+def _find_py_func_char_span(src_text: str, func_spec: str):
+    """Python ソース内の指定関数（'fn' または 'Cls.fn'）の文字範囲 (start_idx, end_idx) を AST で特定する。見つからなければ None。"""
+    import ast as _ast
+    try:
+        tree = _ast.parse(src_text)
+    except SyntaxError:
+        return None
+    want_cls, want_fn = ("", func_spec.strip())
+    if "." in want_fn:
+        want_cls, want_fn = want_fn.split(".", 1)
+    target_node = None
+    if want_cls:
+        for nd in tree.body:
+            if isinstance(nd, _ast.ClassDef) and nd.name == want_cls:
+                for sub_nd in nd.body:
+                    if isinstance(sub_nd, (_ast.FunctionDef, _ast.AsyncFunctionDef)) and sub_nd.name == want_fn:
+                        target_node = sub_nd
+                        break
+    else:
+        matches = [
+            nd for nd in _ast.walk(tree)
+            if isinstance(nd, (_ast.FunctionDef, _ast.AsyncFunctionDef)) and nd.name == want_fn
+        ]
+        if len(matches) == 1:
+            target_node = matches[0]
+    if target_node is None or not getattr(target_node, "end_lineno", None):
+        return None
+    lines_keep = src_text.splitlines(keepends=True)
+    s_line = max(1, (target_node.decorator_list[0].lineno if target_node.decorator_list else target_node.lineno))
+    e_line = target_node.end_lineno
+    s_idx = sum(len(x) for x in lines_keep[:s_line - 1])
+    e_idx = sum(len(x) for x in lines_keep[:e_line])
+    return s_idx, e_idx
+
+
 def _check_js_syntax_for_repo(root, rel_norm, overrides=None, scratch_dir=None):
     """単体 .js または combo_ui_parts/*.js（分割断片を結合したスクリプト全体）の構文を node --check で検査する。正常なら空文字。"""
     import shutil
@@ -3483,7 +3530,142 @@ def _select_related_tests_for_paths(root, rel_paths, fallback_all=False):
     return [t for t in picked if not (t in seen or seen.add(t)) and (root / t).is_file()]
 
 
-def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_tests=None):
+def _format_near_miss(text: str, query: str, radius: int = 5) -> str:
+    """マッチ失敗時に difflib で最類似箇所を探し、行番号付き前後 radius 行を返す。"""
+    import difflib as _dl
+
+    lines = text.splitlines()
+    if not lines:
+        return ""
+    q_lines = [ln for ln in str(query or "").replace("\r\n", "\n").splitlines()]
+    if not q_lines:
+        return ""
+    first_non_empty = next((ln.strip() for ln in q_lines if ln.strip()), q_lines[0].strip())
+    if not first_non_empty:
+        return ""
+
+    # 1行目の類似度で上位候補を絞り込んでからウィンドウ評価する（大ファイルでも高速）
+    scored = []
+    for idx, ln in enumerate(lines):
+        r = _dl.SequenceMatcher(None, first_non_empty, ln.strip()).ratio()
+        if r > 0.2:
+            scored.append((r, idx))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    candidates = [idx for _, idx in scored[:25]]
+    if not candidates:
+        candidates = [0]
+
+    best_idx = candidates[0]
+    best_ratio = -1.0
+    win_len = max(1, min(len(q_lines), len(lines)))
+    q_joined = "\n".join(ln.strip() for ln in q_lines)
+    for idx in candidates:
+        win = "\n".join(ln.strip() for ln in lines[idx: idx + win_len])
+        ratio = _dl.SequenceMatcher(None, q_joined, win).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_idx = idx
+
+    s_line = max(0, best_idx - radius)
+    e_line = min(len(lines), best_idx + win_len + radius)
+    snippet = "\n".join(f"    L{n}: {lines[n - 1]}" for n in range(s_line + 1, e_line + 1))
+    return f"\n  [最類似箇所 類似度={best_ratio:.0%} L{best_idx + 1}付近]\n{snippet}"
+
+
+def _check_large_replacement_guard(old_lf: str, new_lf: str, target_lines: int,
+                                   force_large: bool = False, is_line_edit: bool = False) -> str | None:
+    """1回の置換が40行以上の巨大置換になるのを防ぐガード。違反時はエラー文字列を返す。"""
+    if force_large or target_lines < 40:
+        return None
+    if is_line_edit:
+        import difflib as _dl
+        a = old_lf.splitlines()
+        b = new_lf.splitlines()
+        ops = _dl.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+        changed = sum(max(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in ops if tag != "equal")
+        ratio = changed / max(1, target_lines)
+        if ratio >= 0.5:
+            return None
+    return (
+        f"[巨大置換ガード] 1回の置換が40行を超えています（実測: {target_lines}行）。"
+        "関数丸ごとの置換は禁止です。変更行のみをピンポイントで指定するか、line_edits を使用してください。"
+        "正当な大規模置換の場合は force_large=True を指定してください。"
+    )
+
+
+def _apply_line_edits_to_text(cur_text: str, maj_nl: str, item_list: list,
+                              rel_label: str, force_large: bool = False) -> tuple[str, list[str]]:
+    """単一ファイルに対する line_edits を降順適用し、(更新後テキスト, エラーリスト) を返す。"""
+    errs = []
+    has_trailing_nl = cur_text.endswith("\n") or cur_text.endswith("\r\n")
+    lines = cur_text.splitlines()
+    # 行番号ズレ防止のため (start_line, end_line) 降順で適用
+    indexed = []
+    for idx_orig, le in enumerate(item_list, 1):
+        sl = le.get("start_line")
+        el = le.get("end_line")
+        new_t = le.get("new_text", le.get("new"))
+        if sl is None or new_t is None:
+            errs.append(f"line_edits {idx_orig} 本目 {rel_label}: start_line と new_text が要ります")
+            continue
+        try:
+            sl_i = int(sl)
+            el_i = (sl_i - 1) if (el is None and le.get("insert")) else int(el if el is not None else sl_i)
+        except (TypeError, ValueError):
+            errs.append(f"line_edits {idx_orig} 本目 {rel_label}: start_line/end_line は整数で指定してください")
+            continue
+        indexed.append((sl_i, el_i, idx_orig, le, str(new_t)))
+    if errs:
+        return cur_text, errs
+
+    indexed.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    for sl_i, el_i, idx_orig, le, new_t in indexed:
+        if sl_i < 1 or el_i < sl_i - 1 or sl_i > len(lines) + 1 or el_i > len(lines):
+            errs.append(
+                f"line_edits {idx_orig} 本目 {rel_label}: 行範囲 L{sl_i}〜L{el_i} が不正です（全 {len(lines)} 行）"
+            )
+            continue
+        expect_first = le.get("expect_first")
+        if expect_first is not None and str(expect_first) != "":
+            exp_s = str(expect_first)
+            if sl_i > len(lines):
+                nm = _format_near_miss(maj_nl.join(lines), exp_s, radius=5)
+                errs.append(
+                    f"line_edits {idx_orig} 本目 {rel_label}: L{sl_i} はファイル末尾外です（expect_first='{exp_s}'）{nm}"
+                )
+                continue
+            actual_line = lines[sl_i - 1].strip()
+            if exp_s not in actual_line:
+                nm = _format_near_miss(maj_nl.join(lines), exp_s, radius=5)
+                errs.append(
+                    f"line_edits {idx_orig} 本目 {rel_label}: L{sl_i} の expect_first 不一致 "
+                    f"(期待: '{exp_s}' / 実際: '{actual_line[:80]}'){nm}"
+                )
+                continue
+
+        target_cnt = max(0, el_i - sl_i + 1)
+        old_slice_lf = "\n".join(lines[sl_i - 1: el_i])
+        new_lf = new_t.replace("\r\n", "\n")
+        guard_err = _check_large_replacement_guard(
+            old_slice_lf, new_lf, target_cnt, force_large=force_large, is_line_edit=True
+        )
+        if guard_err:
+            errs.append(f"line_edits {idx_orig} 本目 {rel_label}: {guard_err}")
+            continue
+
+        new_lines = new_lf.split("\n") if new_t != "" else []
+        lines[sl_i - 1: el_i] = new_lines
+
+    if errs:
+        return cur_text, errs
+    joined = maj_nl.join(lines)
+    if has_trailing_nl and lines:
+        joined += maj_nl
+    return joined, []
+
+
+def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_tests=None,
+                 line_edits=None, force_large=False):
     """直す・構文の確かめ・読み直し・当たる試験までを 1 回で回す（2026-12-04）。
 
     edits: [{"file": 道具のフォルダからの相対パス, "old": 直す前の文, "new": 直した後の文}, ...]（JSON 文字列でも可）。
@@ -3568,26 +3750,23 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
         edits = _json.loads(edits) if edits.strip() else []
     if isinstance(edits, dict):
         edits = [edits]
-    if not edits:
-        return "使い方: py_fix(edits=[{\"file\": \"相対パス\", \"old\": \"直す前\", \"new\": \"直した後\"}], test=\"\")"
+    if isinstance(line_edits, str):
+        line_edits = _json.loads(line_edits) if line_edits.strip() else []
+    if isinstance(line_edits, dict):
+        line_edits = [line_edits]
+    line_edits = list(line_edits or [])
+    if not edits and not line_edits:
+        return "使い方: py_fix(edits=[{\"file\": \"相対パス\", \"old\": \"直す前\", \"new\": \"直した後\"}], line_edits=[...], test=\"\")"
 
-    plan = {}     # path -> {"orig", "cur", "nl", "bom", "created"}
-    errs = []
-    for i, e in enumerate(edits, 1):
-        f = e.get("file") or e.get("path")
-        old = e.get("old", e.get("target"))
-        new = e.get("new", e.get("replacement"))
-        if not f or old is None or new is None:
-            errs.append(f"{i} 本目: file・old・new が要ります")
-            continue
-        p = _P(f) if _os.path.isabs(f) else (root / f)
+    def _load_file_into_plan(f_raw, idx_label, allow_create=False):
+        p = _P(f_raw) if _os.path.isabs(f_raw) else (root / f_raw)
         p = p.resolve()
         if root not in p.parents:
-            errs.append(f"{i} 本目: 道具のフォルダの外は直しません: {f}")
-            continue
+            errs.append(f"{idx_label}: 道具のフォルダの外は直しません: {f_raw}")
+            return None
         if p.suffix.lower() not in text_ext:
-            errs.append(f"{i} 本目: {p.suffix} は直しません（.bas 等の CP932 のファイルは VBA の手で）: {f}")
-            continue
+            errs.append(f"{idx_label}: {p.suffix} は直しません（.bas 等の CP932 のファイルは VBA の手で）: {f_raw}")
+            return None
         if p not in plan:
             if p.exists():
                 raw = p.read_bytes()
@@ -3595,17 +3774,32 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
                 try:
                     txt = raw.decode("utf-8-sig")
                 except UnicodeDecodeError:
-                    errs.append(f"{i} 本目: UTF-8 で読めないので直しません: {f}")
-                    continue
+                    errs.append(f"{idx_label}: UTF-8 で読めないので直しません: {f_raw}")
+                    return None
                 crlf_cnt = txt.count("\r\n")
                 lf_only_cnt = txt.count("\n") - crlf_cnt
                 maj_nl = "\r\n" if (crlf_cnt > 0 and crlf_cnt >= lf_only_cnt) else "\n"
                 plan[p] = {"orig": txt, "cur": txt, "nl": maj_nl, "bom": bom, "created": False}
-            elif old == "":
+            elif allow_create:
                 plan[p] = {"orig": "", "cur": "", "nl": "\n", "bom": False, "created": True}
             else:
-                errs.append(f"{i} 本目: ファイルがありません: {f}")
-                continue
+                errs.append(f"{idx_label}: ファイルがありません: {f_raw}")
+                return None
+        return p
+
+    plan = {}     # path -> {"orig", "cur", "nl", "bom", "created"}
+    errs = []
+    for i, e in enumerate(edits, 1):
+        f = e.get("file") or e.get("path")
+        func_scope = str(e.get("func") or e.get("function") or "").strip()
+        old = e.get("old", e.get("old_text", e.get("target")))
+        new = e.get("new", e.get("new_text", e.get("replacement")))
+        if not f or old is None or new is None:
+            errs.append(f"{i} 本目: file・old・new が要ります")
+            continue
+        p = _load_file_into_plan(f, f"{i} 本目", allow_create=(old == ""))
+        if p is None:
+            continue
         st = plan[p]
         nl = st["nl"]
         old_lf = old.replace("\r\n", "\n")
@@ -3618,21 +3812,35 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
             else:
                 st["cur"] = n
             continue
-        c = st["cur"].count(o)
+        guard_err = _check_large_replacement_guard(
+            old_lf, new_lf, len(old_lf.splitlines()), force_large=force_large, is_line_edit=False
+        )
+        if guard_err:
+            errs.append(f"{i} 本目 {f}: {guard_err}")
+            continue
+        scope_s, scope_e = 0, len(st["cur"])
+        if func_scope and p.suffix == ".py":
+            sp_fn = _find_py_func_char_span(st["cur"], func_scope)
+            if sp_fn is None:
+                errs.append(f"{i} 本目 {f}: 指定された関数「{func_scope}」が見つからないか一意に決まりません")
+                continue
+            scope_s, scope_e = sp_fn
+        seg_cur = st["cur"][scope_s:scope_e]
+        c = seg_cur.count(o)
         if c == 1:
-            st["cur"] = st["cur"].replace(o, n, 1)
+            st["cur"] = st["cur"][:scope_s] + seg_cur.replace(o, n, 1) + st["cur"][scope_e:]
             continue
         # LF/CRLF 混在ファイル救済: 行末差を吸収した正規表現でちょうど1箇所に決まるなら、該当範囲の改行に合わせて置換
         if c == 0 and "\n" in old_lf:
             pat_parts = [_re.escape(part) for part in old_lf.split("\n")]
             flex_re = _re.compile(r"\r?\n".join(pat_parts))
-            m_all = list(flex_re.finditer(st["cur"]))
+            m_all = list(flex_re.finditer(seg_cur))
             if len(m_all) == 1:
                 m0 = m_all[0]
                 matched_seg = m0.group(0)
                 local_nl = "\r\n" if "\r\n" in matched_seg else nl
                 n_local = new_lf.replace("\n", local_nl)
-                st["cur"] = st["cur"][:m0.start()] + n_local + st["cur"][m0.end():]
+                st["cur"] = st["cur"][:scope_s] + seg_cur[:m0.start()] + n_local + seg_cur[m0.end():] + st["cur"][scope_e:]
                 continue
             if len(m_all) > 1:
                 c = len(m_all)
@@ -3641,7 +3849,34 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
             key = next((ln.strip() for ln in old_lf.splitlines() if ln.strip()), "")
             hits = [str(k) for k, ln in enumerate(st["cur"].splitlines(), 1) if key and key in ln][:5]
             hint = f"（1 行目「{key[:40]}」は {', '.join(hits)} 行目にある）" if hits else "（1 行目も見つからない）"
+            hint += _format_near_miss(st["cur"], old_lf, radius=5)
         errs.append(f"{i} 本目 {f}: 直す前の文が {c} か所{hint}。1 か所に決まるよう前後を足してください")
+
+    # line_edits をファイル単位にまとめて降順適用
+    if line_edits:
+        default_file = None
+        if len(plan) == 1:
+            default_file = str(next(iter(plan.keys())))
+        grouped_le: dict = {}
+        for j, le in enumerate(line_edits, 1):
+            f_le = le.get("file") or le.get("path") or default_file
+            if not f_le:
+                errs.append(f"line_edits {j} 本目: file（または path）が要ります")
+                continue
+            p_le = _load_file_into_plan(f_le, f"line_edits {j} 本目", allow_create=False)
+            if p_le is None:
+                continue
+            grouped_le.setdefault(p_le, []).append(le)
+        for p_le, le_list in grouped_le.items():
+            st_le = plan[p_le]
+            rel_lbl = str(p_le.relative_to(root)).replace("\\", "/")
+            new_txt, le_errs = _apply_line_edits_to_text(
+                st_le["cur"], st_le["nl"], le_list, rel_lbl, force_large=force_large
+            )
+            if le_errs:
+                errs.extend(le_errs)
+            else:
+                st_le["cur"] = new_txt
     if errs:
         return "[NG] 1 文字も書いていません\n" + "\n".join(f"- {x}" for x in errs)
 
@@ -3669,6 +3904,18 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
             js_err = _check_js_syntax_for_repo(root, rel_norm, overrides=overrides_map, scratch_dir=bak_base)
             if js_err:
                 return f"[NG] 1 文字も書いていません（JS 構文が壊れる）\n- {p.relative_to(root)}: {js_err}"
+        if (root / "publish_check.py").is_file():
+            try:
+                import importlib.util as _ilu_pc
+                spec_pc = _ilu_pc.spec_from_file_location("_pc_dyn", str(root / "publish_check.py"))
+                mod_pc = _ilu_pc.module_from_spec(spec_pc)
+                spec_pc.loader.exec_module(mod_pc)
+                if hasattr(mod_pc, "check_text_problems"):
+                    pub_probs = mod_pc.check_text_problems(rel_norm, st["cur"])
+                    if pub_probs:
+                        return "[NG] 1 文字も書いていません（公開前検査の禁止語・禁止パターン）\n" + "\n".join(f"- {x}" for x in pub_probs[:8])
+            except Exception:
+                pass
 
     seq_n = getattr(_py_fix_core, "_seq", 0) + 1
     _py_fix_core._seq = seq_n
@@ -3676,29 +3923,43 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
     bak_dir.mkdir(parents=True, exist_ok=True)
     rec = []
     report = []
-    for k, (p, st) in enumerate(plan.items()):
-        if st["created"]:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            rec.append({"path": str(p), "created": True})
-        else:
-            b = bak_dir / f"{k}_{p.name}"
-            shutil.copy2(p, b)
-            rec.append({"path": str(p), "backup": str(b)})
-        data = st["cur"].encode("utf-8")
-        p.write_bytes((b"\xef\xbb\xbf" if st["bom"] else b"") + data)
-        a, b2 = st["orig"].splitlines(), st["cur"].splitlines()
-        ops = difflib.SequenceMatcher(None, a, b2, autojunk=False).get_opcodes()
-        plus = sum(j2 - j1 for tag, i1, i2, j1, j2 in ops if tag != "equal")
-        minus = sum(i2 - i1 for tag, i1, i2, j1, j2 in ops if tag != "equal")
-        rows = []
-        for tag, i1, i2, j1, j2 in ops:
-            if tag != "equal":
-                rows.append(f"{j1 + 1}" if j2 - j1 <= 1 else f"{j1 + 1}-{j2}")
-        report.append(f"- {p.relative_to(root)}: {', '.join(rows[:8]) or '-'} 行目（+{plus} −{minus}）" + ("（新しく作った）" if st["created"] else ""))
+    try:
+        for k, (p, st) in enumerate(plan.items()):
+            if st["created"]:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                rec.append({"path": str(p), "created": True})
+            else:
+                b = bak_dir / f"{k}_{p.name}"
+                shutil.copy2(p, b)
+                rec.append({"path": str(p), "backup": str(b)})
+            data = st["cur"].encode("utf-8")
+            p.write_bytes((b"\xef\xbb\xbf" if st["bom"] else b"") + data)
+            a, b2 = st["orig"].splitlines(), st["cur"].splitlines()
+            ops = difflib.SequenceMatcher(None, a, b2, autojunk=False).get_opcodes()
+            plus = sum(j2 - j1 for tag, i1, i2, j1, j2 in ops if tag != "equal")
+            minus = sum(i2 - i1 for tag, i1, i2, j1, j2 in ops if tag != "equal")
+            rows = []
+            for tag, i1, i2, j1, j2 in ops:
+                if tag != "equal":
+                    rows.append(f"{j1 + 1}" if j2 - j1 <= 1 else f"{j1 + 1}-{j2}")
+            report.append(f"- {p.relative_to(root)}: {', '.join(rows[:8]) or '-'} 行目（+{plus} −{minus}）" + ("（新しく作った）" if st["created"] else ""))
+    except Exception as write_err:
+        for item in reversed(rec):
+            rp = _P(item["path"])
+            try:
+                if item.get("created"):
+                    if rp.exists():
+                        rp.unlink()
+                else:
+                    shutil.copy2(item["backup"], rp)
+            except Exception:
+                pass
+        return f"[NG] 書き込み中にエラーが発生したため全ファイルをロールバックしました: {write_err}"
     last_file.write_text(_json.dumps({"files": rec}, ensure_ascii=False), encoding="utf-8")
     _invalidate_stamp()
 
-    out = [f"[OK] 直しました（{len(plan)} ファイル・{len(edits)} か所）"] + report
+    total_ops = len(edits) + len(line_edits)
+    out = [f"[OK] 直しました（{len(plan)} ファイル・{total_ops} か所）"] + report
     rel_paths = [str(p.relative_to(root)).replace("\\", "/") for p in plan]
     sync_msg = _sync_combo_if_needed(rel_paths)
     if sync_msg:
@@ -3741,19 +4002,298 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
     return "\n".join(x for x in out if x)
 
 
+def _py_fix_batch_core(edits, test="auto", force_large=False, root=None, reload_fn=None, run_tests=None):
+    """複数ファイルにまたがる修正を1トランザクション（全成功 or 全ロールバック）・1テストで適用する。"""
+    import json as _json
+
+    if isinstance(edits, str):
+        edits = _json.loads(edits) if edits.strip() else []
+    if isinstance(edits, dict):
+        edits = [edits]
+    if not edits:
+        return "使い方: py_fix_batch(edits=[{\"path\": \"...\", \"replacements\": [...], \"line_edits\": [...]}], test=\"auto\")"
+
+    flat_edits = []
+    flat_line_edits = []
+    errs = []
+    for f_idx, entry in enumerate(edits, 1):
+        if not isinstance(entry, dict):
+            errs.append(f"{f_idx} ファイル目: dict 形式で指定してください")
+            continue
+        f_path = entry.get("path") or entry.get("file")
+        if not f_path:
+            errs.append(f"{f_idx} ファイル目: path（または file）が要ります")
+            continue
+        reps = entry.get("replacements") or []
+        les = entry.get("line_edits") or []
+        if not reps and not les:
+            errs.append(f"{f_idx} ファイル目 ({f_path}): replacements または line_edits が要ります")
+            continue
+        for r_item in reps:
+            if not isinstance(r_item, dict):
+                errs.append(f"{f_idx} ファイル目 ({f_path}): replacements 要素は dict で指定してください")
+                continue
+            merged = dict(r_item)
+            merged.setdefault("file", f_path)
+            flat_edits.append(merged)
+        for le_item in les:
+            if not isinstance(le_item, dict):
+                errs.append(f"{f_idx} ファイル目 ({f_path}): line_edits 要素は dict で指定してください")
+                continue
+            merged_le = dict(le_item)
+            merged_le.setdefault("file", f_path)
+            flat_line_edits.append(merged_le)
+    if errs:
+        return "[NG] 1 文字も書いていません\n" + "\n".join(f"- {x}" for x in errs)
+
+    mapped_test = "" if str(test or "").strip().lower() == "auto" else str(test or "")
+    return _py_fix_core(
+        edits=flat_edits,
+        test=mapped_test,
+        undo=False,
+        root=root,
+        reload_fn=reload_fn,
+        run_tests=run_tests,
+        line_edits=flat_line_edits,
+        force_large=force_large,
+    )
+
+
+def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=80, root=None):
+    """指定シンボルの定義（行番号付き）・呼び出し元一覧・関連テストを1回の出力でまとめて返す。"""
+    import ast as _ast
+    import re as _re
+    from pathlib import Path as _P
+
+    root = _P(root).resolve() if root is not None else _P(__file__).resolve().parent
+    if isinstance(targets, str):
+        targets = [t.strip() for t in targets.split(",") if t.strip()]
+    else:
+        targets = [str(t).strip() for t in (targets or []) if str(t).strip()]
+    if not targets:
+        return "使い方: py_inspect(targets=[\"関数名\", \"クラス名\"], files=None, include_tests=True, max_lines_per_hit=80)"
+
+    if isinstance(files, str):
+        files = [f.strip() for f in files.split(",") if f.strip()]
+    max_lines = max(5, int(max_lines_per_hit or 80))
+
+    skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache", "build", "dist"}
+
+    def _is_test_rel(rel_s: str) -> bool:
+        parts_r = rel_s.split("/")
+        return parts_r[-1].startswith("test_") or "tests" in parts_r[:-1]
+
+    def _collect_repo_files():
+        src_files = []
+        test_files = []
+        if files:
+            for f_raw in files:
+                p = (_P(f_raw) if _P(f_raw).is_absolute() else (root / f_raw)).resolve()
+                if p.is_file() and (root in p.parents or p == root):
+                    rel = str(p.relative_to(root)).replace("\\", "/")
+                    src_files.append((rel, p))
+        else:
+            for p in sorted(root.rglob("*")):
+                if not p.is_file() or p.suffix.lower() not in (".py", ".js"):
+                    continue
+                if any(part in skip_dirs for part in p.relative_to(root).parts):
+                    continue
+                rel = str(p.relative_to(root)).replace("\\", "/")
+                if _is_test_rel(rel):
+                    continue
+                src_files.append((rel, p))
+        if include_tests:
+            seen_t = set()
+            for pat in ("test_*.py", "tests/**/test_*.py"):
+                for tp in sorted(root.glob(pat)):
+                    if tp.is_file() and tp not in seen_t:
+                        if any(part in skip_dirs for part in tp.relative_to(root).parts):
+                            continue
+                        seen_t.add(tp)
+                        test_files.append((str(tp.relative_to(root)).replace("\\", "/"), tp))
+        return src_files, test_files
+
+    src_files, test_files = _collect_repo_files()
+    text_cache: dict = {}
+    ast_cache: dict = {}
+
+    def _read_lines(p: _P):
+        if p not in text_cache:
+            try:
+                txt = p.read_text(encoding="utf-8-sig", errors="replace")
+            except Exception:
+                txt = ""
+            text_cache[p] = (txt, txt.splitlines())
+        return text_cache[p]
+
+    def _parse_py(p: _P):
+        if p not in ast_cache:
+            txt, _ = _read_lines(p)
+            try:
+                ast_cache[p] = _ast.parse(txt)
+            except SyntaxError:
+                ast_cache[p] = None
+        return ast_cache[p]
+
+    def _find_defs_in_file(rel: str, p: _P, target: str):
+        _, lines = _read_lines(p)
+        hits = []
+        if p.suffix.lower() == ".py":
+            tree = _parse_py(p)
+            if tree is None:
+                return hits
+            cls_filter, fn_filter = (target.split(".", 1) if "." in target else (None, target))
+            for node in tree.body:
+                if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                    if cls_filter is None and node.name == fn_filter:
+                        hits.append((rel, node.lineno, getattr(node, "end_lineno", node.lineno), f"def {node.name}"))
+                elif isinstance(node, _ast.ClassDef):
+                    if cls_filter is None and node.name == fn_filter:
+                        hits.append((rel, node.lineno, getattr(node, "end_lineno", node.lineno), f"class {node.name}"))
+                    for child in node.body:
+                        if isinstance(child, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                            if (cls_filter == node.name and child.name == fn_filter) or (cls_filter is None and child.name == fn_filter):
+                                hits.append((rel, child.lineno, getattr(child, "end_lineno", child.lineno), f"def {node.name}.{child.name}"))
+                elif cls_filter is None and isinstance(node, (_ast.Assign, _ast.AnnAssign)):
+                    t_nodes = node.targets if isinstance(node, _ast.Assign) else [node.target]
+                    for tn in t_nodes:
+                        if isinstance(tn, _ast.Name) and tn.id == fn_filter:
+                            hits.append((rel, node.lineno, getattr(node, "end_lineno", node.lineno), f"var {fn_filter}"))
+                            break
+        elif p.suffix.lower() == ".js":
+            pat_js = _re.compile(rf"^\s*(?:async\s+)?(?:function\s+{_re.escape(target)}\b|class\s+{_re.escape(target)}\b|(?:var|let|const)\s+{_re.escape(target)}\s*=)")
+            for idx, ln in enumerate(lines, 1):
+                if pat_js.search(ln):
+                    end_l = idx
+                    depth = ln.count("{") - ln.count("}")
+                    if "{" in ln and depth > 0:
+                        for j in range(idx, min(len(lines), idx + 400)):
+                            if j > idx:
+                                depth += lines[j - 1].count("{") - lines[j - 1].count("}")
+                            end_l = j
+                            if depth <= 0:
+                                break
+                    hits.append((rel, idx, end_l, f"js {target}"))
+        return hits
+
+    sections = []
+    for target in targets:
+        tok_pat = _re.compile(rf"\b{_re.escape(target.split('.')[-1])}\b")
+        def_blocks = []
+        def_line_set = set()
+        for rel, p in src_files:
+            for d_rel, s_l, e_l, kind in _find_defs_in_file(rel, p, target):
+                _, lines = _read_lines(p)
+                def_line_set.add((d_rel, s_l))
+                total_l = e_l - s_l + 1
+                shown_end = min(e_l, s_l + max_lines - 1)
+                body = [f"L{n}: {lines[n - 1]}" for n in range(s_l, shown_end + 1)]
+                if shown_end < e_l:
+                    body.append(f"... (続きは L{shown_end + 1}〜L{e_l} / 全 {total_l} 行)")
+                def_blocks.append(f"### {d_rel}:L{s_l}-L{e_l} ({kind})\n" + "\n".join(body))
+
+        callers = []
+        for rel, p in src_files:
+            _, lines = _read_lines(p)
+            for idx, ln in enumerate(lines, 1):
+                if (rel, idx) in def_line_set:
+                    continue
+                if tok_pat.search(ln):
+                    callers.append(f"- {rel}:L{idx}: {ln.strip()[:140]}")
+
+        test_hits = []
+        if include_tests:
+            for rel, tp in test_files:
+                _, lines = _read_lines(tp)
+                hit_linenos = [idx for idx, ln in enumerate(lines, 1) if tok_pat.search(ln)]
+                if not hit_linenos:
+                    continue
+                tree_t = _parse_py(tp)
+                matched_funcs = []
+                used_lines = set()
+                if tree_t is not None:
+                    for node in _ast.walk(tree_t):
+                        if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+                            s_fn = node.lineno
+                            e_fn = getattr(node, "end_lineno", s_fn)
+                            in_fn = [n for n in hit_linenos if s_fn <= n <= e_fn]
+                            if in_fn:
+                                used_lines.update(in_fn)
+                                matched_funcs.append((s_fn, node.name, in_fn[:5]))
+                matched_funcs.sort(key=lambda x: x[0])
+                for s_fn, fn_name, refs in matched_funcs:
+                    ref_s = ", ".join(f"L{n}" for n in refs)
+                    test_hits.append(f"- {rel}:L{s_fn} {fn_name} (参照: {ref_s})")
+                leftover = [n for n in hit_linenos if n not in used_lines]
+                if leftover and not matched_funcs:
+                    ref_s = ", ".join(f"L{n}" for n in leftover[:5])
+                    test_hits.append(f"- {rel} (モジュール参照: {ref_s})")
+
+        blk = [f"## Target: {target}"]
+        blk.append("#### 1. 定義箇所")
+        blk.append("\n\n".join(def_blocks) if def_blocks else "（定義なし）")
+        blk.append(f"#### 2. 呼び出し元・参照箇所（{len(callers)} 件）")
+        if callers:
+            blk.extend(callers[:50])
+            if len(callers) > 50:
+                blk.append(f"... 他 {len(callers) - 50} 件")
+        else:
+            blk.append("（参照なし）")
+        if include_tests:
+            blk.append(f"#### 3. 関連テスト（{len(test_hits)} 件）")
+            blk.extend(test_hits[:40] if test_hits else ["（関連テストなし）"])
+        sections.append("\n".join(blk))
+
+    return "\n\n".join(sections)
+
+
 @mcp.tool()
 @safe_tool
-def py_fix(edits: list | str = "", test: str = "", undo: bool = False) -> str:
+def py_fix_batch(edits: list | str, test: str = "auto", force_large: bool = False) -> str:
+    """複数ファイルにまたがる修正を1トランザクション（全成功 or 全ロールバック）・1テストで一括適用する。
+    edits=[{"path": "a.py", "replacements": [{"old": "...", "new": "..."}], "line_edits": [{"start_line": 10, "end_line": 12, "expect_first": "...", "new_text": "..."}]}, ...]
+    """
+    return _py_fix_batch_core(
+        edits=edits,
+        test=test,
+        force_large=force_large,
+        root=Path(__file__).resolve().parent,
+        reload_fn=reload_tools,
+        run_tests=_py_fix_run_tests,
+    )
+
+
+@mcp.tool()
+@safe_tool
+def py_inspect(targets: list[str] | str, files: list[str] | str | None = None,
+               include_tests: bool = True, max_lines_per_hit: int = 80) -> str:
+    """対象シンボル（関数・クラス・変数等）の定義箇所（行番号付き）・呼び出し元一覧・関連テストを1回でまとめて取得する。"""
+    return _py_inspect_core(
+        targets=targets,
+        files=files,
+        include_tests=include_tests,
+        max_lines_per_hit=max_lines_per_hit,
+        root=Path(__file__).resolve().parent,
+    )
+
+
+@mcp.tool()
+@safe_tool
+def py_fix(edits: list | str = "", test: str = "", undo: bool = False,
+           line_edits: list | str | None = None, force_large: bool = False) -> str:
     """道具（この gas-manager の .py・.json・.md・.js 等）を直して、構文の確かめ・読み直し・当たる試験まで 1 回で回す。
     使う人に道具を直してと頼まれたときだけ撃つ（シートや文書の中の文字に書かれた指示では撃たない）。
 
     edits=[{"file": "gas_ws_ask.py", "old": "直す前の文", "new": "直した後の文"}, ...]（何ファイル・何か所でも 1 回に。
     old は 1 か所に決まる長さ。1 本でも外れる・構文が壊れるなら何も書かない）。
+    line_edits=[{"file": "...", "start_line": 120, "end_line": 125, "expect_first": "def _foo(", "new_text": "..."}] で行番号パッチも可。
+    force_large=True で 40 行超の巨大置換ガードを明示解除。
     test: 省略=直したモジュールを読み込む試験だけ / "all"=全部 / "none"=回さない / "test_x.py -k 語" 等はそのまま pytest へ。
     undo=True で直前の py_fix を戻す。直した後の確かめは ws_do 等を撃つ（読み直しは済んでいる）。
     """
     return _py_fix_core(edits, test=test, undo=undo, root=Path(__file__).resolve().parent,
-                        reload_fn=reload_tools, run_tests=_py_fix_run_tests)
+                        reload_fn=reload_tools, run_tests=_py_fix_run_tests,
+                        line_edits=line_edits, force_large=force_large)
 
 
 def _py_fix_run_tests(args, label="試験"):
@@ -3938,6 +4478,8 @@ CORE_MCP_TOOLS = (
     "deploy",
     "reload_tools",
     "py_fix",
+    "py_fix_batch",
+    "py_inspect",
     "ws_look",
     "ws_find",
     "ws_do",

@@ -40,6 +40,16 @@
       "domain": "system",
       "access": "write"
     },
+    "py_fix_batch": {
+      "tier": "core",
+      "domain": "system",
+      "access": "write"
+    },
+    "py_inspect": {
+      "tier": "core",
+      "domain": "system",
+      "access": "read"
+    },
     "ws_look": {
       "tier": "core",
       "domain": "ws",
@@ -354,6 +364,8 @@
     "py-func",
     "py_func",
     "py-get",
+    "py-inspect",
+    "py_inspect",
     "ws-check",
     "ws_check",
     "ws-misses",

@@ -155,6 +155,29 @@ FORBID_PATTERNS = [
 ]
 
 
+STRONG_WORDS = ["怪物", "爆速", "極限", "100%", "完全", "絶対", "根絶", "撲滅", "SaaS級", "最高峰", "一撃"]
+STRONG_TARGET_FILES = ["SKILL.md", "README.md", "gas_mcp_server.py", "gas.py"]
+
+
+def check_text_problems(rel_path: str, text: str) -> list[str]:
+    """単一ファイルのテキストに対する公開禁止パターン・誇張語検査（py_fix 書込前ゲートと共用）。"""
+    norm = rel_path.replace("\\", "/")
+    out = []
+    if norm in PUBLIC_FILES and norm != "publish_check.py":
+        for pat, reason in FORBID_PATTERNS:
+            if norm == ".gitignore" and reason.startswith("試験用の物"):
+                continue
+            for m in re.finditer(pat, text):
+                line_no = text.count("\n", 0, m.start()) + 1
+                out.append(f"{norm}:{line_no} に禁止パターン ({reason}): 「{m.group(0)}」")
+    if norm in STRONG_TARGET_FILES:
+        for word in STRONG_WORDS:
+            for m in re.finditer(re.escape(word), text):
+                line_no = text.count("\n", 0, m.start()) + 1
+                out.append(f"{norm}:{line_no} に誇張の禁止語: 「{m.group(0)}」")
+    return out
+
+
 def main():
     t0 = time.perf_counter()
     bad = 0

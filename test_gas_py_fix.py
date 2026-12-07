@@ -141,3 +141,209 @@ def test_quoted_pytest_k_expression_is_unquoted(tmp_path, monkeypatch):
     assert calls["tests"] == [["test_mod_a.py", "-k", "foo or bar"]]
 
 
+def test_func_scoped_short_patch_and_publish_guard(tmp_path, monkeypatch):
+    """func 指定で他関数の同一行と衝突せず1行置換でき、公開禁止語は書込前に即ブロックされること"""
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))
+    calls, rf, rt = _setup(tmp_path)
+    (tmp_path / "multi.py").write_text(
+        "def alpha():\n    val = 10\n    return val\n\ndef beta():\n    val = 10\n    return val\n",
+        encoding="utf-8",
+    )
+    # func 未指定だと val = 10 が 2 か所あるため拒否される
+    ambig = srv._py_fix_core([{"file": "multi.py", "old": "val = 10", "new": "val = 99"}], test="none", root=tmp_path)
+    assert ambig.startswith("[NG]") and "2 か所" in ambig
+    # func="beta" 指定なら beta 内だけが 1 行パッチで確実に書き換わる
+    ok = srv._py_fix_core([{"file": "multi.py", "func": "beta", "old": "val = 10", "new": "val = 99"}], test="none", root=tmp_path, reload_fn=rf)
+    assert ok.startswith("[OK]"), ok
+    res_txt = (tmp_path / "multi.py").read_text(encoding="utf-8")
+    assert "def alpha():\n    val = 10" in res_txt and "def beta():\n    val = 99" in res_txt
+
+    # publish_check.py があるリポジトリでは公開禁止語を書込前（0.01秒）に弾くこと
+    (tmp_path / "publish_check.py").write_text(
+        "def check_text_problems(rel_path, text):\n"
+        "    return ['禁止語エラー'] if 'FORBIDDEN_TOKEN' in text else []\n",
+        encoding="utf-8",
+    )
+    blk = srv._py_fix_core([{"file": "other.py", "old": "x = 1", "new": "x = 'FORBIDDEN_TOKEN'"}], test="none", root=tmp_path)
+    assert blk.startswith("[NG]") and "公開前検査" in blk
+    assert (tmp_path / "other.py").read_text(encoding="utf-8") == "x = 1\n"
+
+
+def test_line_edits_descending_insert_expect_first_and_near_miss(tmp_path, monkeypatch):
+    """line_edits の複数降順適用・挿入のみ・expect_first 不一致・ニアミス±5行自動返却を検証する"""
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))
+    calls, rf, rt = _setup(tmp_path)
+    src = "\n".join([
+        "def alpha():",
+        "    a = 1",
+        "    b = 2",
+        "    return a + b",
+        "",
+        "def beta():",
+        "    x = 10",
+        "    y = 20",
+        "    return x + y",
+        "",
+        "def gamma():",
+        "    z = 30",
+        "    return z",
+    ]) + "\n"
+    (tmp_path / "sample.py").write_text(src, encoding="utf-8")
+
+    # 複数箇所を昇順で渡しても降順適用されて行番号ズレが起きないこと＋挿入のみ (end_line = start_line - 1)
+    ok = srv._py_fix_core(
+        edits="",
+        line_edits=[
+            {"file": "sample.py", "start_line": 2, "end_line": 3, "expect_first": "a = 1", "new_text": "    a = 100\n    b = 200\n    c = 300"},
+            {"file": "sample.py", "start_line": 7, "end_line": 7, "expect_first": "x = 10", "new_text": "    x = 999"},
+            {"file": "sample.py", "start_line": 12, "end_line": 11, "new_text": "    # inserted"},
+        ],
+        test="none", root=tmp_path, reload_fn=rf, run_tests=rt,
+    )
+    assert ok.startswith("[OK]"), ok
+    out_txt = (tmp_path / "sample.py").read_text(encoding="utf-8")
+    assert "    a = 100\n    b = 200\n    c = 300\n    return a + b" in out_txt
+    assert "    x = 999\n    y = 20" in out_txt
+    assert "def gamma():\n    # inserted\n    z = 30" in out_txt
+
+    # expect_first 不一致時はエラー停止し、ニアミス箇所（行番号付き）が返ること
+    bad_exp = srv._py_fix_core(
+        edits="",
+        line_edits=[{"file": "sample.py", "start_line": 1, "end_line": 1, "expect_first": "def beta(", "new_text": "def beta2():"}],
+        test="none", root=tmp_path,
+    )
+    assert bad_exp.startswith("[NG]") and "expect_first 不一致" in bad_exp
+    assert "最類似箇所" in bad_exp and "L7:" in bad_exp
+
+    # 既存 old_text マッチ失敗時もニアミス（行番号付き前後5行）が自動返却されること
+    bad_old = srv._py_fix_core(
+        edits=[{"file": "sample.py", "old": "    x = 998\n    y = 20", "new": "    x = 0\n    y = 0"}],
+        test="none", root=tmp_path,
+    )
+    assert bad_old.startswith("[NG]") and "0 か所" in bad_old
+    assert "最類似箇所" in bad_old and "L8:" in bad_old
+
+
+def test_large_replacement_guard_blocks_and_force_large_passes(tmp_path, monkeypatch):
+    """40行以上の巨大置換が [巨大置換ガード] でブロックされ、force_large=True で通過すること"""
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))
+    calls, rf, rt = _setup(tmp_path)
+    body_lines = [f"v{i} = {i}" for i in range(1, 51)]
+    (tmp_path / "big.py").write_text("\n".join(body_lines) + "\n", encoding="utf-8")
+
+    old_block = "\n".join(body_lines[:42])
+    new_block = "\n".join(["v1 = 999"] + body_lines[1:42])
+
+    # old_text 42行はデフォルトでブロック
+    blocked = srv._py_fix_core(
+        [{"file": "big.py", "old": old_block, "new": new_block}],
+        test="none", root=tmp_path, reload_fn=rf,
+    )
+    assert blocked.startswith("[NG]") and "[巨大置換ガード]" in blocked and "42行" in blocked
+    assert (tmp_path / "big.py").read_text(encoding="utf-8").startswith("v1 = 1\n")
+
+    # line_edits で42行対象かつ変更率低い場合もブロック
+    blocked_le = srv._py_fix_core(
+        line_edits=[{"file": "big.py", "start_line": 1, "end_line": 42, "new_text": new_block}],
+        test="none", root=tmp_path, reload_fn=rf,
+    )
+    assert blocked_le.startswith("[NG]") and "[巨大置換ガード]" in blocked_le
+
+    # force_large=True なら通過する
+    passed = srv._py_fix_core(
+        [{"file": "big.py", "old": old_block, "new": new_block}],
+        test="none", root=tmp_path, reload_fn=rf, force_large=True,
+    )
+    assert passed.startswith("[OK]"), passed
+    assert (tmp_path / "big.py").read_text(encoding="utf-8").startswith("v1 = 999\n")
+
+
+def test_py_fix_batch_multi_file_success_and_rollback(tmp_path, monkeypatch):
+    """py_fix_batch で複数ファイル一括成功（1回リロード・1回テスト）と途中失敗時の全ロールバックを検証する"""
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))
+    calls, rf, rt = _setup(tmp_path)
+    (tmp_path / "f1.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+    (tmp_path / "f2.py").write_text("c = 3\nd = 4\n", encoding="utf-8")
+    (tmp_path / "test_f1.py").write_text("import f1\n", encoding="utf-8")
+
+    # 1. 複数ファイル一括成功（replacements + line_edits 混在、リロード1回・テスト1回）
+    ok = srv._py_fix_batch_core(
+        edits=[
+            {"path": "f1.py", "replacements": [{"old": "a = 1", "new": "a = 10"}]},
+            {"path": "f2.py", "line_edits": [{"start_line": 2, "end_line": 2, "expect_first": "d = 4", "new_text": "d = 40"}]},
+        ],
+        test="auto", root=tmp_path, reload_fn=rf, run_tests=rt,
+    )
+    assert ok.startswith("[OK]"), ok
+    assert (tmp_path / "f1.py").read_text(encoding="utf-8") == "a = 10\nb = 2\n"
+    assert (tmp_path / "f2.py").read_text(encoding="utf-8") == "c = 3\nd = 40\n"
+    assert calls["reload"] == 1
+    assert calls["tests"] == [["test_f1.py"]]
+
+    # 2. 2ファイル目でマッチ失敗 → 1ファイル目も含めて一切書き換わらないこと（ニアミス付き）
+    ng_match = srv._py_fix_batch_core(
+        edits=[
+            {"path": "f1.py", "replacements": [{"old": "a = 10", "new": "a = 999"}]},
+            {"path": "f2.py", "replacements": [{"old": "d = 9999", "new": "d = 0"}]},
+        ],
+        test="auto", root=tmp_path, reload_fn=rf, run_tests=rt,
+    )
+    assert ng_match.startswith("[NG]") and "f2.py" in ng_match and "最類似箇所" in ng_match
+    assert (tmp_path / "f1.py").read_text(encoding="utf-8") == "a = 10\nb = 2\n"
+    assert (tmp_path / "f2.py").read_text(encoding="utf-8") == "c = 3\nd = 40\n"
+    assert calls["reload"] == 1
+
+    # 3. 2ファイル目で構文エラー → 1ファイル目も含めて一切書き換わらないこと
+    ng_syn = srv._py_fix_batch_core(
+        edits=[
+            {"path": "f1.py", "replacements": [{"old": "a = 10", "new": "a = 777"}]},
+            {"path": "f2.py", "line_edits": [{"start_line": 1, "end_line": 1, "new_text": "c = ("}]},
+        ],
+        test="auto", root=tmp_path, reload_fn=rf, run_tests=rt,
+    )
+    assert ng_syn.startswith("[NG]") and "構文" in ng_syn
+    assert (tmp_path / "f1.py").read_text(encoding="utf-8") == "a = 10\nb = 2\n"
+    assert (tmp_path / "f2.py").read_text(encoding="utf-8") == "c = 3\nd = 40\n"
+
+
+def test_py_inspect_definitions_callers_and_tests(tmp_path):
+    """py_inspect が定義（行番号付き・長大関数省略表示）・呼び出し元・関連テストを1回で返すこと"""
+    long_body = "\n".join(f"    v{i} = {i}" for i in range(1, 25))
+    (tmp_path / "core_mod.py").write_text(
+        f"def target_fn(x):\n{long_body}\n    return x + v1\n\nclass HelperCls:\n    pass\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "caller_mod.py").write_text(
+        "from core_mod import target_fn\n\ndef run():\n    return target_fn(5)\n",
+        encoding="utf-8",
+    )
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_core_sub.py").write_text(
+        "import core_mod\n\ndef test_target_fn_basic():\n    assert core_mod.target_fn(1) == 2\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_root_core.py").write_text(
+        "from core_mod import target_fn\n\ndef test_root_call():\n    assert target_fn(2) == 3\n",
+        encoding="utf-8",
+    )
+
+    out = srv._py_inspect_core(
+        targets=["target_fn", "HelperCls"],
+        include_tests=True,
+        max_lines_per_hit=10,
+        root=tmp_path,
+    )
+    assert "## Target: target_fn" in out
+    assert "### core_mod.py:L1-L26 (def target_fn)" in out
+    assert "L1: def target_fn(x):" in out
+    assert "続きは L11〜L26" in out
+    assert "caller_mod.py:L4: return target_fn(5)" in out
+    assert "test_root_core.py:L3 test_root_call" in out
+    assert "tests/test_core_sub.py:L3 test_target_fn_basic" in out
+    assert "## Target: HelperCls" in out
+    assert "### core_mod.py:L28-L29 (class HelperCls)" in out
+
+
+
+
