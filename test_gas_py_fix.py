@@ -438,3 +438,87 @@ def test_detect_changed_top_defs_and_smart_server_test_selection(tmp_path):
     assert srv._select_related_tests_for_paths(
         tmp_path, ["gas_mcp_server.py"], changed_funcs_map={"gas_mcp_server.py": cf_other}
     ) == ["test_gas_py_fix.py", "test_gas_ws_browser.py", "test_gas_mcp_tiers.py"]
+
+
+def test_py_inspect_budget_grouping_and_docstring_filter(tmp_path):
+    """py_inspect が max_chars 上限・ファイル単位集約・docstring/長文定数ノイズ除外・include_callers=False を守ること"""
+    (tmp_path / "src_mod.py").write_text(
+        "\n".join([
+            'HELP_TEXT = """',
+            "target_sym は説明文の中",
+            "target_sym は2行目",
+            "target_sym は3行目",
+            '"""',
+            "def target_sym(x):",
+            '    """target_sym の docstring"""',
+            "    return x + 1",
+            "",
+            "def user_a():",
+            "    return target_sym(1)",
+            "",
+            "def user_b():",
+            "    return target_sym(2)",
+            "",
+            "def user_c():",
+            "    return target_sym(3)",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "test_src_mod.py").write_text(
+        "\n".join([
+            "import src_mod",
+            "def test_case_one():",
+            "    assert src_mod.target_sym(1) == 2",
+            "def test_case_two():",
+            "    assert src_mod.target_sym(2) == 3",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    out = srv._py_inspect_core(targets=["target_sym"], root=tmp_path)
+    # docstring や 3行定数リテラル内の出現はノイズ除外され、コード2件だけ集約表示される
+    assert "呼び出し元・参照箇所（3 件）" in out
+    assert "- src_mod.py (3件): L11: return target_sym(1) | L14: return target_sym(2) | L17: return target_sym(3)" in out
+    assert "説明文の中" not in out
+    # 関連テストは1ファイル1行に集約される
+    assert "- test_src_mod.py (2件): L2 test_case_one, L4 test_case_two" in out
+
+    # include_callers=False なら呼び出し元セクション自体を省く
+    no_callers = srv._py_inspect_core(targets=["target_sym"], include_callers=False, include_tests=False, root=tmp_path)
+    assert "呼び出し元" not in no_callers
+
+    # max_chars を小さくすると上限内に安全に収まる
+    capped = srv._py_inspect_core(targets=["target_sym", "user_a", "user_b"], max_chars=260, root=tmp_path)
+    assert len(capped) <= 450 and "max_chars=260 上限" in capped
+
+
+def test_line_edits_auto_snap_within_5_lines(tmp_path, monkeypatch):
+    """expect_first が ±5行以内で一意ズレなら自動補正適用し、6行以上のズレは安全のためエラー停止すること"""
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))
+    calls, rf, rt = _setup(tmp_path)
+    lines = [
+        "def f1():",
+        "    a = 1",
+        "    unique_target_line = 10",
+        "    b = 2",
+        "    c = 3",
+        "    d = 4",
+        "    e = 5",
+        "    far_target_line = 99",
+    ]
+    (tmp_path / "snap.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # 実際は L3 にあるが start_line=6（+3行ズレ）指定 → ±5行以内かつ一意なので自動補正して成功
+    ok = srv._py_fix_core(
+        line_edits=[{"file": "snap.py", "start_line": 6, "end_line": 6, "expect_first": "unique_target_line = 10", "new_text": "    unique_target_line = 777"}],
+        test="none", root=tmp_path, reload_fn=rf, run_tests=rt,
+    )
+    assert ok.startswith("[OK]"), ok
+    assert "自動行補正" in ok and "L6→L3" in ok
+    assert "unique_target_line = 777" in (tmp_path / "snap.py").read_text(encoding="utf-8")
+
+    # 実際は L8 にあるが start_line=1（-7行ズレ）→ ±5行外なので自動補正せずエラー停止
+    ng = srv._py_fix_core(
+        line_edits=[{"file": "snap.py", "start_line": 1, "end_line": 1, "expect_first": "far_target_line = 99", "new_text": "    far_target_line = 0"}],
+        test="none", root=tmp_path, reload_fn=rf, run_tests=rt,
+    )
+    assert ng.startswith("[NG]") and "expect_first 不一致" in ng
