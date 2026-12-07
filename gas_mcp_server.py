@@ -3567,11 +3567,14 @@ def _select_related_tests_for_paths(root, rel_paths, fallback_all=False, changed
                 "_apply_line_edits", "_format_near_miss", "_check_large_replacement",
                 "_select_related_tests", "_detect_changed_top_defs", "_run_repo_check",
                 "_format_repo_check_result", "_pytest_standby", "_pytest_worker_args",
+                "_check_py_undefined_names",
             )
             if all(any(fn.startswith(px) for px in _pyfix_prefixes) for fn in cfns):
                 picked.append("test_gas_py_fix.py")
             elif all(fn in ("apply_runtime_config", "get_runtime_config") for fn in cfns):
                 picked.append("test_gas_mcp_tiers.py")
+            elif all(fn in ("ws_look", "ws_find", "ws_do", "ws_undo") for fn in cfns):
+                picked.extend(["test_gas_ws_167.py", "test_gas_ws_api.py", "test_gas_mcp_tiers.py"])
             elif all((root / t).is_file() for t in direct_map[base]):
                 picked.extend(direct_map[base])
         elif base in direct_map and all((root / t).is_file() for t in direct_map[base]):
@@ -3659,20 +3662,85 @@ def _check_large_replacement_guard(old_lf: str, new_lf: str, target_lines: int,
     """1回の置換が40行以上の巨大置換になるのを防ぐガード。違反時はエラー文字列を返す。"""
     if force_large or target_lines < 40:
         return None
+    import difflib as _dl
+    a = old_lf.splitlines()
+    b = new_lf.splitlines()
+    ops = _dl.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+    changed = sum(max(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in ops if tag != "equal")
     if is_line_edit:
-        import difflib as _dl
-        a = old_lf.splitlines()
-        b = new_lf.splitlines()
-        ops = _dl.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
-        changed = sum(max(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in ops if tag != "equal")
         ratio = changed / max(1, target_lines)
         if ratio >= 0.5:
             return None
+    diff_spans = [(i1 + 1, max(i1 + 1, i2)) for tag, i1, i2, _j1, _j2 in ops if tag != "equal"]
+    span_hint = f"（実質変更はブロック内 {diff_spans[0][0]}〜{diff_spans[-1][1]} 行目の {changed} 行のみ）" if diff_spans else ""
     return (
-        f"[巨大置換ガード] 1回の置換が40行を超えています（実測: {target_lines}行）。"
+        f"[巨大置換ガード] 1回の置換が40行を超えています（実測: {target_lines}行）{span_hint}。"
         "関数丸ごとの置換は禁止です。変更行のみをピンポイントで指定するか、line_edits を使用してください。"
         "正当な大規模置換の場合は force_large=True を指定してください。"
     )
+
+
+def _check_py_undefined_names(orig_txt: str, new_txt: str) -> list[str]:
+    """変更前後を AST 比較し、今回の修正で新たに未定義（NameError）になった変数参照を書込前に検知する。"""
+    import ast as _ast
+    import builtins as _bi
+
+    try:
+        t_old = _ast.parse(orig_txt)
+        t_new = _ast.parse(new_txt)
+    except SyntaxError:
+        return []
+
+    def _has_star_import(tree) -> bool:
+        for n in _ast.walk(tree):
+            if isinstance(n, _ast.ImportFrom) and any(a.name == "*" for a in n.names):
+                return True
+        return False
+
+    if _has_star_import(t_new):
+        return []
+
+    bi_names = set(dir(_bi)) | {"__file__", "__name__", "__doc__", "__package__", "__spec__", "__builtins__"}
+
+    def _collect_bound(nodes) -> set[str]:
+        bound = set()
+        for n in nodes:
+            for sub in _ast.walk(n):
+                if isinstance(sub, _ast.Name) and isinstance(sub.ctx, (_ast.Store, _ast.Del)):
+                    bound.add(sub.id)
+                elif isinstance(sub, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)):
+                    bound.add(sub.name)
+                elif isinstance(sub, _ast.arg):
+                    bound.add(sub.arg)
+                elif isinstance(sub, (_ast.Import, _ast.ImportFrom)):
+                    for a in sub.names:
+                        bound.add(a.asname or a.name.split(".")[0])
+                elif isinstance(sub, _ast.ExceptHandler) and sub.name:
+                    bound.add(sub.name)
+                elif isinstance(sub, (_ast.Global, _ast.Nonlocal)):
+                    bound.update(sub.names)
+        return bound
+
+    def _find_undef(tree):
+        mod_defs = bi_names | _collect_bound([n for n in tree.body if not isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef))])
+        for n in tree.body:
+            if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)):
+                mod_defs.add(n.name)
+        found = []
+        for fn in tree.body:
+            if not isinstance(fn, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                continue
+            fn_defs = mod_defs | _collect_bound([fn])
+            seen_fn = set()
+            for sub in _ast.walk(fn):
+                if isinstance(sub, _ast.Name) and isinstance(sub.ctx, _ast.Load):
+                    if sub.id not in fn_defs and sub.id not in seen_fn:
+                        seen_fn.add(sub.id)
+                        found.append((fn.name, sub.id, getattr(sub, "lineno", fn.lineno)))
+        return found
+
+    old_pairs = {(fn, nm) for fn, nm, _ in _find_undef(t_old)}
+    return [f"L{ln} {fn}(): 未定義変数 '{nm}'" for fn, nm, ln in _find_undef(t_new) if (fn, nm) not in old_pairs]
 
 
 def _apply_line_edits_to_text(cur_text: str, maj_nl: str, item_list: list,
@@ -3688,15 +3756,21 @@ def _apply_line_edits_to_text(cur_text: str, maj_nl: str, item_list: list,
         sl = le.get("start_line")
         el = le.get("end_line")
         new_t = le.get("new_text", le.get("new"))
-        if sl is None or new_t is None:
-            errs.append(f"line_edits {idx_orig} 本目 {rel_label}: start_line と new_text が要ります")
-            continue
-        try:
-            sl_i = int(sl)
-            el_i = (sl_i - 1) if (el is None and le.get("insert")) else int(el if el is not None else sl_i)
-        except (TypeError, ValueError):
-            errs.append(f"line_edits {idx_orig} 本目 {rel_label}: start_line/end_line は整数で指定してください")
-            continue
+        if le.get("append") or sl == -1:
+            if new_t is None:
+                errs.append(f"line_edits {idx_orig} 本目 {rel_label}: new_text が要ります")
+                continue
+            sl_i, el_i = len(lines) + 1, len(lines)
+        else:
+            if sl is None or new_t is None:
+                errs.append(f"line_edits {idx_orig} 本目 {rel_label}: start_line と new_text が要ります")
+                continue
+            try:
+                sl_i = int(sl)
+                el_i = (sl_i - 1) if (el is None and le.get("insert")) else int(el if el is not None else sl_i)
+            except (TypeError, ValueError):
+                errs.append(f"line_edits {idx_orig} 本目 {rel_label}: start_line/end_line は整数で指定してください")
+                continue
         indexed.append((sl_i, el_i, idx_orig, le, str(new_t)))
     if errs:
         return cur_text, errs
@@ -4051,6 +4125,10 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
             js_err = _check_js_syntax_for_repo(root, rel_norm, overrides=overrides_map, scratch_dir=bak_base)
             if js_err:
                 return f"[NG] 1 文字も書いていません（JS 構文が壊れる）\n- {p.relative_to(root)}: {js_err}"
+        if p.suffix == ".py" and not st["created"]:
+            undef_errs = _check_py_undefined_names(st["orig"], st["cur"])
+            if undef_errs:
+                return "[NG] 1 文字も書いていません（未定義変数の疑い・NameError 防止）\n" + "\n".join(f"- {p.relative_to(root)}: {u}" for u in undef_errs[:8])
         pc_path = root / "publish_check.py"
         if pc_path.is_file():
             try:
@@ -4127,7 +4205,22 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
         if _skip_srv:
             globals()["_SKIP_SELF_RELOAD_ONCE"] = True
         try:
-            out.append(_reload())
+            rel_msg = _reload()
+            if str(rel_msg).startswith("読み直し: 失敗"):
+                raise RuntimeError(rel_msg)
+            out.append(rel_msg)
+        except Exception as rel_err:
+            for item in reversed(rec):
+                rp = _P(item["path"])
+                try:
+                    if item.get("created"):
+                        if rp.exists():
+                            rp.unlink()
+                    else:
+                        shutil.copy2(item["backup"], rp)
+                except Exception:
+                    pass
+            return f"[NG] 再読込中にエラーが発生したため全ファイルをロールバックしました: {rel_err}"
         finally:
             globals().pop("_SKIP_SELF_RELOAD_ONCE", None)
 

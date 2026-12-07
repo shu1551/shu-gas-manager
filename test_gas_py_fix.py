@@ -522,3 +522,57 @@ def test_line_edits_auto_snap_within_5_lines(tmp_path, monkeypatch):
         test="none", root=tmp_path, reload_fn=rf, run_tests=rt,
     )
     assert ng.startswith("[NG]") and "expect_first 不一致" in ng
+
+
+def test_py_fix_blocks_newly_undefined_name_before_write(tmp_path, monkeypatch):
+    """代入行をうっかり消して NameError になる修正を書込前にブロックし、既存の動的変数は誤爆しないこと"""
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))
+    calls, rf, rt = _setup(tmp_path)
+    (tmp_path / "safe_mod.py").write_text(
+        "def run(x):\n    rel_paths = [x]\n    return len(rel_paths) + len(EXISTING_DYNAMIC)\n",
+        encoding="utf-8",
+    )
+    # rel_paths の代入行を消すと書込前にブロックされる
+    ng = srv._py_fix_core(
+        line_edits=[{"file": "safe_mod.py", "start_line": 2, "end_line": 2, "expect_first": "rel_paths = [x]", "new_text": ""}],
+        test="none", root=tmp_path, reload_fn=rf, run_tests=rt,
+    )
+    assert ng.startswith("[NG]") and "未定義変数" in ng and "rel_paths" in ng
+    assert "rel_paths = [x]" in (tmp_path / "safe_mod.py").read_text(encoding="utf-8")
+
+    # 元々存在する動的変数 EXISTING_DYNAMIC がある関数の正常修正は誤爆しない
+    ok = srv._py_fix_core(
+        line_edits=[{"file": "safe_mod.py", "start_line": 2, "end_line": 2, "expect_first": "rel_paths = [x]", "new_text": "    rel_paths = [x, x]"}],
+        test="none", root=tmp_path, reload_fn=rf, run_tests=rt,
+    )
+    assert ok.startswith("[OK]"), ok
+
+
+def test_py_fix_rolls_back_on_reload_error_and_ws_smart_tests_and_append(tmp_path, monkeypatch):
+    """reload_fn 例外時に全ロールバックされ、ws_do 変更時は ws 契約テスト選定、append=True で末尾追記できること"""
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))
+    (tmp_path / "mod_r.py").write_text("x = 1\n", encoding="utf-8")
+
+    def boom_reload():
+        raise RuntimeError("reload failed")
+
+    ng = srv._py_fix_core(
+        [{"file": "mod_r.py", "old": "x = 1", "new": "x = 99"}],
+        test="none", root=tmp_path, reload_fn=boom_reload,
+    )
+    assert ng.startswith("[NG]") and "ロールバック" in ng
+    assert (tmp_path / "mod_r.py").read_text(encoding="utf-8") == "x = 1\n"
+
+    ok_app = srv._py_fix_core(
+        line_edits=[{"file": "mod_r.py", "append": True, "new_text": "y = 2"}],
+        test="none", root=tmp_path,
+    )
+    assert ok_app.startswith("[OK]"), ok_app
+    assert (tmp_path / "mod_r.py").read_text(encoding="utf-8") == "x = 1\ny = 2\n"
+
+    for tf in ("test_gas_ws_167.py", "test_gas_ws_api.py", "test_gas_mcp_tiers.py"):
+        (tmp_path / tf).write_text("", encoding="utf-8")
+    picked = srv._select_related_tests_for_paths(
+        tmp_path, ["gas_mcp_server.py"], changed_funcs_map={"gas_mcp_server.py": {"ws_do"}}
+    )
+    assert picked == ["test_gas_ws_167.py", "test_gas_ws_api.py", "test_gas_mcp_tiers.py"]
