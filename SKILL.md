@@ -88,7 +88,7 @@ Google Apps Script (GAS) および Google スプレッドシート／ドキュ�
 | **別名・トリガー・環境点検** | `gas('alias <名> <id>')` / `gas('alias discover [--apply]')` / `gas('triggers <p> ...')` / `gas('setup --open')` | コンテナバインド自動発見・トリガー重複防止管理・認証点検 |
 | **GASコンボ＆マイマクロ** | `gas('combo window')` / `gas('combo quick <id> list|run <名>')` | 配備・マイマクロ一覧/実行・言い方登録 (`combo phrase`) |
 | **Workspace 棚育成・検査** | `gas('ws-check')` / `gas('ws-misses [limit]')` / `gas('ws-grow [limit] [--apply]')` / `gas('ws-turbo-stats [limit]')` | 全 183 棚の札/ガード検査・外れ集計・AI正解からの自己育成・GASターボ統計 |
-| **道具を直す・上げる（最速 1 発）** | `py_inspect(["fn1","fn2"])` / `gas('py-inspect fn1,fn2')` → `py_fix(line_edits=[...])` または `py_fix_batch(edits=[...], test="auto")` → `gas('publish "<msg>"')` | **道具改修は ① `py_inspect` で定義・呼出元・関連テストを1回取得 ② `line_edits` / `py_fix_batch` で複数ファイル同時適用・全戻し安全弁・自動テスト（40行超の巨大置換は自動ブロック、失敗時はニアミス±5行を返却）③ `gas('publish "<msg>"')` で検査〜push まで1回完結** |
+| **道具を直す・上げる（最速 1 発）** | `py_inspect(["fn", "a.py:L10-L40", "fn@kw"])` → `py_fix(line_edits=[...])` / `py_fix_batch(edits=[...], test="auto")` → `gas('publish "<msg>"')` | **① `py_inspect`（キャッシュ済み・行範囲指定・`@語`ピンポイント抽出・長大関数の内部定義目次）で調査1ターン完結 ② `line_edits` / `py_fix_batch`（AST変更関数絞り込み＋待機済みスタンバイテストで差分試験0.5〜1秒・構文エラー時±3行返却・ニアミス±5行返却）③ `gas('publish "<msg>"')` で検査〜push 一括** |
 | **ブラウザ連動・最近一覧** | `gas('ws-active [--recent]')` / `gas('ws-recent [limit]')` | 拡張・ウィンドウ検知の診断、Drive の最近開いたファイル一覧 |
 
 #### Workspace 最速 1 発直撃ルール（長考・無駄な往復の禁止）

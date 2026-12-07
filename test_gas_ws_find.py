@@ -108,7 +108,8 @@ def test_weak_ask_is_logged_once_and_capped(mgr, tmp_path):
     mgr.find("宇宙旅行の予約をして")
     assert len(mgr.misses_path.read_text(encoding="utf-8").splitlines()) == 1      # 同じ文は 1 回
     p = tmp_path / "m.tsv"
-    for i in range(520):
+    p.write_text("\n".join(f"2026-01-01\t文{i}\tx 1" for i in range(498)) + "\n", encoding="utf-8")
+    for i in range(498, 520):
         gas_ws_find.log_miss(f"文{i}", "x", 1, p)
     assert len(p.read_text(encoding="utf-8").splitlines()) == gas_ws_find.MISSES_MAX   # 500 行で古い物から捨てる
     assert "文519" in p.read_text(encoding="utf-8") and "文0\t" not in p.read_text(encoding="utf-8")

@@ -280,7 +280,7 @@ def start_mcp_sync_server(port=MCP_SYNC_PORT, path=None):
         except OSError:
             return None
 
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         t.start()
         if p_key != 0:
             _SYNC_SERVERS[p_key] = srv

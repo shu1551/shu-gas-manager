@@ -6066,7 +6066,9 @@ def test_ws_auth_needed_gives_three_step_message(ws_env):
         mgr.do(TIDY)
 
 
-def test_ws_engine_version_mismatch_reinstalls_once(ws_env):
+def test_ws_engine_version_mismatch_reinstalls_once(ws_env, monkeypatch):
+    import gas_workspace as _gw_mod
+    monkeypatch.setattr(_gw_mod.time, "sleep", lambda _: None)
     mgr, fc, _ = ws_env
     _set_target(mgr)
     fc.script = [dict(OKRES, version="old"), dict(OKRES)]

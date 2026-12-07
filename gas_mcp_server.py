@@ -131,6 +131,17 @@ def safe_tool(func):
             return f"[ERROR] {type(e).__name__}: {str(e)}"
     return wrapper
 
+def _current_file_sig(p: Path):
+    try:
+        st = p.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+_SRV_RELOAD_SIG = _current_file_sig(Path(__file__))
+
+
 @mcp.tool()
 @safe_tool
 def reload_tools() -> str:
@@ -171,18 +182,28 @@ def reload_tools() -> str:
         list_tools=_cur_cfg.list_tools,
     ))
 
-    # サーバー本体の下請け関数（_ で始まる物。gas('combo …') の振り分け等）も読み直す。
-    # 道具の窓口は呼ばれるたびに下請けを名前で引くので、差し替えれば再起動なしで効く
-    import ast
-    _src = Path(__file__).read_text(encoding="utf-8")
-    _tree = ast.parse(_src)
-    _helpers = [
-        n for n in _tree.body
-        if (isinstance(n, ast.FunctionDef) and n.name.startswith("_") and n.name != "reload_tools")
-        or (isinstance(n, ast.Assign) and all(isinstance(t, ast.Name) and t.id.startswith("_") and t.id not in ("_client", "_ws", "_RUNTIME_CONFIG") for t in n.targets))
-    ]
-    exec(compile(ast.Module(body=_helpers, type_ignores=[]), __file__, "exec"), globals())
-
+    # サーバー本体の下請け関数（_ で始まる物）を再読込する。
+    # py_fix で他ファイルのみ変更した際（_SKIP_SELF_RELOAD_ONCE=True）かつ本体未変更なら 4800 行の ast.parse を省略する
+    _srv_path = Path(__file__)
+    _cur_srv_sig = _current_file_sig(_srv_path)
+    _skip_self = bool(globals().pop("_SKIP_SELF_RELOAD_ONCE", False))
+    if not (_skip_self and _cur_srv_sig is not None and globals().get("_SRV_RELOAD_SIG") == _cur_srv_sig):
+        import ast
+        _src = _srv_path.read_text(encoding="utf-8")
+        _tree = ast.parse(_src)
+        _keep_globals = (
+            "_client", "_ws", "_RUNTIME_CONFIG",
+            "_SRV_RELOAD_SIG", "_PYTEST_STANDBY_STATE",
+            "_PY_INSPECT_CACHE", "_PUBLISH_CHECK_CACHE",
+            "_SKIP_SELF_RELOAD_ONCE",
+        )
+        _helpers = [
+            n for n in _tree.body
+            if (isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name.startswith("_") and n.name != "reload_tools")
+            or (isinstance(n, ast.Assign) and all(isinstance(t, ast.Name) and t.id.startswith("_") and t.id not in _keep_globals for t in n.targets))
+        ]
+        exec(compile(ast.Module(body=_helpers, type_ignores=[]), __file__, "exec"), globals())
+        globals()["_SRV_RELOAD_SIG"] = _cur_srv_sig
     if _client is not None:
         old_client = _client
         try:
@@ -2078,12 +2099,16 @@ def _run_repo_check(cmd: list, label: str, timeout: int = 900) -> str:
         return f"[NG] {label}が {timeout} 秒で終わらなかったので止めました。"
     sec = time.perf_counter() - t0
     out = (r.stdout + r.stderr).decode("utf-8", "replace").replace("\r\n", "\n")
-    lines = [ln for ln in out.split("\n") if ln.strip()]
-    head = f"[{'OK' if r.returncode == 0 else 'NG'}] {label}（{sec:.1f} 秒）"
-    if r.returncode == 0:
+    return _format_repo_check_result(r.returncode, out, sec, label)
+
+
+def _format_repo_check_result(returncode: int, out_text: str, sec: float, label: str) -> str:
+    """テスト・点検コマンドの出力から要点のみを抽出して整形する。"""
+    lines = [ln for ln in (out_text or "").replace("\r\n", "\n").split("\n") if ln.strip()]
+    head = f"[{'OK' if returncode == 0 else 'NG'}] {label}（{sec:.1f} 秒）"
+    if returncode == 0:
         keep = [ln for ln in lines if re.search(r"passed|failed|error|skipped|slowest|^\s*[\d.]+s (call|setup|teardown)|\[NG\]|合格|公開", ln)]
         return head + "\n" + "\n".join((keep or lines)[-25:])
-    # 落ちたとき: 短い traceback を含めて末尾を返す（長すぎる分は頭を切る）
     body = "\n".join(lines)
     if len(body) > 6000:
         body = "…（前略）\n" + body[-6000:]
@@ -3456,8 +3481,59 @@ def _check_js_syntax_for_repo(root, rel_norm, overrides=None, scratch_dir=None):
             pass
 
 
-def _select_related_tests_for_paths(root, rel_paths, fallback_all=False):
-    """変更ファイルのパス一覧から、直結・関連する試験ファイルを高速・無駄なく選定する。"""
+def _detect_changed_top_defs(orig_txt: str, new_txt: str) -> set[str] | None:
+    """Python ファイルの前後差分から、変更行が属するトップレベル関数/クラス名集合を返す。
+    トップレベル定義外（import やモジュール定数等）に及ぶ場合や構文不定時は安全側で None を返す。"""
+    import ast as _ast
+    import difflib as _dl
+
+    try:
+        t_old = _ast.parse(orig_txt)
+        t_new = _ast.parse(new_txt)
+    except SyntaxError:
+        return None
+
+    def _ranges(tree):
+        out_r = []
+        for n in tree.body:
+            if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)):
+                s_l = min([n.lineno] + [getattr(d, "lineno", n.lineno) for d in getattr(n, "decorator_list", [])])
+                e_l = getattr(n, "end_lineno", n.lineno)
+                out_r.append((s_l, e_l, n.name))
+        return out_r
+
+    r_old, r_new = _ranges(t_old), _ranges(t_new)
+    a, b = orig_txt.splitlines(), new_txt.splitlines()
+    ops = _dl.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+    names = set()
+    has_diff = False
+
+    def _hit_name(ranges, ln_1):
+        for s_l, e_l, nm in ranges:
+            if s_l <= ln_1 <= e_l:
+                return nm
+        return None
+
+    for tag, i1, i2, j1, j2 in ops:
+        if tag == "equal":
+            continue
+        has_diff = True
+        for ln in range(i1 + 1, i2 + 1):
+            nm = _hit_name(r_old, ln)
+            if nm is None:
+                return None
+            names.add(nm)
+        for ln in range(j1 + 1, j2 + 1):
+            nm = _hit_name(r_new, ln)
+            if nm is None:
+                return None
+            names.add(nm)
+    return names if has_diff and names else None
+
+
+
+def _select_related_tests_for_paths(root, rel_paths, fallback_all=False, changed_funcs_map=None):
+    """変更ファイルのパス一覧（＋任意の変更関数マップ）から、直結・関連する試験ファイルを高速・無駄なく選定する。"""
     direct_map = {
         "gas_ws_insights.py": ["test_gas_ws_insights.py"],
         "gas_ws_ask.py": ["test_gas_ws_ask.py", "test_gas_ws_parity.py"],
@@ -3492,6 +3568,20 @@ def _select_related_tests_for_paths(root, rel_paths, fallback_all=False):
         base = Path(norm).name
         if base.startswith("test_") and base.endswith(".py"):
             picked.append(base)
+        elif base == "gas_mcp_server.py" and changed_funcs_map and changed_funcs_map.get(norm):
+            cfns = changed_funcs_map[norm]
+            _pyfix_prefixes = (
+                "_py_fix", "py_fix", "_py_inspect", "py_inspect",
+                "_apply_line_edits", "_format_near_miss", "_check_large_replacement",
+                "_select_related_tests", "_detect_changed_top_defs", "_run_repo_check",
+                "_format_repo_check_result", "_pytest_standby", "_pytest_worker_args",
+            )
+            if all(any(fn.startswith(px) for px in _pyfix_prefixes) for fn in cfns):
+                picked.append("test_gas_py_fix.py")
+            elif all(fn in ("apply_runtime_config", "get_runtime_config") for fn in cfns):
+                picked.append("test_gas_mcp_tiers.py")
+            elif all((root / t).is_file() for t in direct_map[base]):
+                picked.extend(direct_map[base])
         elif base in direct_map and all((root / t).is_file() for t in direct_map[base]):
             picked.extend(direct_map[base])
         elif norm.startswith("combo_ui_parts/") or base == "combo_sidebar_template.html":
@@ -3888,9 +3978,16 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
             try:
                 compile(st["cur"], str(p), "exec")
             except SyntaxError as se:
-                ln = (st["cur"].splitlines() + [""])[max(0, (se.lineno or 1) - 1)]
+                src_lns = st["cur"].splitlines() or [""]
+                err_ln = max(1, min(len(src_lns), se.lineno or 1))
+                ctx_s = max(1, err_ln - 3)
+                ctx_e = min(len(src_lns), err_ln + 3)
+                ctx_txt = "\n".join(
+                    f"  {'>>' if n == err_ln else '  '} L{n}: {src_lns[n - 1][:160]}"
+                    for n in range(ctx_s, ctx_e + 1)
+                )
                 return (f"[NG] 1 文字も書いていません（構文が壊れる）\n- {p.relative_to(root)}:{se.lineno}: {se.msg}\n"
-                        f"    {ln.strip()[:160]}")
+                        f"{ctx_txt}")
         elif p.suffix == ".json":
             try:
                 _json.loads(st["cur"])
@@ -3904,19 +4001,26 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
             js_err = _check_js_syntax_for_repo(root, rel_norm, overrides=overrides_map, scratch_dir=bak_base)
             if js_err:
                 return f"[NG] 1 文字も書いていません（JS 構文が壊れる）\n- {p.relative_to(root)}: {js_err}"
-        if (root / "publish_check.py").is_file():
+        pc_path = root / "publish_check.py"
+        if pc_path.is_file():
             try:
-                import importlib.util as _ilu_pc
-                spec_pc = _ilu_pc.spec_from_file_location("_pc_dyn", str(root / "publish_check.py"))
-                mod_pc = _ilu_pc.module_from_spec(spec_pc)
-                spec_pc.loader.exec_module(mod_pc)
+                pc_cache = globals().setdefault("_PUBLISH_CHECK_CACHE", {})
+                pc_st = pc_path.stat()
+                pc_sig = (str(pc_path), pc_st.st_mtime_ns, pc_st.st_size)
+                mod_pc = pc_cache.get(pc_sig)
+                if mod_pc is None:
+                    import importlib.util as _ilu_pc
+                    spec_pc = _ilu_pc.spec_from_file_location("_pc_dyn", str(pc_path))
+                    mod_pc = _ilu_pc.module_from_spec(spec_pc)
+                    spec_pc.loader.exec_module(mod_pc)
+                    pc_cache.clear()
+                    pc_cache[pc_sig] = mod_pc
                 if hasattr(mod_pc, "check_text_problems"):
                     pub_probs = mod_pc.check_text_problems(rel_norm, st["cur"])
                     if pub_probs:
                         return "[NG] 1 文字も書いていません（公開前検査の禁止語・禁止パターン）\n" + "\n".join(f"- {x}" for x in pub_probs[:8])
             except Exception:
                 pass
-
     seq_n = getattr(_py_fix_core, "_seq", 0) + 1
     _py_fix_core._seq = seq_n
     bak_dir = bak_base / f"{_time.strftime('%Y%m%d_%H%M%S')}_{_time.time_ns() % 1000000:06d}_{seq_n:03d}"
@@ -3965,7 +4069,13 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
     if sync_msg:
         out.append(sync_msg)
     if any(p.suffix == ".py" and not p.name.startswith("test_") for p in plan):
-        out.append(_reload())
+        _skip_srv = not any(p.name == "gas_mcp_server.py" for p in plan)
+        if _skip_srv:
+            globals()["_SKIP_SELF_RELOAD_ONCE"] = True
+        try:
+            out.append(_reload())
+        finally:
+            globals().pop("_SKIP_SELF_RELOAD_ONCE", None)
 
     t = (test or "").strip()
     if t.lower() in ("none", "no", "-", "回さない"):
@@ -3978,7 +4088,14 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
             for a in _shlex.split(t, posix=False)
         ]
     else:
-        tests = _select_related_tests_for_paths(root, rel_paths, fallback_all=False)
+        changed_funcs_map = {}
+        for p_cf, st_cf in plan.items():
+            if p_cf.suffix == ".py" and not st_cf["created"]:
+                rel_cf = str(p_cf.relative_to(root)).replace("\\", "/")
+                cfns = _detect_changed_top_defs(st_cf["orig"], st_cf["cur"])
+                if cfns:
+                    changed_funcs_map[rel_cf] = cfns
+        tests = _select_related_tests_for_paths(root, rel_paths, fallback_all=False, changed_funcs_map=changed_funcs_map)
         args = tests or None
         if not tests:
             out.append("試験: 直したモジュールを読み込む試験が無いので回していません（全部なら test=\"all\"）")
@@ -4084,6 +4201,7 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
         return parts_r[-1].startswith("test_") or "tests" in parts_r[:-1]
 
     def _collect_repo_files():
+        import os as _os_walk
         src_files = []
         test_files = []
         if files:
@@ -4092,49 +4210,68 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
                 if p.is_file() and (root in p.parents or p == root):
                     rel = str(p.relative_to(root)).replace("\\", "/")
                     src_files.append((rel, p))
+            if include_tests:
+                for dirpath, dirnames, filenames in _os_walk.walk(root):
+                    dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+                    for fn in sorted(filenames):
+                        if fn.startswith("test_") and fn.endswith(".py"):
+                            tp = _P(dirpath) / fn
+                            rel_t = str(tp.relative_to(root)).replace("\\", "/")
+                            if rel_t.count("/") == 0 or rel_t.startswith("tests/"):
+                                test_files.append((rel_t, tp))
         else:
-            for p in sorted(root.rglob("*")):
-                if not p.is_file() or p.suffix.lower() not in (".py", ".js"):
-                    continue
-                if any(part in skip_dirs for part in p.relative_to(root).parts):
-                    continue
-                rel = str(p.relative_to(root)).replace("\\", "/")
-                if _is_test_rel(rel):
-                    continue
-                src_files.append((rel, p))
-        if include_tests:
-            seen_t = set()
-            for pat in ("test_*.py", "tests/**/test_*.py"):
-                for tp in sorted(root.glob(pat)):
-                    if tp.is_file() and tp not in seen_t:
-                        if any(part in skip_dirs for part in tp.relative_to(root).parts):
-                            continue
-                        seen_t.add(tp)
-                        test_files.append((str(tp.relative_to(root)).replace("\\", "/"), tp))
+            for dirpath, dirnames, filenames in _os_walk.walk(root):
+                dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+                for fn in sorted(filenames):
+                    low = fn.lower()
+                    if not (low.endswith(".py") or low.endswith(".js")):
+                        continue
+                    p = _P(dirpath) / fn
+                    rel = str(p.relative_to(root)).replace("\\", "/")
+                    if _is_test_rel(rel):
+                        if include_tests and low.endswith(".py") and (rel.count("/") == 0 or rel.startswith("tests/")):
+                            test_files.append((rel, p))
+                    else:
+                        src_files.append((rel, p))
         return src_files, test_files
 
     src_files, test_files = _collect_repo_files()
-    text_cache: dict = {}
-    ast_cache: dict = {}
+    _global_cache = globals().setdefault("_PY_INSPECT_CACHE", {"text": {}, "ast": {}})
+    _g_text = _global_cache["text"]
+    _g_ast = _global_cache["ast"]
+
+    def _file_sig(p: _P):
+        try:
+            st = p.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
 
     def _read_lines(p: _P):
-        if p not in text_cache:
-            try:
-                txt = p.read_text(encoding="utf-8-sig", errors="replace")
-            except Exception:
-                txt = ""
-            text_cache[p] = (txt, txt.splitlines())
-        return text_cache[p]
+        sig = _file_sig(p)
+        cached = _g_text.get(p)
+        if cached is not None and cached[0] == sig:
+            return cached[1], cached[2]
+        try:
+            txt = p.read_text(encoding="utf-8-sig", errors="replace")
+        except Exception:
+            txt = ""
+        lines = txt.splitlines()
+        _g_text[p] = (sig, txt, lines)
+        return txt, lines
 
     def _parse_py(p: _P):
-        if p not in ast_cache:
-            txt, _ = _read_lines(p)
-            try:
-                ast_cache[p] = _ast.parse(txt)
-            except SyntaxError:
-                ast_cache[p] = None
-        return ast_cache[p]
-
+        sig = _file_sig(p)
+        cached = _g_ast.get(p)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        txt, _ = _read_lines(p)
+        try:
+            tree = _ast.parse(txt)
+        except SyntaxError:
+            tree = None
+        _g_ast[p] = (sig, tree)
+        return tree
     def _find_defs_in_file(rel: str, p: _P, target: str):
         txt, lines = _read_lines(p)
         hits = []
@@ -4180,8 +4317,67 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
 
     sections = []
     total_chars = 0
+    def _extract_kw_snippets(lines_src: list[str], kw: str, s_bound: int, e_bound: int, radius: int = 4) -> list[str]:
+        kw_low = kw.lower()
+        hits = [n for n in range(s_bound, e_bound + 1) if kw_low in lines_src[n - 1].lower()]
+        if not hits:
+            return []
+        ranges = []
+        for h in hits:
+            rs, re_l = max(s_bound, h - radius), min(e_bound, h + radius)
+            if ranges and rs <= ranges[-1][1] + 1:
+                ranges[-1] = (ranges[-1][0], max(ranges[-1][1], re_l))
+            else:
+                ranges.append((rs, re_l))
+        out_snips = []
+        for rs, re_l in ranges[:12]:
+            out_snips.append("\n".join(f"L{n}: {lines_src[n - 1]}" for n in range(rs, re_l + 1)))
+        if len(ranges) > 12:
+            out_snips.append(f"... 他 {len(ranges) - 12} ブロック")
+        return out_snips
+
+    _range_re = _re.compile(r"^(.+\.[A-Za-z0-9]+):L?(\d+)(?:-L?(\d+))?$")
     for target in targets:
         cur_max_lines = max_lines if total_chars < 9000 else min(max_lines, 30)
+        # 1) 行範囲ターゲット (例: "gas_mcp_server.py:L3900-L3960")
+        m_rng = _range_re.match(target)
+        if m_rng:
+            f_part, s_raw, e_raw = m_rng.group(1), int(m_rng.group(2)), m_rng.group(3)
+            p_rng = (_P(f_part) if _P(f_part).is_absolute() else (root / f_part)).resolve()
+            if p_rng.is_file() and (root in p_rng.parents or p_rng == root):
+                rel_rng = str(p_rng.relative_to(root)).replace("\\", "/")
+                _, lines_rng = _read_lines(p_rng)
+                s_i = max(1, s_raw)
+                e_i = min(len(lines_rng), int(e_raw) if e_raw else min(len(lines_rng), s_i + cur_max_lines - 1))
+                body_rng = [f"L{n}: {lines_rng[n - 1]}" for n in range(s_i, e_i + 1)]
+                sec_rng = f"## Range: {rel_rng}:L{s_i}-L{e_i} (全 {len(lines_rng)} 行)\n" + "\n".join(body_rng)
+                total_chars += len(sec_rng)
+                sections.append(sec_rng)
+                continue
+        # 2) キーワード抽出ターゲット (例: "_py_fix_core@reload" / "gas_mcp_server.py@publish_check")
+        if "@" in target:
+            sym_part, kw_part = target.split("@", 1)
+            sym_part, kw_part = sym_part.strip(), kw_part.strip()
+            if sym_part and kw_part:
+                p_kw = (_P(sym_part) if _P(sym_part).is_absolute() else (root / sym_part)).resolve()
+                kw_blocks = []
+                if p_kw.is_file() and (root in p_kw.parents or p_kw == root):
+                    rel_kw = str(p_kw.relative_to(root)).replace("\\", "/")
+                    _, lines_kw = _read_lines(p_kw)
+                    snips = _extract_kw_snippets(lines_kw, kw_part, 1, len(lines_kw))
+                    if snips:
+                        kw_blocks.append(f"### {rel_kw} (@{kw_part})\n" + "\n---\n".join(snips))
+                else:
+                    for rel, p in src_files:
+                        for d_rel, s_l, e_l, kind in _find_defs_in_file(rel, p, sym_part):
+                            _, lines_kw = _read_lines(p)
+                            snips = _extract_kw_snippets(lines_kw, kw_part, s_l, e_l)
+                            if snips:
+                                kw_blocks.append(f"### {d_rel}:L{s_l}-L{e_l} ({kind} @{kw_part})\n" + "\n---\n".join(snips))
+                sec_kw = f"## Target: {target}\n" + ("\n\n".join(kw_blocks) if kw_blocks else f"（'{kw_part}' に一致する行なし）")
+                total_chars += len(sec_kw)
+                sections.append(sec_kw)
+                continue
         tok_pat = _re.compile(rf"\b{_re.escape(target.split('.')[-1])}\b")
         def_blocks = []
         def_ranges = []
@@ -4290,7 +4486,7 @@ def py_fix_batch(edits: list | str, test: str = "auto", force_large: bool = Fals
 @safe_tool
 def py_inspect(targets: list[str] | str, files: list[str] | str | None = None,
                include_tests: bool = True, max_lines_per_hit: int = 80) -> str:
-    """対象シンボル（関数・クラス・変数等）の定義箇所（行番号付き）・呼び出し元一覧・関連テストを1回でまとめて取得する。"""
+    """対象シンボルの定義箇所（行番号付き）・呼出元・関連テスト、または行範囲(file.py:L10-L40)・キーワード抽出(fn@kw)を1回で取得する。"""
     return _py_inspect_core(
         targets=targets,
         files=files,
@@ -4319,6 +4515,145 @@ def py_fix(edits: list | str = "", test: str = "", undo: bool = False,
                         line_edits=line_edits, force_large=force_large)
 
 
+_PYTEST_STANDBY_SCRIPT = (
+    "import json, sys\n"
+    "sys.stdout.reconfigure(encoding='utf-8', errors='replace')\n"
+    "sys.stderr.reconfigure(encoding='utf-8', errors='replace')\n"
+    "import pytest\n"
+    "for _m in ('mcp', 'pydantic', 'httpx', 'urllib3'):\n"
+    "    try:\n"
+    "        __import__(_m)\n"
+    "    except Exception:\n"
+    "        pass\n"
+    "sys.stdout.write('__STANDBY_READY__\\n')\n"
+    "sys.stdout.flush()\n"
+    "line = sys.stdin.readline()\n"
+    "if not line:\n"
+    "    sys.exit(0)\n"
+    "rc = int(pytest.main(json.loads(line)))\n"
+    "sys.stdout.flush()\n"
+    "sys.stderr.flush()\n"
+    "sys.exit(rc)\n"
+)
+
+
+def _pytest_standby_state():
+    import atexit as _atexit
+    import threading as _th
+    st = globals().get("_PYTEST_STANDBY_STATE")
+    if st is None:
+        st = {"lock": _th.Lock(), "proc": None, "ready": False, "spawning": False, "atexit_reg": False}
+        globals()["_PYTEST_STANDBY_STATE"] = st
+    if not st.get("atexit_reg"):
+        st["atexit_reg"] = True
+        _atexit.register(_pytest_standby_close)
+    return st
+
+
+def _pytest_standby_close():
+    st = globals().get("_PYTEST_STANDBY_STATE")
+    if not st:
+        return
+    with st["lock"]:
+        proc = st.get("proc")
+        st["proc"] = None
+        st["ready"] = False
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+
+def _pytest_standby_prewarm():
+    """アプリコード未ロードの1回使い切り pytest 子プロセスを裏で1本先読み起動しておく。"""
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("GAS_MCP_NO_PYTEST_STANDBY", "").strip() == "1":
+        return
+    import subprocess as _sp
+    import threading as _th
+
+    st = _pytest_standby_state()
+    with st["lock"]:
+        cur = st.get("proc")
+        if (cur is not None and cur.poll() is None) or st.get("spawning"):
+            return
+        st["spawning"] = True
+
+    def _boot():
+        proc = None
+        try:
+            env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+            proc = _sp.Popen(
+                [sys.executable, "-u", "-c", _PYTEST_STANDBY_SCRIPT],
+                cwd=str(Path(__file__).resolve().parent),
+                stdin=_sp.PIPE,
+                stdout=_sp.PIPE,
+                stderr=_sp.PIPE,
+                env=env,
+                creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0),
+            )
+            ready_line = proc.stdout.readline()
+            ok = bool(ready_line and b"__STANDBY_READY__" in ready_line and proc.poll() is None)
+            with st["lock"]:
+                if ok and st.get("proc") is None:
+                    st["proc"] = proc
+                    st["ready"] = True
+                    proc = None
+        except Exception:
+            pass
+        finally:
+            with st["lock"]:
+                st["spawning"] = False
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+
+    _th.Thread(target=_boot, name="pytest-standby-boot", daemon=True).start()
+
+
+def _pytest_standby_run(pytest_args: list[str], label: str, timeout: int = 900) -> str | None:
+    """準備済みの1回使い切りスタンバイワーカーがあれば即実行し、結果を返す（未準備なら None）。"""
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("GAS_MCP_NO_PYTEST_STANDBY", "").strip() == "1":
+        return None
+    import json as _json
+    import subprocess as _sp
+    import time as _tm
+
+    st = _pytest_standby_state()
+    proc = None
+    with st["lock"]:
+        if st.get("ready") and st.get("proc") is not None and st["proc"].poll() is None:
+            proc = st["proc"]
+            st["proc"] = None
+            st["ready"] = False
+    _pytest_standby_prewarm()
+    if proc is None:
+        return None
+
+    t0 = _tm.perf_counter()
+    try:
+        payload = (_json.dumps(pytest_args, ensure_ascii=False) + "\n").encode("utf-8")
+        stdout_b, stderr_b = proc.communicate(input=payload, timeout=timeout)
+    except _sp.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.communicate(timeout=3)
+        except Exception:
+            pass
+        return f"[NG] {label}が {timeout} 秒で終わらなかったので止めました。"
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        return None
+    sec = _tm.perf_counter() - t0
+    out = ((stdout_b or b"") + (stderr_b or b"")).decode("utf-8", "replace").replace("\r\n", "\n")
+    return _format_repo_check_result(proc.returncode or 0, out, sec, label)
+
+
 def _py_fix_run_tests(args, label="試験"):
     heavy_suites = {
         "test_gas_offline.py",
@@ -4343,7 +4678,11 @@ def _py_fix_run_tests(args, label="試験"):
         )
     )
     if use_single_proc:
-        cmd = [sys.executable, "-m", "pytest", "-o", "addopts=", "-p", "no:xdist", "-p", "no:cacheprovider", "-q", "--no-header", "--tb=short"] + args_l
+        pytest_args = ["-o", "addopts=", "-p", "no:xdist", "-p", "no:cacheprovider", "-q", "--no-header", "--tb=short"] + args_l
+        warm_res = _pytest_standby_run(pytest_args, label)
+        if warm_res is not None:
+            return warm_res
+        cmd = [sys.executable, "-m", "pytest"] + pytest_args
     else:
         cmd = [sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", "--tb=short"] + _pytest_worker_args(args_l) + args_l
     return _run_repo_check(cmd, label)
@@ -4542,4 +4881,5 @@ if __name__ == "__main__":
                 pass
         import threading as _th
         _th.Thread(target=_prewarm_direct, name="direct-prewarm", daemon=True).start()
+        _pytest_standby_prewarm()
     mcp.run()

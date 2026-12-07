@@ -219,6 +219,7 @@ def test_save_browser_active_cleans_tmp_on_replace_contention(tmp_path, monkeypa
             raise PermissionError("locked by another process")
         return orig_replace(self, target)
 
+    monkeypatch.setattr(gas_ws_browser.time, "sleep", lambda _: None)
     monkeypatch.setattr(Path, "replace", flaky_replace)
     res = gas_ws_browser.save_browser_active({"id": "ss_retry", "kind": "sheet", "name": "リトライ表"}, path=p)
     assert res is not None

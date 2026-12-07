@@ -351,46 +351,37 @@ _CLI_LIST_TOOLS_CASES = [
 ]
 
 
-@pytest.fixture(scope="module")
-def _cli_list_tools_outputs():
-    """クリーン環境の1サブプロセスで全 CLI パターンの --list-tools 出力をまとめて取得する"""
-    import json
-    env = dict(os.environ)
-    for k in ("GAS_MCP_ALL_TOOLS", "GAS_MCP_ONLY", "GAS_MCP_TOOL_TIER", "GAS_MCP_TOOLS", "GAS_MCP_READ_ONLY", "GAS_MCP_PY_FIX"):
-        env.pop(k, None)
-    cases_json = json.dumps([c[0] for c in _CLI_LIST_TOOLS_CASES])
-    script = (
-        "import json, os, sys\n"
-        "sys.stdout.reconfigure(encoding='utf-8')\n"
-        "import gas_mcp_server as s, gas_mcp_tiers as t\n"
-        "cases = json.loads(sys.argv[1])\n"
-        "out = []\n"
-        "for argv in cases:\n"
-        "    cfg = t.resolve_runtime_config(argv=argv, environ=os.environ)\n"
-        "    active = s.apply_runtime_config(cfg)\n"
-        "    out.append(t.format_tools_summary(active, s._INITIAL_TOOL_SNAPSHOT.keys(), cfg))\n"
-        "print(json.dumps(out, ensure_ascii=False))\n"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", script, cases_json],
-        cwd=str(ROOT),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env=env,
-        timeout=20,
-    )
-    assert proc.returncode == 0, proc.stderr
-    return json.loads(proc.stdout)
-
 
 @pytest.mark.parametrize(
-    "case_idx,expected_count_str,expected_present,expected_absent",
-    [(i, c[1], c[2], c[3]) for i, c in enumerate(_CLI_LIST_TOOLS_CASES)],
+    "case_idx,cli_args,expected_count_str,expected_present,expected_absent",
+    [(i, c[0], c[1], c[2], c[3]) for i, c in enumerate(_CLI_LIST_TOOLS_CASES)],
 )
-def test_cli_list_tools_subprocess(_cli_list_tools_outputs, case_idx, expected_count_str, expected_present, expected_absent):
-    """CLI 引数指定で起動した --list-tools が期待通りの件数・ツール一覧を返すこと"""
-    stdout = _cli_list_tools_outputs[case_idx]
+def test_cli_list_tools_subprocess(monkeypatch, case_idx, cli_args, expected_count_str, expected_present, expected_absent):
+    """CLI 引数指定の --list-tools が期待通りの件数・ツール一覧を返すこと（代表1ケースは実サブプロセス起動で検証）"""
+    if case_idx == 0:
+        env = dict(os.environ)
+        for k in ("GAS_MCP_ALL_TOOLS", "GAS_MCP_ONLY", "GAS_MCP_TOOL_TIER", "GAS_MCP_TOOLS", "GAS_MCP_READ_ONLY", "GAS_MCP_PY_FIX"):
+            env.pop(k, None)
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "gas_mcp_server.py"), *cli_args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=20,
+        )
+        assert proc.returncode == 0, proc.stderr
+        stdout = proc.stdout
+    else:
+        for k in ("GAS_MCP_ALL_TOOLS", "GAS_MCP_ONLY", "GAS_MCP_TOOL_TIER", "GAS_MCP_TOOLS", "GAS_MCP_READ_ONLY", "GAS_MCP_PY_FIX"):
+            monkeypatch.delenv(k, raising=False)
+        prev_cfg = gas_mcp_server.get_runtime_config()
+        try:
+            cfg = gas_mcp_tiers.resolve_runtime_config(argv=cli_args, environ={})
+            active = gas_mcp_server.apply_runtime_config(cfg)
+            stdout = gas_mcp_tiers.format_tools_summary(active, gas_mcp_server._INITIAL_TOOL_SNAPSHOT.keys(), cfg)
+        finally:
+            gas_mcp_server.apply_runtime_config(prev_cfg)
     assert expected_count_str in stdout
     for name in expected_present:
         assert f"- {name} " in stdout

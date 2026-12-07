@@ -390,3 +390,51 @@ def test_py_fix_skips_reload_for_test_only_edits_and_indented_expect_first(tmp_p
 
 
 
+
+
+def test_py_inspect_range_and_keyword_extraction(tmp_path):
+    """py_inspect が file:Lstart-Lend 行範囲指定と symbol@keyword ピンポイント抽出を1回で返すこと"""
+    src_lines = [
+        "def huge_func(x):",
+        "    a = 1",
+        "    b = 2",
+        "    c = 3",
+        "    d = 4",
+        "    e = 5",
+        "    special_token = x * 2",
+        "    return special_token",
+        "",
+        "def other():",
+        "    return 0",
+    ]
+    (tmp_path / "demo.py").write_text("\n".join(src_lines) + "\n", encoding="utf-8")
+    out = srv._py_inspect_core(
+        targets=["demo.py:L2-L4", "huge_func@special_token"],
+        include_tests=False,
+        root=tmp_path,
+    )
+    assert "## Range: demo.py:L2-L4" in out
+    assert "L2:     a = 1" in out and "L4:     c = 3" in out and "L5:" not in out.split("## Target:")[0]
+    assert "## Target: huge_func@special_token" in out
+    assert "L7:     special_token = x * 2" in out
+
+
+def test_detect_changed_top_defs_and_smart_server_test_selection(tmp_path):
+    """gas_mcp_server.py の py_fix 領域のみの変更では test_gas_py_fix.py のみにスマート絞り込みされること"""
+    for tf in ("test_gas_py_fix.py", "test_gas_ws_browser.py", "test_gas_mcp_tiers.py"):
+        (tmp_path / tf).write_text("", encoding="utf-8")
+    orig = "def _py_fix_core():\n    return 1\n\ndef other_fn():\n    return 2\n"
+    new_pyfix = "def _py_fix_core():\n    return 99\n\ndef other_fn():\n    return 2\n"
+    new_other = "def _py_fix_core():\n    return 1\n\ndef other_fn():\n    return 99\n"
+
+    cf_pyfix = srv._detect_changed_top_defs(orig, new_pyfix)
+    assert cf_pyfix == {"_py_fix_core"}
+    assert srv._select_related_tests_for_paths(
+        tmp_path, ["gas_mcp_server.py"], changed_funcs_map={"gas_mcp_server.py": cf_pyfix}
+    ) == ["test_gas_py_fix.py"]
+
+    cf_other = srv._detect_changed_top_defs(orig, new_other)
+    assert cf_other == {"other_fn"}
+    assert srv._select_related_tests_for_paths(
+        tmp_path, ["gas_mcp_server.py"], changed_funcs_map={"gas_mcp_server.py": cf_other}
+    ) == ["test_gas_py_fix.py", "test_gas_ws_browser.py", "test_gas_mcp_tiers.py"]
