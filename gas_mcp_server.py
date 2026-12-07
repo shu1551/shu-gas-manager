@@ -157,7 +157,7 @@ def reload_tools() -> str:
     if "gas_local_extras" in sys.modules:
         import gas_local_extras
         importlib.reload(gas_local_extras)
-    for _mod_name in ("gas_mcp_tiers", "gas_ws_catalog", "gas_ws_find", "gas_ws_ask", "gas_ws_api", "gas_ws_insights", "gas_ws_direct", "gas_ws_browser", "gas_workspace", "gas_ws_combo"):
+    for _mod_name in ("gas_mcp_tiers", "gas_ws_catalog", "gas_ws_find", "gas_ws_check", "gas_ws_ask", "gas_ws_api", "gas_ws_insights", "gas_ws_direct", "gas_ws_browser", "gas_workspace", "gas_ws_combo"):
         if _mod_name in sys.modules:
             importlib.reload(sys.modules[_mod_name])
     gas_mcp_tiers.load_tier_manifest(force_reload=True)
@@ -175,7 +175,11 @@ def reload_tools() -> str:
     import ast
     _src = Path(__file__).read_text(encoding="utf-8")
     _tree = ast.parse(_src)
-    _helpers = [n for n in _tree.body if isinstance(n, ast.FunctionDef) and n.name.startswith("_") and n.name != "reload_tools"]
+    _helpers = [
+        n for n in _tree.body
+        if (isinstance(n, ast.FunctionDef) and n.name.startswith("_") and n.name != "reload_tools")
+        or (isinstance(n, ast.Assign) and all(isinstance(t, ast.Name) and t.id.startswith("_") and t.id not in ("_client", "_ws", "_RUNTIME_CONFIG") for t in n.targets))
+    ]
     exec(compile(ast.Module(body=_helpers, type_ignores=[]), __file__, "exec"), globals())
 
     if _client is not None:
@@ -3062,7 +3066,20 @@ def _gas_dispatch(command: str) -> str:
 
         def _git_run(args_g):
             kw_g = {"creationflags": 0x08000000} if os.name == "nt" else {}
-            return subprocess.run(["git", "-C", str(root_dir)] + args_g, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, **kw_g)
+            return subprocess.run(["git", "-c", "core.quotepath=false", "-C", str(root_dir)] + args_g, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, **kw_g)
+
+        def _parse_porcelain_paths(stdout_text):
+            out_p = []
+            for ln in (stdout_text or "").splitlines():
+                if len(ln) < 4 or ln.startswith("??"):
+                    continue
+                raw_p = ln[3:].strip()
+                if " -> " in raw_p:
+                    raw_p = raw_p.split(" -> ", 1)[1].strip()
+                raw_p = raw_p.strip('"')
+                if raw_p:
+                    out_p.append(raw_p)
+            return out_p
 
         def _worktree_fingerprint():
             """現在の HEAD + ステージ/未ステージ差分の SHA-1 指紋を計算する（1文字でも変われば別値になる）。"""
@@ -3097,8 +3114,7 @@ def _gas_dispatch(command: str) -> str:
 
         if sub in ("test", "tests"):
             extra = parts[1:]
-            out_t = _run_repo_check([sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider",
-                                     "--tb=short"] + _pytest_worker_args(extra) + extra, "試験")
+            out_t = _py_fix_run_tests(extra)
             if out_t.startswith("[OK]") and not extra:
                 _save_test_stamp("full")
             return out_t
@@ -3129,7 +3145,9 @@ def _gas_dispatch(command: str) -> str:
             t_s0 = time.perf_counter()
             checked_py = 0
             checked_js = 0
+            ui_bundle_checked = False
             for fp in paths_list:
+                norm_fp = fp.replace("\\", "/")
                 p_abs = root_dir / fp
                 if not p_abs.is_file():
                     continue
@@ -3140,11 +3158,18 @@ def _gas_dispatch(command: str) -> str:
                     except SyntaxError as e:
                         return f"[NG] Python構文エラー ({fp}:L{e.lineno}): {e.msg}"
                 elif p_abs.suffix == ".js":
-                    kw_n = {"creationflags": 0x08000000} if os.name == "nt" else {}
-                    r_n = subprocess.run(["node", "--check", str(p_abs)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, **kw_n)
-                    if r_n.returncode != 0:
-                        return f"[NG] JS構文エラー ({fp}): {(r_n.stderr or r_n.stdout).strip()[:200]}"
-                    checked_js += 1
+                    if norm_fp.startswith("combo_ui_parts/"):
+                        if not ui_bundle_checked:
+                            err_ui = _check_js_syntax_for_repo(root_dir, norm_fp)
+                            if err_ui:
+                                return f"[NG] JS構文エラー ({fp}): {err_ui}"
+                            ui_bundle_checked = True
+                            checked_js += 1
+                    else:
+                        err_js = _check_js_syntax_for_repo(root_dir, norm_fp)
+                        if err_js:
+                            return f"[NG] JS構文エラー ({fp}): {err_js}"
+                        checked_js += 1
             if any(fp.replace("\\", "/").startswith("ws_shelves/") for fp in paths_list):
                 import gas_ws_catalog
                 probs = gas_ws_catalog.check(gas_ws_catalog.load())
@@ -3153,54 +3178,17 @@ def _gas_dispatch(command: str) -> str:
             dt_s = time.perf_counter() - t_s0
             return f"[OK] 高速インプロセス構文検査（{dt_s:.2f} 秒 / py:{checked_py} js:{checked_js}）"
 
-        def _pick_changed_tests(changed_paths):
-            picked = []
-            unknown = False
-            for fp in changed_paths:
-                norm = fp.replace("\\", "/").strip()
-                base = Path(norm).name
-                if base.startswith("test_") and base.endswith(".py"):
-                    picked.append(base)
-                elif norm.startswith("combo_ui_parts/") or base in ("combo_sidebar_template.html", "gas_turbo_core.js", "gas_turbo_runner.js"):
-                    picked.extend(["test_gas_turbo.py", "test_gas_ws_combo.py"])
-                elif base == "gas_ws_direct.py":
-                    picked.extend(["test_gas_turbo.py", "test_gas_ws_direct_extra.py"])
-                elif base in ("gas_ws_ask.py", "combo_planner_template.js", "ws_ask_rules.json"):
-                    picked.extend(["test_gas_ws_ask.py", "test_gas_ws_parity.py"])
-                elif base in ("gas_ws_find.py", "gas_ws_check.py") or norm.startswith("ws_shelves/") or norm.startswith("ws_exam/"):
-                    picked.extend(["test_gas_ws_find.py", "test_gas_ws_catalog.py"])
-                elif base == "gas_ws_insights.py":
-                    picked.append("test_gas_ws_insights.py")
-                elif base == "gas_ws_browser.py" or norm.startswith("ws_browser_ext/"):
-                    picked.append("test_gas_ws_browser.py")
-                elif base == "gas_ws_combo.py" or norm.startswith("combo_server_parts/"):
-                    picked.append("test_gas_ws_combo.py")
-                elif base == "gas_mcp_server.py" or base.startswith("gas_client"):
-                    picked.extend(["test_gas_ws_browser.py", "test_gas_mcp_tiers.py"])
-                elif base in ("README.md", "SKILL.md", "WORKSPACE.md"):
-                    continue
-                else:
-                    unknown = True
-            if unknown or not picked:
-                return []
-            seen_t = set()
-            return [t for t in picked if not (t in seen_t or seen_t.add(t)) and (root_dir / t).is_file()]
-
         st_p = _git_run(["status", "--porcelain"])
-        changed_files = [ln[3:].strip().strip('"') for ln in (st_p.stdout or "").splitlines() if len(ln) >= 4 and not ln.startswith("??")]
+        changed_files = _parse_porcelain_paths(st_p.stdout)
 
         if sub in ("publish-check", "publish_check"):
             fast_mode = "--fast" in parts
             chk = _run_inproc_publish_check()
             if not chk.startswith("[OK]"):
                 return chk
-            t_files = _pick_changed_tests(changed_files) if fast_mode else []
+            t_files = _select_related_tests_for_paths(root_dir, changed_files, fallback_all=True) if fast_mode else []
             lbl = f"差分試験({len(t_files)}本)" if t_files else "全部の試験"
-            t_out = _run_repo_check(
-                [sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", "--tb=short"]
-                + _pytest_worker_args(t_files) + t_files,
-                lbl,
-            )
+            t_out = _py_fix_run_tests(t_files, label=lbl)
             if t_out.startswith("[OK]") and not t_files:
                 _save_test_stamp("full")
             return chk + "\n" + t_out
@@ -3223,15 +3211,11 @@ def _gas_dispatch(command: str) -> str:
         if not syn.startswith("[OK]"):
             return chk + "\n" + syn
         if not full_mode and _has_valid_full_stamp():
-            test_res = "[OK] 全テスト合格スタンプ一致（直前の全814件合格から変更なし・重複実行スキップ）"
+            test_res = "[OK] 全テスト合格スタンプ一致（直前の全件合格から変更なし・重複実行スキップ）"
         else:
-            t_files = [] if full_mode else _pick_changed_tests(changed_files)
+            t_files = [] if full_mode else _select_related_tests_for_paths(root_dir, changed_files, fallback_all=True)
             lbl = f"差分試験({len(t_files)}本)" if t_files else "全部の試験"
-            test_res = _run_repo_check(
-                [sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", "--tb=short"]
-                + _pytest_worker_args(t_files) + t_files,
-                lbl,
-            )
+            test_res = _py_fix_run_tests(t_files, label=lbl)
             if not test_res.startswith("[OK]"):
                 return chk + "\n" + syn + "\n" + test_res
             if not t_files:
@@ -3369,6 +3353,136 @@ def _gas_dispatch(command: str) -> str:
 
     return f"不明なコマンドです: '{sub}'。'help' で使い方を確認してください。"
 
+def _check_js_syntax_for_repo(root, rel_norm, overrides=None, scratch_dir=None):
+    """単体 .js または combo_ui_parts/*.js（分割断片を結合したスクリプト全体）の構文を node --check で検査する。正常なら空文字。"""
+    import shutil
+    import subprocess
+    import tempfile
+    import threading
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return ""
+    overrides = overrides or {}
+    root = Path(root).resolve()
+    js_src = ""
+    if rel_norm.startswith("combo_ui_parts/"):
+        ui_js_parts = [
+            "combo_ui_parts/03_state_direct.js",
+            "combo_ui_parts/04_actions_events.js",
+            "gas_turbo_core.js",
+            "combo_ui_parts/05a_mymacro_runner.js",
+            "combo_ui_parts/05_mymacro_init.js",
+        ]
+        chunks = []
+        for rp in ui_js_parts:
+            p_part = (root / rp).resolve()
+            if p_part in overrides:
+                chunks.append(overrides[p_part])
+            elif p_part.is_file():
+                chunks.append(p_part.read_text(encoding="utf-8"))
+            else:
+                return ""
+        combined = "".join(chunks)
+        m_sc = re.search(r"<script[^>]*>([\s\S]*)</script>", combined, re.IGNORECASE)
+        if not m_sc:
+            return "combo_ui_parts の結合結果から <script>...</script> を抽出できません"
+        js_src = m_sc.group(1)
+    else:
+        p_t = (root / rel_norm).resolve()
+        js_src = overrides[p_t] if p_t in overrides else (p_t.read_text(encoding="utf-8") if p_t.is_file() else "")
+    if not js_src:
+        return ""
+    base_tmp = Path(scratch_dir) if scratch_dir else (Path(tempfile.gettempdir()) / "py_fix_js_check")
+    base_tmp.mkdir(parents=True, exist_ok=True)
+    tmp_js = base_tmp / f"_syntax_{os.getpid()}_{threading.get_ident()}.js"
+    tmp_js.write_text(js_src, encoding="utf-8")
+    try:
+        kw_js = {"creationflags": 0x08000000} if os.name == "nt" else {}
+        r_js = subprocess.run([node_bin, "--check", str(tmp_js)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, **kw_js)
+        if r_js.returncode != 0:
+            return (r_js.stderr or r_js.stdout).strip()[:240]
+        return ""
+    finally:
+        try:
+            tmp_js.unlink()
+        except Exception:
+            pass
+
+
+def _select_related_tests_for_paths(root, rel_paths, fallback_all=False):
+    """変更ファイルのパス一覧から、直結・関連する試験ファイルを高速・無駄なく選定する。"""
+    direct_map = {
+        "gas_ws_insights.py": ["test_gas_ws_insights.py"],
+        "gas_ws_ask.py": ["test_gas_ws_ask.py", "test_gas_ws_parity.py"],
+        "combo_planner_template.js": ["test_gas_ws_ask.py", "test_gas_ws_parity.py"],
+        "ws_ask_rules.json": ["test_gas_ws_ask.py", "test_gas_ws_parity.py"],
+        "gas_ws_find.py": ["test_gas_ws_find.py", "test_gas_ws_catalog.py"],
+        "gas_ws_check.py": ["test_gas_ws_find.py", "test_gas_ws_catalog.py"],
+        "gas_ws_catalog.py": ["test_gas_ws_catalog.py", "test_gas_ws_find.py"],
+        "gas_ws_browser.py": ["test_gas_ws_browser.py"],
+        "gas_ws_combo.py": ["test_gas_ws_combo.py"],
+        "gas_ws_direct.py": ["test_gas_turbo.py", "test_gas_ws_direct_extra.py"],
+        "gas_turbo_core.js": ["test_gas_turbo.py", "test_gas_ws_combo.py"],
+        "gas_turbo_runner.js": ["test_gas_turbo.py"],
+        "gas_ws_api.py": ["test_gas_ws_api.py"],
+        "gas_ws_props.py": ["test_gas_ws_props.py"],
+        "gas_ws_distill.py": ["test_gas_ws_distill.py"],
+        "gas_ws_exam.py": ["test_gas_ws_exam.py"],
+        "gas_ws_shot.py": ["test_gas_ws_shot.py"],
+        "gas_ws_train.py": ["test_gas_ws_train.py"],
+        "gas_ws_trial.py": ["test_gas_ws_trial.py"],
+        "gas_mcp_tiers.py": ["test_gas_mcp_tiers.py"],
+        "gas_mcp_tool_tiers.json": ["test_gas_mcp_tiers.py"],
+        "gas_mcp_server.py": ["test_gas_py_fix.py", "test_gas_ws_browser.py", "test_gas_mcp_tiers.py"],
+    }
+    root = Path(root).resolve()
+    picked = []
+    unmapped_py_stems = set()
+    unknown_non_py = False
+
+    for raw_p in rel_paths:
+        norm = raw_p.replace("\\", "/").strip()
+        base = Path(norm).name
+        if base.startswith("test_") and base.endswith(".py"):
+            picked.append(base)
+        elif base in direct_map and all((root / t).is_file() for t in direct_map[base]):
+            picked.extend(direct_map[base])
+        elif norm.startswith("combo_ui_parts/") or base == "combo_sidebar_template.html":
+            picked.extend(["test_gas_turbo.py", "test_gas_ws_combo.py"])
+        elif norm.startswith("combo_server_parts/") or base == "combo_server_template.gs":
+            picked.append("test_gas_ws_combo.py")
+        elif norm.startswith("ws_shelves/") or norm.startswith("ws_exam/"):
+            picked.extend(["test_gas_ws_find.py", "test_gas_ws_catalog.py"])
+        elif norm.startswith("ws_browser_ext/"):
+            picked.append("test_gas_ws_browser.py")
+        elif base.startswith("gas_client") and base.endswith(".py"):
+            picked.extend(["test_gas_offline.py", "test_gas_ws_browser.py"])
+        elif base.endswith(".py"):
+            unmapped_py_stems.add(Path(base).stem)
+        elif base in ("README.md", "SKILL.md", "WORKSPACE.md", ".gitignore"):
+            continue
+        else:
+            unknown_non_py = True
+
+    if unmapped_py_stems:
+        for tf in sorted(root.glob("test_*.py")):
+            if tf.stem in unmapped_py_stems or any(tf.stem == f"test_{s}" for s in unmapped_py_stems):
+                picked.append(tf.name)
+                continue
+            try:
+                src = tf.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            if any(re.search(rf"^\s*(import|from)\s+[\w., ]*\b{re.escape(s)}\b", src, re.M) for s in unmapped_py_stems):
+                picked.append(tf.name)
+
+    if fallback_all and (unknown_non_py or (not picked and any(Path(p).name not in ("README.md", "SKILL.md", "WORKSPACE.md", ".gitignore") for p in rel_paths))):
+        return []
+
+    seen = set()
+    return [t for t in picked if not (t in seen or seen.add(t)) and (root / t).is_file()]
+
+
 def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_tests=None):
     """直す・構文の確かめ・読み直し・当たる試験までを 1 回で回す（2026-12-04）。
 
@@ -3392,7 +3506,31 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
     text_ext = {".py", ".json", ".md", ".js", ".gs", ".html", ".txt", ".yml", ".yaml", ".ini", ".toml", ".css", ".tsv"}
     bak_base = _P(tempfile.gettempdir()) / "py_fix_backup" / _re.sub(r"[^\w.-]", "_", root.name)
     last_file = bak_base / "last.json"
+    stamp_f = _P(tempfile.gettempdir()) / "gas_manager_test_ok.json"
     t0 = _time.perf_counter()
+
+    def _invalidate_stamp():
+        try:
+            if stamp_f.is_file():
+                stamp_f.unlink()
+        except Exception:
+            pass
+
+    def _needs_combo_sync(rel_list):
+        return any(rp == "gas_turbo_core.js" or rp.startswith("combo_ui_parts/") or rp.startswith("combo_server_parts/") for rp in rel_list)
+
+    def _sync_combo_if_needed(rel_list):
+        if not _needs_combo_sync(rel_list) or not (root / "build_combo_templates.py").is_file():
+            return ""
+        try:
+            import importlib.util as _ilu
+            spec_b = _ilu.spec_from_file_location("_bct_dyn", str(root / "build_combo_templates.py"))
+            mod_b = _ilu.module_from_spec(spec_b)
+            spec_b.loader.exec_module(mod_b)
+            mod_b.build_all()
+            return "テンプレート同期: 済み（build_combo_templates）"
+        except Exception as e_bct:
+            return f"テンプレート同期: 失敗（{e_bct}）"
 
     def _reload():
         if reload_fn is None:
@@ -3408,8 +3546,11 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
             return "[NG] 戻せる py_fix がありません。"
         info = _json.loads(last_file.read_text(encoding="utf-8"))
         back = []
+        restored_rels = []
         for item in info.get("files", []):
             p = _P(item["path"])
+            rel_s = str(p.relative_to(root)).replace("\\", "/")
+            restored_rels.append(rel_s)
             if item.get("created"):
                 if p.exists():
                     p.unlink()
@@ -3418,7 +3559,10 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
                 shutil.copy2(item["backup"], p)
                 back.append(f"- {p.relative_to(root)}")
         last_file.unlink()
-        return "[OK] 直前の py_fix を戻しました\n" + "\n".join(back) + "\n" + _reload()
+        _invalidate_stamp()
+        sync_msg = _sync_combo_if_needed(restored_rels)
+        tail_lines = [x for x in (sync_msg, _reload()) if x]
+        return "[OK] 直前の py_fix を戻しました\n" + "\n".join(back + tail_lines)
 
     if isinstance(edits, str):
         edits = _json.loads(edits) if edits.strip() else []
@@ -3453,7 +3597,10 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
                 except UnicodeDecodeError:
                     errs.append(f"{i} 本目: UTF-8 で読めないので直しません: {f}")
                     continue
-                plan[p] = {"orig": txt, "cur": txt, "nl": "\r\n" if "\r\n" in txt else "\n", "bom": bom, "created": False}
+                crlf_cnt = txt.count("\r\n")
+                lf_only_cnt = txt.count("\n") - crlf_cnt
+                maj_nl = "\r\n" if (crlf_cnt > 0 and crlf_cnt >= lf_only_cnt) else "\n"
+                plan[p] = {"orig": txt, "cur": txt, "nl": maj_nl, "bom": bom, "created": False}
             elif old == "":
                 plan[p] = {"orig": "", "cur": "", "nl": "\n", "bom": False, "created": True}
             else:
@@ -3461,8 +3608,10 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
                 continue
         st = plan[p]
         nl = st["nl"]
-        o = old.replace("\r\n", "\n").replace("\n", nl)
-        n = new.replace("\r\n", "\n").replace("\n", nl)
+        old_lf = old.replace("\r\n", "\n")
+        new_lf = new.replace("\r\n", "\n")
+        o = old_lf.replace("\n", nl)
+        n = new_lf.replace("\n", nl)
         if o == "":
             if st["cur"]:
                 errs.append(f"{i} 本目: old が空なのは新しいファイルを作るときだけです: {f}")
@@ -3470,24 +3619,41 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
                 st["cur"] = n
             continue
         c = st["cur"].count(o)
-        if c != 1:
-            hint = ""
-            if c == 0:
-                key = next((ln.strip() for ln in old.splitlines() if ln.strip()), "")
-                hits = [str(k) for k, ln in enumerate(st["cur"].split(nl), 1) if key and key in ln][:5]
-                hint = f"（1 行目「{key[:40]}」は {', '.join(hits)} 行目にある）" if hits else "（1 行目も見つからない）"
-            errs.append(f"{i} 本目 {f}: 直す前の文が {c} か所{hint}。1 か所に決まるよう前後を足してください")
+        if c == 1:
+            st["cur"] = st["cur"].replace(o, n, 1)
             continue
-        st["cur"] = st["cur"].replace(o, n, 1)
+        # LF/CRLF 混在ファイル救済: 行末差を吸収した正規表現でちょうど1箇所に決まるなら、該当範囲の改行に合わせて置換
+        if c == 0 and "\n" in old_lf:
+            pat_parts = [_re.escape(part) for part in old_lf.split("\n")]
+            flex_re = _re.compile(r"\r?\n".join(pat_parts))
+            m_all = list(flex_re.finditer(st["cur"]))
+            if len(m_all) == 1:
+                m0 = m_all[0]
+                matched_seg = m0.group(0)
+                local_nl = "\r\n" if "\r\n" in matched_seg else nl
+                n_local = new_lf.replace("\n", local_nl)
+                st["cur"] = st["cur"][:m0.start()] + n_local + st["cur"][m0.end():]
+                continue
+            if len(m_all) > 1:
+                c = len(m_all)
+        hint = ""
+        if c == 0:
+            key = next((ln.strip() for ln in old_lf.splitlines() if ln.strip()), "")
+            hits = [str(k) for k, ln in enumerate(st["cur"].splitlines(), 1) if key and key in ln][:5]
+            hint = f"（1 行目「{key[:40]}」は {', '.join(hits)} 行目にある）" if hits else "（1 行目も見つからない）"
+        errs.append(f"{i} 本目 {f}: 直す前の文が {c} か所{hint}。1 か所に決まるよう前後を足してください")
     if errs:
         return "[NG] 1 文字も書いていません\n" + "\n".join(f"- {x}" for x in errs)
 
+    overrides_map = {p: st["cur"] for p, st in plan.items()}
+    ui_js_checked = False
     for p, st in plan.items():
+        rel_norm = str(p.relative_to(root)).replace("\\", "/")
         if p.suffix == ".py":
             try:
                 compile(st["cur"], str(p), "exec")
             except SyntaxError as se:
-                ln = (st["cur"].split(st["nl"]) + [""])[max(0, (se.lineno or 1) - 1)]
+                ln = (st["cur"].splitlines() + [""])[max(0, (se.lineno or 1) - 1)]
                 return (f"[NG] 1 文字も書いていません（構文が壊れる）\n- {p.relative_to(root)}:{se.lineno}: {se.msg}\n"
                         f"    {ln.strip()[:160]}")
         elif p.suffix == ".json":
@@ -3496,24 +3662,17 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
             except ValueError as je:
                 return f"[NG] 1 文字も書いていません（JSON が壊れる）\n- {p.relative_to(root)}: {je}"
         elif p.suffix == ".js":
-            node_bin = shutil.which("node")
-            if node_bin:
-                import subprocess as _sp_js
-                kw_js = {"creationflags": 0x08000000} if _os.name == "nt" else {}
-                tmp_js = bak_base / "_syntax_check.js"
-                bak_base.mkdir(parents=True, exist_ok=True)
-                tmp_js.write_text(st["cur"], encoding="utf-8")
-                try:
-                    r_js = _sp_js.run([node_bin, "--check", str(tmp_js)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, **kw_js)
-                    if r_js.returncode != 0:
-                        return f"[NG] 1 文字も書いていません（JS 構文が壊れる）\n- {p.relative_to(root)}: {(r_js.stderr or r_js.stdout).strip()[:240]}"
-                finally:
-                    try:
-                        tmp_js.unlink()
-                    except Exception:
-                        pass
+            if rel_norm.startswith("combo_ui_parts/"):
+                if ui_js_checked:
+                    continue
+                ui_js_checked = True
+            js_err = _check_js_syntax_for_repo(root, rel_norm, overrides=overrides_map, scratch_dir=bak_base)
+            if js_err:
+                return f"[NG] 1 文字も書いていません（JS 構文が壊れる）\n- {p.relative_to(root)}: {js_err}"
 
-    bak_dir = bak_base / _time.strftime("%Y%m%d_%H%M%S")
+    seq_n = getattr(_py_fix_core, "_seq", 0) + 1
+    _py_fix_core._seq = seq_n
+    bak_dir = bak_base / f"{_time.strftime('%Y%m%d_%H%M%S')}_{_time.time_ns() % 1000000:06d}_{seq_n:03d}"
     bak_dir.mkdir(parents=True, exist_ok=True)
     rec = []
     report = []
@@ -3527,7 +3686,7 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
             rec.append({"path": str(p), "backup": str(b)})
         data = st["cur"].encode("utf-8")
         p.write_bytes((b"\xef\xbb\xbf" if st["bom"] else b"") + data)
-        a, b2 = st["orig"].split(st["nl"]), st["cur"].split(st["nl"])
+        a, b2 = st["orig"].splitlines(), st["cur"].splitlines()
         ops = difflib.SequenceMatcher(None, a, b2, autojunk=False).get_opcodes()
         plus = sum(j2 - j1 for tag, i1, i2, j1, j2 in ops if tag != "equal")
         minus = sum(i2 - i1 for tag, i1, i2, j1, j2 in ops if tag != "equal")
@@ -3537,17 +3696,13 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
                 rows.append(f"{j1 + 1}" if j2 - j1 <= 1 else f"{j1 + 1}-{j2}")
         report.append(f"- {p.relative_to(root)}: {', '.join(rows[:8]) or '-'} 行目（+{plus} −{minus}）" + ("（新しく作った）" if st["created"] else ""))
     last_file.write_text(_json.dumps({"files": rec}, ensure_ascii=False), encoding="utf-8")
+    _invalidate_stamp()
 
     out = [f"[OK] 直しました（{len(plan)} ファイル・{len(edits)} か所）"] + report
-    # GASコンボの部品・ターボコアを直したらテンプレートを自動で同期（0.02秒）
     rel_paths = [str(p.relative_to(root)).replace("\\", "/") for p in plan]
-    if any(rp == "gas_turbo_core.js" or rp.startswith("combo_ui_parts/") or rp.startswith("combo_server_parts/") for rp in rel_paths):
-        try:
-            import build_combo_templates as _bct
-            _bct.build_all()
-            out.append("テンプレート同期: 済み（build_combo_templates）")
-        except Exception as e_bct:
-            out.append(f"テンプレート同期: 失敗（{e_bct}）")
+    sync_msg = _sync_combo_if_needed(rel_paths)
+    if sync_msg:
+        out.append(sync_msg)
     if any(p.suffix == ".py" for p in plan):
         out.append(_reload())
 
@@ -3557,43 +3712,18 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
     elif t.lower() in ("all", "全部"):
         args = []
     elif t:
-        args = _shlex.split(t, posix=False)
+        args = [
+            a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a
+            for a in _shlex.split(t, posix=False)
+        ]
     else:
-        stems = {p.stem for p in plan if p.suffix == ".py"}
-        tests = []
-        for tf in sorted(root.glob("test_*.py")):
-            if tf.stem in stems:
-                tests.append(tf.name)
-                continue
-            try:
-                src = tf.read_text(encoding="utf-8", errors="replace")
-            except Exception:
-                continue
-            if any(_re.search(rf"^\s*(import|from)\s+[\w., ]*\b{_re.escape(s)}\b", src, _re.M) for s in stems):
-                tests.append(tf.name)
-        for rp in rel_paths:
-            if rp in ("gas_turbo_core.js", "gas_turbo_runner.js") or rp.startswith("combo_ui_parts/"):
-                for tn in ("test_gas_turbo.py", "test_gas_ws_combo.py"):
-                    if tn not in tests and (root / tn).is_file():
-                        tests.append(tn)
-            elif rp == "combo_planner_template.js":
-                for tn in ("test_gas_ws_ask.py", "test_gas_ws_parity.py"):
-                    if tn not in tests and (root / tn).is_file():
-                        tests.append(tn)
-            elif rp.startswith("ws_shelves/") or rp.startswith("ws_exam/"):
-                for tn in ("test_gas_ws_find.py", "test_gas_ws_catalog.py"):
-                    if tn not in tests and (root / tn).is_file():
-                        tests.append(tn)
-            elif rp.startswith("ws_browser_ext/"):
-                if "test_gas_ws_browser.py" not in tests and (root / "test_gas_ws_browser.py").is_file():
-                    tests.append("test_gas_ws_browser.py")
+        tests = _select_related_tests_for_paths(root, rel_paths, fallback_all=False)
         args = tests or None
         if not tests:
             out.append("試験: 直したモジュールを読み込む試験が無いので回していません（全部なら test=\"all\"）")
     if args is not None and run_tests is not None:
         t_res = run_tests(args)
         out.append(t_res)
-        # 全試験（args == []）に合格したら publish 用の合格スタンプを自動更新
         if args == [] and str(t_res).startswith("[OK]"):
             try:
                 import hashlib as _hl
@@ -3601,11 +3731,10 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
                 kw_st = {"creationflags": 0x08000000} if _os.name == "nt" else {}
                 h_st = _hl.sha1()
                 for c_g in (["rev-parse", "HEAD"], ["diff", "HEAD"]):
-                    r_g = _sp_st.run(["git", "-C", str(root)] + c_g, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, **kw_st)
+                    r_g = _sp_st.run(["git", "-c", "core.quotepath=false", "-C", str(root)] + c_g, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, **kw_st)
                     h_st.update((r_g.stdout or "").encode("utf-8", "replace"))
                     h_st.update(b"\0")
-                st_f = _P(tempfile.gettempdir()) / "gas_manager_test_ok.json"
-                st_f.write_text(_json.dumps({"fp": h_st.hexdigest()[:16], "scope": "full", "ts": _time.time()}, ensure_ascii=False), encoding="utf-8")
+                stamp_f.write_text(_json.dumps({"fp": h_st.hexdigest()[:16], "scope": "full", "ts": _time.time()}, ensure_ascii=False), encoding="utf-8")
             except Exception:
                 pass
     out.append(f"（全体 {_time.perf_counter() - t0:.1f} 秒・戻すなら py_fix(undo=True)）")
@@ -3627,12 +3756,35 @@ def py_fix(edits: list | str = "", test: str = "", undo: bool = False) -> str:
                         reload_fn=reload_tools, run_tests=_py_fix_run_tests)
 
 
-def _py_fix_run_tests(args):
-    return _run_repo_check(
-        [sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", "--tb=short"]
-        + _pytest_worker_args(list(args)) + list(args),
-        "試験",
+def _py_fix_run_tests(args, label="試験"):
+    heavy_suites = {
+        "test_gas_offline.py",
+        "test_gas_ws_combo.py",
+        "test_gas_turbo.py",
+        "test_gas_ws_ask.py",
+        "test_gas_ws_parity.py",
+        "test_gas_ws_browser.py",
+    }
+    args_l = list(args)
+    explicit_workers = any(
+        a == "-n" or (a.startswith("-n") and not a.startswith("--")) or a.startswith("--maxprocesses")
+        for a in args_l
     )
+    file_targets = [Path(a).name for a in args_l if not a.startswith("-") and a.endswith(".py")]
+    has_k_filter = "-k" in args_l
+    use_single_proc = (
+        not explicit_workers
+        and bool(args_l)
+        and (
+            has_k_filter
+            or (0 < len(file_targets) <= 2 and not any(fn in heavy_suites for fn in file_targets))
+        )
+    )
+    if use_single_proc:
+        cmd = [sys.executable, "-m", "pytest", "-o", "addopts=", "-p", "no:xdist", "-p", "no:cacheprovider", "-q", "--no-header", "--tb=short"] + args_l
+    else:
+        cmd = [sys.executable, "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider", "--tb=short"] + _pytest_worker_args(args_l) + args_l
+    return _run_repo_check(cmd, label)
 
 
 @mcp.tool()

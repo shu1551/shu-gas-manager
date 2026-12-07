@@ -1523,16 +1523,10 @@
           }
         }
         var gr = { sheetId: S.id, startRowIndex: rc.r1, endRowIndex: rc.r2 + 1, startColumnIndex: rc.c1, endColumnIndex: rc.c2 + 1 };
-        reqs.push({ mergeCells: { range: gr, mergeType: mergeType } });
-        // undos は最後に reverse() されるため、セル値復元 → unmergeCells の順に積む
         clearedForUndo.forEach(function (cu) {
-          undos.push({
-            updateCells: {
-              range: { sheetId: S.id, startRowIndex: cu.r, endRowIndex: cu.r + 1, startColumnIndex: cu.c, endColumnIndex: cu.c + 1 },
-              rows: [{ values: [cu.pk] }],
-              fields: "userEnteredValue,userEnteredFormat,note"
-            }
-          });
+          var cGr = { sheetId: S.id, startRowIndex: cu.r, endRowIndex: cu.r + 1, startColumnIndex: cu.c, endColumnIndex: cu.c + 1 };
+          reqs.push({ updateCells: { range: cGr, rows: [{ values: [{}] }], fields: "userEnteredValue" } });
+          undos.push({ updateCells: { range: cGr, rows: [{ values: [cu.pk] }], fields: "userEnteredValue,userEnteredFormat,note" } });
           var rowM = S.rows[cu.r];
           if (rowM && rowM[cu.c]) {
             delete rowM[cu.c].userEnteredValue;
@@ -1540,6 +1534,7 @@
             delete rowM[cu.c].formattedValue;
           }
         });
+        reqs.push({ mergeCells: { range: gr, mergeType: mergeType } });
         undos.push({ unmergeCells: { range: gr } });
         if (mergeType === "MERGE_ALL") S.merges.push({ r1: rc.r1, c1: rc.c1, r2: rc.r2, c2: rc.c2 });
         else if (mergeType === "MERGE_ROWS") {
@@ -2200,7 +2195,7 @@
         changed.push((S.name === activeName ? "" : S.name + "!") + (dim === "COLUMNS" ? colName(s0) + "列" : (s0 + 1) + "行") + (hide ? "を非表示" : "を表示"));
         touched[S.name] = true;
       }
-      function shiftFormulaRefs(fml, dim, start0, delta) {
+      function shiftFormulaRefs(fml, dim, start0, delta, selfSheetName) {
         if (/\b(?:INDIRECT|OFFSET|ROW|COLUMN)\s*\(/i.test(fml)) return { ok: false };
         var out = "", i = 0, n = fml.length, changedF = false, failed = false;
         while (i < n) {
@@ -2219,7 +2214,9 @@
               if (fml.charAt(j2) === "'") { if (j2 + 1 < n && fml.charAt(j2 + 1) === "'") { j2 += 2; continue; } j2++; break; }
               j2++;
             }
+            var qSheet = fml.slice(i + 1, Math.max(i + 1, j2 - 1)).replace(/''/g, "'");
             if (j2 < n && fml.charAt(j2) === "!") {
+              if (selfSheetName && qSheet === selfSheetName) { failed = true; break; }
               j2++;
               while (j2 < n && /[A-Za-z0-9_$:]/.test(fml.charAt(j2))) j2++;
             }
@@ -2227,6 +2224,7 @@
           }
           var mOther = /^([A-Za-z0-9_\u3000-\u9FFF]+)!([A-Za-z0-9_$:]+)/.exec(fml.slice(i));
           if (mOther) {
+            if (selfSheetName && mOther[1] === selfSheetName) { failed = true; break; }
             out += mOther[0]; i += mOther[0].length; continue;
           }
           var prevCh = i > 0 ? fml.charAt(i - 1) : "";
@@ -2271,7 +2269,7 @@
           for (var c = 0; c < row.length; c++) {
             var ce = row[c];
             if (!isFormula(ce)) continue;
-            var res = shiftFormulaRefs(ce.userEnteredValue.formulaValue, dim, start0, delta);
+            var res = shiftFormulaRefs(ce.userEnteredValue.formulaValue, dim, start0, delta, S.name);
             if (!res.ok) return false;
             if (res.changed) updates.push({ r: r, c: c, ce: ce, fml: res.fml });
           }
@@ -2806,6 +2804,13 @@
           priors.push({ values: pRow });
           rowsData.push({ idx: r2 - rc.r1, origRow: r2, cells: cRow, flags: fRow, keys: specs.map(function (sp) { return sortKeyOfCell(cellAt(S, r2, sp.col0)); }) });
         }
+        if (hasHorizOnlyMerges) {
+          hitMerges.forEach(function (m) {
+            var mGrOld = { sheetId: S.id, startRowIndex: m.r1, endRowIndex: m.r2 + 1, startColumnIndex: m.c1, endColumnIndex: m.c2 + 1 };
+            reqs.push({ unmergeCells: { range: mGrOld } });
+            undos.push({ mergeCells: { range: mGrOld, mergeType: "MERGE_ALL" } });
+          });
+        }
         reqs.push({
           sortRange: {
             range: gr,
@@ -2863,6 +2868,9 @@
         if (hasHorizOnlyMerges) {
           hitMerges.forEach(function (m) {
             if (rowMap[m.r1] !== undefined) { m.r1 = rowMap[m.r1]; m.r2 = rowMap[m.r2]; }
+            var mGrNew = { sheetId: S.id, startRowIndex: m.r1, endRowIndex: m.r2 + 1, startColumnIndex: m.c1, endColumnIndex: m.c2 + 1 };
+            reqs.push({ mergeCells: { range: mGrNew, mergeType: "MERGE_ALL" } });
+            undos.push({ unmergeCells: { range: mGrNew } });
           });
           rebuildMergeAt(S);
         }

@@ -2732,9 +2732,9 @@ def test_turbo_98_boost_formula_shift_same_val_merge_grid_expand_and_sort():
     }
     out_mv = D.run_script_core(job_mv)
     assert out_mv["kind"] == "done"
-    assert any("mergeCells" in r for r in out_mv["requests"])
-    assert any("unmergeCells" in u for u in out_mv["undo"])
-    assert any("updateCells" in u for u in out_mv["undo"])
+    assert len(out_mv["requests"]) == len(out_mv["undoByReq"]) == 2
+    assert "updateCells" in out_mv["requests"][0] and "mergeCells" in out_mv["requests"][1]
+    assert "unmergeCells" in out_mv["undo"][0] and "updateCells" in out_mv["undo"][1]
 
     # 3. getRange のグリッド上限自動拡張（appendDimension 自動前置）
     pre_gr = _sample_sheet()
@@ -2790,6 +2790,17 @@ def test_turbo_98_boost_formula_shift_same_val_merge_grid_expand_and_sort():
     out_sr = D.run_script_core(job_sr)
     assert out_sr["kind"] == "done"
     assert out_sr["retText"] == "A|=B2*2|20"
+    assert len(out_sr["requests"]) == len(out_sr["undoByReq"]) == 3
+    assert "unmergeCells" in out_sr["requests"][0] and "sortRange" in out_sr["requests"][1] and "mergeCells" in out_sr["requests"][2]
+
+    # 5. 自シート名明示の数式（データ!B2）があるシートでの行挿入はシフトずれ防止のため安全にフォールバックすること
+    pre_self = _sample_sheet()
+    pre_self["sheets"][0]["data"][0]["rowData"][2]["values"][1]["userEnteredValue"]["formulaValue"] = "=SUM(データ!B2:B2)"
+    out_self = D.run_script_core({
+        "src": 'function __ws_script__() { var sh=SpreadsheetApp.getActiveSheet(); sh.insertRowBefore(2); return sh.getRange("B4").getFormula(); }',
+        "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": pre_self,
+    })
+    assert out_self["kind"] == "fallback" and out_self["code"] == "FORMULA_RECALC"
 
 
 
