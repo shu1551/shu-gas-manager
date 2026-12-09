@@ -1,0 +1,186 @@
+"""Claude Code のフック: 道具の直しを速くする 2 つの仕掛け（2026-12-10）。
+
+1. 頼みの始まりと終わりの印を .py_turns.jsonl に残す（py_fix が頼みからの秒数・往復を数える元）。
+   - 引数なし（UserPromptSubmit）: {"kind": "ask"}
+   - 引数 done（Stop）: {"kind": "done"}
+   会話の印（CLAUDE_CODE_SESSION_ID の先頭 8 文字）を添える。頼みの文は残さない。
+2. 頼みの文に出た関数名から、この道具の定義・中で呼ぶ関数・関連テストを先に差し込む（読む往復を消す）。
+   当たらなければ何も出さない。上限 3,000 字。外れたら py_inspect に戻るだけ。
+
+登録: py gas_hooks.py --install（~/.claude/settings.json に足す・何度撃っても 1 つだけ）。
+外す: py gas_hooks.py --uninstall
+何があっても頼みを止めない（フックとしては常に 0 で終わる）。
+"""
+import ast
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+LOG = ROOT / ".py_turns.jsonl"
+LIMIT = 3000
+MAX_DEF_LINES = 60
+MARK = "gas_hooks.py"
+
+
+# ---- 1. 頼みの印 ----
+def mark(kind: str, log: Path = LOG) -> None:
+    rec = {"ts": round(time.time(), 2), "kind": kind}
+    sid = (os.environ.get("CLAUDE_CODE_SESSION_ID") or "")[:8]
+    if sid:
+        rec["sid"] = sid
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+# ---- 2. 先回りの差し込み ----
+def _defs(text: str):
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return {}
+    return {n.name: n for n in tree.body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+
+
+def _render(rel: str, lines: list, node, cap: int = MAX_DEF_LINES) -> str:
+    s, e = node.lineno, getattr(node, "end_lineno", node.lineno)
+    shown_e = min(e, s + cap - 1)
+    skip = set()
+    b0 = node.body[0] if getattr(node, "body", None) else None
+    if isinstance(b0, ast.Expr) and isinstance(getattr(b0, "value", None), ast.Constant) and isinstance(b0.value.value, str):
+        skip = set(range(b0.lineno + 1, getattr(b0, "end_lineno", b0.lineno) + 1))  # 説明文は 1 行目だけ
+    body = "\n".join(f"L{i}: {lines[i - 1]}" for i in range(s, shown_e + 1) if i not in skip)
+    more = f"\n... (続きは {rel}:L{shown_e + 1}-L{e})" if shown_e < e else ""
+    return f"### {rel}:L{s}-L{e} ({node.name})\n{body}{more}"
+
+
+def build(prompt: str, root: Path = ROOT) -> str:
+    if not prompt or not root.is_dir():
+        return ""
+    # main・setup のようなよくある語で荷物を増やさない（_ を含むか 7 字以上の名前だけ）
+    words = {w for w in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", prompt) if "_" in w or len(w) >= 7}
+    if not words:
+        return ""
+    srcs, tests = [], []
+    for p in sorted(root.glob("*.py")):
+        (tests if p.name.startswith("test_") else srcs).append(p)
+    picked, seen = [], set()
+    for p in srcs:
+        try:
+            text = p.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        hit = [w for w in words if w in text]
+        if not hit:
+            continue
+        defs = _defs(text)
+        lines = text.splitlines()
+        for w in sorted(hit):
+            node = defs.get(w)
+            if node is None or w in seen:
+                continue
+            seen.add(w)
+            picked.append((p.name, lines, node, MAX_DEF_LINES))
+            # 薄い包み（20 行以下）なら中で呼ぶ同じファイルの関数を 1 段足す（短い順）
+            if getattr(node, "end_lineno", node.lineno) - node.lineno <= 20:
+                calls = []
+                for c in ast.walk(node):
+                    if isinstance(c, ast.Call) and isinstance(c.func, ast.Name):
+                        nm = c.func.id
+                        if nm in defs and nm not in seen:
+                            seen.add(nm)
+                            calls.append(defs[nm])
+                calls.sort(key=lambda d: getattr(d, "end_lineno", d.lineno) - d.lineno)
+                picked.extend((p.name, lines, d, 25) for d in calls)
+    if not picked:
+        return ""
+    names = [n.name for _, _, n, _ in picked]
+    test_hits = []
+    pat = re.compile(r"^def (test_\w+)", re.M)
+    for tp in tests:
+        try:
+            ttext = tp.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        if not any(n in ttext for n in names):
+            continue
+        for m in pat.finditer(ttext):
+            nxt = pat.search(ttext, m.end())
+            chunk = ttext[m.start(): nxt.start() if nxt else len(ttext)]
+            if any(n in chunk for n in names):
+                test_hits.append(f"{tp.name}:{m.group(1)}")
+    out = ("[先回り] 頼みの文に出た関数の定義（py_inspect と同じ中身）。"
+           "これで足りれば読まずに py_fix_batch(publish=題) を撃つ。足りない所だけ py_inspect。\n")
+    skipped = []
+    for rel, lines, node, cap in picked:
+        block = _render(rel, lines, node, cap) + "\n"
+        if len(out) + len(block) > LIMIT:
+            skipped.append(node.name)
+            continue
+        out += block
+    if skipped:
+        out += f"... (上限 {LIMIT} 字のため省略: {'・'.join(skipped)}。要るなら py_inspect で読む)\n"
+    if test_hits:
+        t = "関連テスト: " + ", ".join(test_hits[:8]) + "\n"
+        if len(out) + len(t) <= LIMIT + 300:
+            out += t
+    return out
+
+
+# ---- 登録 ----
+def _settings_path() -> Path:
+    return Path.home() / ".claude" / "settings.json"
+
+
+def install(path: Path = None, remove: bool = False) -> str:
+    path = path or _settings_path()
+    data = {}
+    if path.exists():
+        data = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
+        (path.with_name(path.name + ".bak")).write_text(path.read_text(encoding="utf-8-sig"), encoding="utf-8")
+    hooks = data.setdefault("hooks", {})
+    base = f'"{sys.executable}" "{Path(__file__).resolve()}"'
+    for event, arg in (("UserPromptSubmit", ""), ("Stop", " done")):
+        lst = [g for g in hooks.get(event, [])
+               if not any(MARK in str(h.get("command", "")) for h in g.get("hooks", []))]
+        if not remove:
+            lst.append({"hooks": [{"type": "command", "command": base + arg, "timeout": 5}]})
+        if lst:
+            hooks[event] = lst
+        else:
+            hooks.pop(event, None)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return f"{'外しました' if remove else '登録しました'}: {path}（次の会話から効きます）"
+
+
+def main(argv) -> int:
+    if argv[:1] in (["--install"], ["--uninstall"]):
+        print(install(remove=argv[0] == "--uninstall"))
+        return 0
+    raw = ""
+    try:
+        raw = sys.stdin.buffer.read().decode("utf-8-sig", errors="replace")
+    except Exception:
+        pass
+    kind = "done" if argv[:1] == ["done"] else "ask"
+    try:
+        mark(kind)
+    except Exception:
+        pass
+    if kind == "ask" and raw:
+        try:
+            text = build(json.loads(raw).get("prompt", ""))
+            if text:
+                sys.stdout.buffer.write(text.encode("utf-8"))
+        except Exception:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
