@@ -4938,6 +4938,28 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
         return out_snips
 
     _range_re = _re.compile(r"^(.+\.[A-Za-z0-9]+):L?(\d+)(?:-L?(\d+))?$")
+    # 薄い包み（20 行以下）なら、中で呼ぶ同じファイルの関数も 1 段だけ読む所に足す（続き読みの往復を消す・2026-12-09）
+    _added = []
+    for _t in list(targets):
+        if not _re.fullmatch(r"[A-Za-z_]\w*", _t):
+            continue
+        for _rel, _p in src_files:
+            if _p.suffix.lower() != ".py":
+                continue
+            _tree = _parse_py(_p) if _t in _read_lines(_p)[0] else None
+            if _tree is None:
+                continue
+            _tops = {n.name: n for n in _tree.body if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef))}
+            _node = _tops.get(_t)
+            if _node is None or (getattr(_node, "end_lineno", _node.lineno) - _node.lineno) > 20:
+                continue
+            for _c in _ast.walk(_node):
+                if isinstance(_c, _ast.Call) and isinstance(_c.func, _ast.Name):
+                    _nm = _c.func.id
+                    if _nm in _tops and _nm != _t and _nm not in targets and _nm not in _added and len(_added) < 3:
+                        _added.append(_nm)
+            break
+    targets = targets + _added
     n_targets = len(targets)
     for t_idx, target in enumerate(targets):
         left_t = max(1, n_targets - t_idx)
