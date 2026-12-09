@@ -4038,15 +4038,17 @@ def _ruff_fix_changed_lines(path, orig, cur):
             continue
         fx = d.get("fix") or {}
         tag = f"L{d['location']['row']} {d['code']}"
+        # 未修正の指摘は本文中の位置で持ち、Ruff が直した後の行番号に付け替える（2026-12-09）
+        here = (_off(d["location"]), d["code"], d["message"])
         if fx.get("applicability") == "safe" and fx.get("edits"):
             span = [(_off(e["location"]), _off(e["end_location"]), e["content"]) for e in fx["edits"]]
             if any(not (e1 <= s2 or e2 <= s1) for s1, e1, _c in span for s2, e2, _d in edits):
-                left.append(f"{tag} {d['message']}")
+                left.append(here)
                 continue
             edits.extend(span)
             fixed.append(f"{tag} {fx.get('message') or d['message']}")
         else:
-            left.append(f"{tag} {d['message']}")
+            left.append(here)
     new = cur
     for s, e, c in sorted(edits, key=lambda x: x[0], reverse=True):
         new = new[:s] + c + new[e:]
@@ -4055,6 +4057,13 @@ def _ruff_fix_changed_lines(path, orig, cur):
             compile(new, str(path), "exec")
         except SyntaxError:
             new, fixed = cur, []
+    applied = edits if new != cur else []
+
+    def _row_after(off):
+        delta = sum(len(c) - (e - s) for s, e, c in applied if e <= off)
+        return new.count("\n", 0, off + delta) + 1
+
+    left = [f"L{_row_after(o)} {code} {msg}" for o, code, msg in left]
     notes = []
     if fixed:
         notes.append("Ruff が直した: " + " / ".join(fixed[:6]))

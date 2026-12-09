@@ -18,6 +18,17 @@ def _setup(tmp_path):
     return calls, reload_fn, run_tests
 
 
+def test_ruff_left_rows_follow_lines_after_ruff_fix(tmp_path):
+    """Ruff が上の行を消したら、未修正の指摘は消した後の行番号で返す（2026-12-09）。"""
+    import pytest
+    if not srv._ruff_cmd():
+        pytest.skip("ruff なし")
+    new, notes = srv._ruff_fix_changed_lines(tmp_path / "m.py", "x = 1\n", "import os\nprint(y)\n")
+    assert new == "print(y)\n", new
+    left = [n for n in notes if "未修正" in n]
+    assert left and "L1 F821" in left[0], notes
+
+
 def test_fix_keeps_crlf_reloads_and_runs_only_related_tests(tmp_path, monkeypatch):
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))
     calls, rf, rt = _setup(tmp_path)
