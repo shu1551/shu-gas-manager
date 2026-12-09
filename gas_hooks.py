@@ -95,8 +95,16 @@ def _test_sample(samples, picked) -> str:
     return res
 
 
+def about_other_tool(prompt: str, root: Path = ROOT) -> bool:
+    """頼みがこの道具の物ではない（名指しの .py がここに無い・Excel の話）なら True。外れの中身を渡さない（2026-12-10）。"""
+    named = re.findall(r"[\w.-]+\.py\b", prompt)
+    if named and not any((root / Path(n).name).exists() for n in named):
+        return True
+    return bool(re.search(r"Excel|エクセル|VBA|vba_|vbam_", prompt)) and not re.search(r"GAS|gas_", prompt)
+
+
 def build(prompt: str, root: Path = ROOT) -> str:
-    if not prompt or not root.is_dir():
+    if not prompt or not root.is_dir() or about_other_tool(prompt, root):
         return ""
     # main・setup のようなよくある語で荷物を増やさない（_ を含むか 7 字以上の名前だけ）
     words = {w for w in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", prompt) if "_" in w or len(w) >= 7}

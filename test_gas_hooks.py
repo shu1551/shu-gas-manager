@@ -39,6 +39,13 @@ def test_build_orders_by_prompt_and_prefers_named_file(tmp_path):
     assert "### b.py:L1-L2 (same_name)" in out and "a.py:L1-L2" not in out
 
 
+def test_build_skips_other_tools_request(tmp_path):
+    (tmp_path / "mod.py").write_text("def wrap_it(x):\n    return x\n", encoding="utf-8")
+    assert gas_hooks.build("excel_hooks.py の wrap_it を直して", root=tmp_path) == ""
+    assert gas_hooks.build("Excel マネージャーの wrap_it を直して", root=tmp_path) == ""
+    assert "(wrap_it)" in gas_hooks.build("GAS マネージャーの mod.py の wrap_it を直して", root=tmp_path)
+
+
 def test_mark_writes_sid(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "abcdef1234")
     log = tmp_path / "t.jsonl"
