@@ -4012,8 +4012,9 @@ def _ruff_fix_changed_lines(path, orig, cur):
     cmd = _ruff_cmd()
     if not cmd or orig == cur:
         return cur, []
+    lines = _ruff_lines(cur)
     a = [ln.rstrip("\r\n") for ln in _ruff_lines(orig)]
-    b = [ln.rstrip("\r\n") for ln in _ruff_lines(cur)]
+    b = [ln.rstrip("\r\n") for ln in lines]
     changed = set()
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
         if tag != "equal":
@@ -4033,7 +4034,6 @@ def _ruff_fix_changed_lines(path, orig, cur):
         r0, r1 = d["location"]["row"], d["end_location"]["row"]
         return any(r in changed for r in range(r0, r1 + 1))
 
-    lines = _ruff_lines(cur)
     starts = [0]
     for ln in lines:
         starts.append(starts[-1] + len(ln))
@@ -4053,7 +4053,8 @@ def _ruff_fix_changed_lines(path, orig, cur):
         here = (_off(d["location"]), d["code"], d["message"])
         if fx.get("applicability") == "safe" and fx.get("edits"):
             span = [(_off(e["location"]), _off(e["end_location"]), e["content"]) for e in fx["edits"]]
-            if any(not (e1 <= s2 or e2 <= s1) for s1, e1, _c in span for s2, e2, _d in edits):
+            # 別の指摘の直しと重なる物・同じ所から始まる物は当てない（当てる順で結果が変わる）
+            if any(not (e1 <= s2 or e2 <= s1) or s1 == s2 for s1, e1, _c in span for s2, e2, _d in edits):
                 left.append(here)
                 continue
             edits.extend(span)
@@ -4061,7 +4062,7 @@ def _ruff_fix_changed_lines(path, orig, cur):
         else:
             left.append(here)
     new = cur
-    for s, e, c in sorted(edits, key=lambda x: x[0], reverse=True):
+    for s, e, c in sorted(edits, key=lambda x: (x[0], x[1]), reverse=True):  # 後ろから当てる（同じ頭なら長い方が先）
         new = new[:s] + c + new[e:]
     if new != cur:
         try:
@@ -4577,7 +4578,7 @@ def _last_ask_ts(path=None, mine=None):
                 if rec["sid"] != mine:
                     continue
             elif not 0 <= now - ts < 600:
-                return None
+                continue
             return ts
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
@@ -4589,7 +4590,7 @@ def _track_ai_turn(kind: str = "", reset: bool = False) -> str:
     import time as _t
     now = _t.time()
     st = globals().setdefault("_AI_TURN_STATE", {"start_ts": now, "last_ts": now, "inspect": 0, "fix": 0})
-    # 90 秒空いたら次の頼みとみなして 0 に戻す（頼みの中の間は 35 秒ほど・頼みの間は 2 分前後。2026-12-09）
+    # フックの印が無いときは、90 秒空いたら次の頼みとみなして 0 に戻す（目安。考え込むと頼みの中でも 90 秒を超えることがある・2026-12-09）
     # フックが頼みを受けた時刻を残していれば、そこから数える（頭の中で考えた分も入る・間が空いても数え直さない）
     ask_ts = None if reset else _last_ask_ts()
     if ask_ts and ask_ts != st.get("ask_ts"):
@@ -4684,6 +4685,16 @@ def _py_fix_batch_core(edits, test="auto", force_large=False, root=None, reload_
         line_edits=flat_line_edits,
         force_large=force_large,
     )
+
+
+def _outermost_defs(node):
+    """一番外の関数とメソッドを本文の順に返す（関数の中には入らない。if・try・with・クラスの中には入る・2026-12-09）。"""
+    import ast as _ast_o
+    for ch in _ast_o.iter_child_nodes(node):
+        if isinstance(ch, (_ast_o.FunctionDef, _ast_o.AsyncFunctionDef)):
+            yield ch
+        elif isinstance(ch, (_ast_o.stmt, _ast_o.excepthandler, _ast_o.match_case)):
+            yield from _outermost_defs(ch)
 
 
 def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=80, root=None,
@@ -5079,37 +5090,36 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
                     skip_v = _skip_literal_lines(p)
                     hits_c = [i for i, ln in enumerate(lines_c, 1)
                               if i not in skip_v and not ln.lstrip().startswith("#") and tok_pat.search(ln)]
-                    # 呼び元は一番外の関数（クラスの中ならメソッド）で数える。入れ子の小さな関数の名前は試験に出てこない
-                    outer = [n for n in tree_c.body if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef))]
-                    for cls in (n for n in tree_c.body if isinstance(n, _ast.ClassDef)):
-                        outer.extend(n for n in cls.body if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef)))
-                    for node in sorted(outer, key=lambda n: n.lineno):
+                    # 呼び元は一番外の関数（クラスの中ならメソッド・if や try の中の関数も）で数える。入れ子の小さな関数の名前は試験に出てこない
+                    for node in _outermost_defs(tree_c):
                         e_v = getattr(node, "end_lineno", node.lineno)
                         if node.name != t_short_v and node.name not in via and any(node.lineno <= n <= e_v for n in hits_c):
                             via.append(node.name)
-                seen_t = set()
+                by_file_v = {}  # 試験ファイル → ({行: 試験の名前}, 当たった呼び元)。同じファイルでも呼び元ごとの試験を全部数える
                 for cname in via[:8]:
                     pat_c = _re.compile(rf"\b{_re.escape(cname)}\b")
                     for rel, tp in test_files:
-                        if rel in seen_t:
-                            continue
                         txt_t, lines_t = _read_lines(tp)
                         if cname not in txt_t:
                             continue
                         tree_t = _parse_py(tp)
                         if tree_t is None:
                             continue
-                        fns = sorted((node.lineno, node.name) for node in _ast.walk(tree_t)
-                                     if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef))
-                                     and node.name.startswith("test_")
-                                     and any(pat_c.search(lines_t[n - 1])
-                                             for n in range(node.lineno, getattr(node, "end_lineno", node.lineno) + 1)))
+                        fns = [(node.lineno, node.name) for node in _ast.walk(tree_t)
+                               if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef))
+                               and node.name.startswith("test_")
+                               and any(pat_c.search(lines_t[n - 1])
+                                       for n in range(node.lineno, getattr(node, "end_lineno", node.lineno) + 1))]
                         if fns:
-                            seen_t.add(rel)
-                            tests_total += len(fns)
-                            items_v = ", ".join(f"L{s} {nm}" for s, nm in fns[:5])
-                            more_v = f" 他{len(fns) - 5}件" if len(fns) > 5 else ""
-                            test_lines.append(f"- {rel}（呼び元 {cname} 経由・{len(fns)}件）: {items_v}{more_v}")
+                            fn_map, names_v = by_file_v.setdefault(rel, ({}, []))
+                            fn_map.update(fns)
+                            names_v.append(cname)
+                for rel, (fn_map, names_v) in by_file_v.items():
+                    fns = sorted(fn_map.items())
+                    tests_total += len(fns)
+                    items_v = ", ".join(f"L{s} {nm}" for s, nm in fns[:5])
+                    more_v = f" 他{len(fns) - 5}件" if len(fns) > 5 else ""
+                    test_lines.append(f"- {rel}（呼び元 {'・'.join(names_v[:3])} 経由・{len(fns)}件）: {items_v}{more_v}")
 
         blk = [f"## Target: {target}"]
         blk.append("#### 1. 定義箇所")

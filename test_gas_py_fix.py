@@ -21,19 +21,21 @@ def _setup(tmp_path):
 def test_py_inspect_lists_tests_via_caller_when_no_direct_test(tmp_path):
     """直の試験が無い関数は、呼び元を試す試験を関連テストに出す（2026-12-09）。
 
-    呼び元は一番外の関数で数え、コメントの中の名前は呼び出しに数えない。
+    呼び元は一番外の関数（if の中の関数も）で数え、同じファイルの試験は呼び元ごとに全部数える。コメントの中の名前は数えない。
     """
     (tmp_path / "mod.py").write_text(
         "def inner():\n    return 1\n\n\n"
         "def outer():\n    def helper():\n        return inner()\n    return helper()\n\n\n"
+        "if True:\n    def cond():\n        return inner()\n\n\n"
         "def noted():\n    # inner は呼ばない\n    return 2\n", encoding="utf-8")
     (tmp_path / "test_mod.py").write_text(
         "import mod\n\n\ndef test_outer():\n    assert mod.outer() == 1\n\n\n"
+        "def test_cond():\n    assert mod.cond() == 1\n\n\n"
         "def test_noted():\n    assert mod.noted() == 2\n\n\n"
         "def test_other():\n    helper = 3\n    assert helper == 3\n", encoding="utf-8")
     out = srv._py_inspect_core(targets=["inner"], root=tmp_path)
-    assert "関連テスト（1 件）" in out, out
-    assert "test_mod.py" in out and "outer 経由" in out and "test_outer" in out, out
+    assert "関連テスト（2 件）" in out, out
+    assert "test_mod.py（呼び元 outer・cond 経由・2件）" in out and "test_outer" in out and "test_cond" in out, out
     assert "test_noted" not in out and "test_other" not in out, out
 
 
@@ -81,6 +83,8 @@ def test_last_ask_ts_skips_other_sessions(tmp_path, monkeypatch):
     assert srv._last_ask_ts(q, "aaaa") is None
     q.write_text('{"ts": 9970.0, "kind": "ask"}\n', encoding="utf-8")
     assert srv._last_ask_ts(q, "aaaa") == 9970.0
+    q.write_text('{"ts": 8500.0, "kind": "ask", "sid": "aaaa"}\n{"ts": 8600.0, "kind": "ask"}\n', encoding="utf-8")
+    assert srv._last_ask_ts(q, "aaaa") == 8500.0
     assert srv._last_ask_ts(tmp_path / "none.jsonl", "aaaa") is None
 
 
@@ -94,6 +98,32 @@ def test_ruff_rows_split_lines_like_ruff(tmp_path):
     assert new == "a = 1\n\x0cb = 2\nprint(y)\n", repr(new)
     assert any(n.startswith("Ruff が直した: L3 F401") for n in notes), notes
     assert any("未修正" in n and "L3 F821" in n for n in notes), notes
+
+
+def test_ruff_edits_apply_in_ruff_order_and_skip_same_start(tmp_path, monkeypatch):
+    """同じ所から始まる直しは Ruff と同じ順で当て、別の指摘の直しが同じ所から始まるなら当てない（2026-12-09）。"""
+    import json as _j
+    import subprocess as _sp
+
+    def fake(diags):
+        out = _j.dumps(diags).encode("utf-8")
+        return lambda *a, **k: _sp.CompletedProcess(a, 0, out, b"")
+
+    def edit(c0, c1, content):
+        return {"location": {"row": 1, "column": c0}, "end_location": {"row": 1, "column": c1}, "content": content}
+
+    def diag(code, edits):
+        return {"code": code, "message": code, "location": {"row": 1, "column": 1},
+                "end_location": {"row": 1, "column": 2}, "fix": {"applicability": "safe", "message": code, "edits": edits}}
+
+    monkeypatch.setattr(srv, "_ruff_cmd", lambda: ["ruff"])
+    monkeypatch.setattr(_sp, "run", fake([diag("X1", [edit(1, 1, "a"), edit(1, 2, "z")])]))
+    new, _notes = srv._ruff_fix_changed_lines(tmp_path / "m.py", "y = 1\n", "x = 1\n")
+    assert new == "az = 1\n", new
+    monkeypatch.setattr(_sp, "run", fake([diag("X1", [edit(1, 1, "a")]), diag("X2", [edit(1, 2, "z")])]))
+    new, notes = srv._ruff_fix_changed_lines(tmp_path / "m.py", "y = 1\n", "x = 1\n")
+    assert new == "ax = 1\n", new
+    assert any("未修正" in n and "L1 X2" in n for n in notes), notes
 
 
 def test_ruff_left_rows_follow_lines_after_ruff_fix(tmp_path):
