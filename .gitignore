@@ -80,3 +80,4 @@ gas_combo_ext/
 .ws_train_history.jsonl
 gas_ws_train.py
 test_gas_ws_train.py
+.py_turns.jsonl

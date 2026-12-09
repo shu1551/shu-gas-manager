@@ -20,6 +20,10 @@ try:
     from mcp.server.fastmcp import FastMCP          # mcp 1.x
 except ImportError:
     from mcp.server.mcpserver import MCPServer as FastMCP   # mcp 2.x（FastMCP が MCPServer に改名された）
+# 直しの道具は会話の始めから読み込ませる（後読みだと毎回 1 ターン目が ToolSearch に消える）
+import inspect as _inspect_meta
+_ALWAYS_LOAD = ({"meta": {"anthropic/alwaysLoad": True}}
+                if "meta" in _inspect_meta.signature(FastMCP.tool).parameters else {})
 try:
     import gas_local_extras
 except ImportError:
@@ -4359,6 +4363,11 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
     return "\n".join(x for x in out if x)
 
 
+def _time_now() -> float:
+    import time as _t
+    return _t.time()
+
+
 def _track_ai_turn(kind: str = "", reset: bool = False) -> str:
     """AI の経過時間・ツール呼出回数を可視化し、小出し調査やターン浪費を毎ターン自己検知させる。"""
     import time as _t
@@ -4376,6 +4385,14 @@ def _track_ai_turn(kind: str = "", reset: bool = False) -> str:
         st[kind] = st.get(kind, 0) + 1
     elapsed = int(max(0, now - st.get("start_ts", now)))
     ic, fc = st.get("inspect", 0), st.get("fix", 0)
+    try:  # 呼び出しごとの時刻を残し、ターンごとの重さを後から実測できるようにする（試験中は本物のファイルに書かない）
+        if "PYTEST_CURRENT_TEST" in os.environ:
+            raise RuntimeError
+        import json as _jt
+        with open(Path(__file__).resolve().parent / ".py_turns.jsonl", "a", encoding="utf-8") as f_t:
+            f_t.write(_jt.dumps({"ts": round(now, 2), "kind": kind, "elapsed": elapsed}) + "\n")
+    except Exception:
+        pass
     warn = ""
     if ic >= 4 or elapsed >= 120:
         warn = " | ⚠️ ターン過多注意: 調査は並列一括で切り上げ py_fix_batch へ移行"
@@ -4846,26 +4863,50 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
                 kept_sec.append(ln_s)
                 acc += len(ln_s) + 1
             sec_txt = "\n".join(kept_sec)
+        # 調査の持ち越し: 同じ作業の中で同じ中身を返していたら、本文を送り直さない（ファイルが変われば中身が変わるので自然に無効化）
+        _st_ai = globals().get("_AI_TURN_STATE") or {}
+        _sess_key = _st_ai.get("start_ts") if (_time_now() - _st_ai.get("last_ts", 0)) <= 600 else None
+        _seen = globals().setdefault("_PY_INSPECT_SEEN", {})
+        if _seen.get("_sess") != _sess_key:
+            _seen.clear()
+            _seen["_sess"] = _sess_key
+        _h_sec = hash(sec_txt)
+        if _sess_key is not None and _h_sec in _seen:
+            sec_txt = f"## Target: {target}\n（前に返した内容から変わっていません。前の返事をそのまま使ってください）"
+        else:
+            _seen[_h_sec] = True
         total_chars += len(sec_txt)
         sections.append(sec_txt)
     return "\n\n".join(sections) + "\n" + _track_ai_turn("inspect")
 
-@mcp.tool()
+def _py_fix_then_publish(res: str, publish: str) -> str:
+    """直しが通ったときだけ、同じ呼び出しの中で全部の試験→commit→push まで進める（push 用の別ターンを消す）。"""
+    msg = (publish or "").replace('"', "").replace("'", "").strip()
+    if not msg:
+        return res
+    if "[NG]" in res:
+        return res + "\n[push せず] 直しか試験が通っていないので止めました。"
+    return res + "\n" + _gas_dispatch(f"publish --full {msg}")
+
+
+@mcp.tool(**_ALWAYS_LOAD)
 @safe_tool
-def py_fix_batch(edits: list | str, test: str = "auto", force_large: bool = False) -> str:
+def py_fix_batch(edits: list | str, test: str = "auto", force_large: bool = False, publish: str = "") -> str:
     """複数ファイル修正を1トランザクション・1リロード・1テストで一括適用。
-    edits=[{"path": "a.py", "replacements": [{"old": "...", "new": "..."}], "line_edits": [{"start_line": 10, "end_line": 12, "expect_first": "...", "new_text": "..."}]}]"""
-    return _py_fix_batch_core(
+    edits=[{"path": "a.py", "replacements": [{"old": "...", "new": "..."}], "line_edits": [{"start_line": 10, "end_line": 12, "expect_first": "...", "new_text": "..."}]}]
+    publish="コミットの題" で、通れば全部の試験→commit→push まで 1 回で済ませる（そのとき test は省いて全件 1 回だけ）。"""
+    res = _py_fix_batch_core(
         edits=edits,
-        test=test,
+        test="none" if publish else test,
         force_large=force_large,
         root=Path(__file__).resolve().parent,
         reload_fn=reload_tools,
         run_tests=_py_fix_run_tests,
     )
+    return _py_fix_then_publish(res, publish)
 
 
-@mcp.tool()
+@mcp.tool(**_ALWAYS_LOAD)
 @safe_tool
 def py_inspect(targets: list[str] | str, files: list[str] | str | None = None,
                include_tests: bool = True, max_lines_per_hit: int = 80,
@@ -4882,16 +4923,19 @@ def py_inspect(targets: list[str] | str, files: list[str] | str | None = None,
     )
 
 
-@mcp.tool()
+@mcp.tool(**_ALWAYS_LOAD)
 @safe_tool
 def py_fix(edits: list | str = "", test: str = "", undo: bool = False,
-           line_edits: list | str | None = None, force_large: bool = False) -> str:
+           line_edits: list | str | None = None, force_large: bool = False, publish: str = "") -> str:
     """道具のファイルを修正し、構文検査・再読込・関連試験を一括実行（ユーザー依頼時のみ使用）。
     edits=[{"file": "...", "old": "...", "new": "..."}] / line_edits=[{"file": "...", "start_line": 10, "end_line": 12, "expect_first": "...", "new_text": "..."}]（±5行ズレ自動補正）。
-    40行超の巨大置換は自動停止(force_large=Trueで解除)。test: ""=関連のみ / "all"=全件 / "none"=省略 / "-k 語"=pytest引数。undo=Trueで直前を戻す。"""
-    return _py_fix_core(edits, test=test, undo=undo, root=Path(__file__).resolve().parent,
-                        reload_fn=reload_tools, run_tests=_py_fix_run_tests,
-                        line_edits=line_edits, force_large=force_large)
+    40行超の巨大置換は自動停止(force_large=Trueで解除)。test: ""=関連のみ / "all"=全件 / "none"=省略 / "-k 語"=pytest引数。undo=Trueで直前を戻す。
+    publish="コミットの題" で、通れば全部の試験→commit→push まで 1 回で済ませる。"""
+    res = _py_fix_core(edits, test="none" if (publish and not undo) else test, undo=undo,
+                       root=Path(__file__).resolve().parent,
+                       reload_fn=reload_tools, run_tests=_py_fix_run_tests,
+                       line_edits=line_edits, force_large=force_large)
+    return res if undo else _py_fix_then_publish(res, publish)
 
 
 _PYTEST_STANDBY_SCRIPT = (
