@@ -4512,12 +4512,16 @@ def _time_now() -> float:
     return _t.time()
 
 
+_AI_TURN_IDLE_SEC = 90
+
+
 def _track_ai_turn(kind: str = "", reset: bool = False) -> str:
     """AI の経過時間・ツール呼出回数を可視化し、小出し調査やターン浪費を毎ターン自己検知させる。"""
     import time as _t
     now = _t.time()
     st = globals().setdefault("_AI_TURN_STATE", {"start_ts": now, "last_ts": now, "inspect": 0, "fix": 0})
-    if reset or (now - st.get("last_ts", now) > 600):
+    # 90 秒空いたら次の頼みとみなして 0 に戻す（頼みの中の間は 35 秒ほど・頼みの間は 2 分前後。2026-12-09）
+    if reset or (now - st.get("last_ts", now) > _AI_TURN_IDLE_SEC):
         st["start_ts"] = now
         st["last_ts"] = now
         st["inspect"] = 0

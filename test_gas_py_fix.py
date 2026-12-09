@@ -27,6 +27,19 @@ def test_py_inspect_lists_tests_via_caller_when_no_direct_test(tmp_path):
     assert "test_mod.py" in out and "outer 経由" in out and "test_outer" in out, out
 
 
+def test_ai_turn_elapsed_restarts_after_idle_gap(monkeypatch):
+    """呼び出しの間が 90 秒空いたら、経過と回数は次の頼みとして 0 から数える（2026-12-09）。"""
+    t = [1000.0]
+    monkeypatch.setattr("time.time", lambda: t[0])
+    srv._track_ai_turn(reset=True)
+    srv._track_ai_turn("inspect")
+    t[0] = 1035.0
+    assert "経過 35s | inspect:1 / fix:1" in srv._track_ai_turn("fix")
+    t[0] = 1035.0 + 121
+    assert "経過 0s | inspect:1 / fix:0" in srv._track_ai_turn("inspect")
+    srv._track_ai_turn(reset=True)
+
+
 def test_ruff_left_rows_follow_lines_after_ruff_fix(tmp_path):
     """Ruff が上の行を消したら、未修正の指摘は消した後の行番号で返す（2026-12-09）。"""
     import pytest
