@@ -1,4 +1,10 @@
+import importlib
+import inspect
 import json
+import re
+import sys
+
+import pytest
 
 import gas_hooks
 
@@ -124,3 +130,109 @@ def test_install_skips_wrong_shape(tmp_path):
         assert "settings.json の形が違うので書きませんでした" in out
         assert p.read_text(encoding="utf-8") == text
         assert not (tmp_path / "settings.json.bak").exists()
+
+
+# ---- 直しの先撃ち（下書きを写しに当て、足した試験と元の試験を本当に走らせて確かめる）----
+MOD_IO = (
+    "import json\nfrom pathlib import Path\n\n\n"
+    "def save_conf(path: Path, key: str) -> str:\n"
+    '    """設定に鍵を足す。"""\n'
+    "    data = {}\n"
+    "    if path.exists():\n"
+    '        raw = path.read_text(encoding="utf-8")\n'
+    '        data = json.loads(raw or "{}")\n'
+    "    data[key] = True\n"
+    '    path.write_text(json.dumps(data), encoding="utf-8")\n'
+    '    return f"書きました: {path}"\n'
+)
+TEST_MOD_IO = (
+    "import json\n\nimport mod_io\n\n\n"
+    "def test_save_conf_adds_key(tmp_path):\n"
+    '    p = tmp_path / "c.json"\n'
+    '    p.write_text(json.dumps({"a": 1}), encoding="utf-8")\n'
+    '    out = mod_io.save_conf(p, "b")\n'
+    '    assert "書きました" in out\n'
+)
+
+
+def _io_root(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "mod_io.py").write_text(MOD_IO, encoding="utf-8")
+    (root / "test_mod_io.py").write_text(TEST_MOD_IO, encoding="utf-8")
+    return root
+
+
+def _run_draft(root, monkeypatch, out, fill=None):
+    d = gas_hooks.take_draft(re.search(r'draft="(d[0-9a-f]+)"', out).group(1), fill, root=root)
+    assert isinstance(d, dict), d
+    for e in d["edits"]:
+        p = root / e["path"]
+        t = p.read_text(encoding="utf-8")
+        for r in e["replacements"]:
+            assert t.count(r["old"]) == 1
+            t = t.replace(r["old"], r["new"])
+        p.write_text(t, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(root))
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    for m in ("mod_io", "test_mod_io"):
+        sys.modules.pop(m, None)
+    importlib.invalidate_caches()
+    try:
+        tm = importlib.import_module("test_mod_io")
+        for name in ("test_save_conf_adds_key", d["test_name"]):
+            work = root.parent / name
+            work.mkdir()
+            fn = getattr(tm, name)
+            with pytest.MonkeyPatch.context() as mp:
+                fn(**{k: {"tmp_path": work, "monkeypatch": mp}[k] for k in inspect.signature(fn).parameters})
+    finally:
+        for m in ("mod_io", "test_mod_io"):
+            sys.modules.pop(m, None)
+    return d
+
+
+@pytest.mark.parametrize("sit,say,slug", [
+    ("c.json に書けないときは", "書けませんでした: {path}", "cannot_write"),
+    ("c.json を読み込めないときは", "読めませんでした: {path}", "cannot_read"),
+    ("JSON が壊れているときは", "壊れています: {path}", "broken_json"),
+    ("中身の形が違うときは", "形が違います: {path}", "wrong_shape"),
+])
+def test_draft_full_kinds_pass_their_own_test(tmp_path, monkeypatch, sit, say, slug):
+    root = _io_root(tmp_path)
+    out = gas_hooks.build(f"mod_io.py の save_conf で、{sit}「{say}」と返す。試験も足す", root=root)
+    assert out.startswith("[先撃ち]") and "### mod_io.py" not in out
+    d = _run_draft(root, monkeypatch, out)
+    assert d["test_name"] == f"test_save_conf_{slug}" and d["title"].startswith("mod_io save_conf: ")
+
+
+def test_draft_hole_fill_then_learned(tmp_path, monkeypatch):
+    root = _io_root(tmp_path)
+    ask = "mod_io.py の save_conf で、鍵が空のときは「鍵がありません」と返す。試験も足す"
+    out = gas_hooks.build(ask, root=root)
+    assert out.startswith("[組みかけ]") and "⟪cond⟫" in out and "### mod_io.py" in out
+    did = re.search(r'draft="(d[0-9a-f]+)"', out).group(1)
+    assert "穴が残っています: cond" in gas_hooks.take_draft(did, None, root=root)
+    fill = {"cond": "not key", "call": 'mod_io.save_conf(p, "")'}
+    gas_hooks.learn(gas_hooks.take_draft(did, fill, root=root)["key"], fill, root=root)
+    again = gas_hooks.build(ask, root=root)
+    assert again.startswith("[先撃ち]") and "前に埋めた穴" in again
+    _run_draft(root, monkeypatch, again)
+
+
+def test_draft_skips_questions_and_records_misses(tmp_path):
+    root = _io_root(tmp_path)
+    out = gas_hooks.build("mod_io.py の save_conf は、書けないときに「書けませんでした」と返す？", root=root)
+    assert "[先撃ち]" not in out and "[組みかけ]" not in out and "(save_conf)" in out
+    assert "問いの頼み" in (root / ".py_fix_misses.tsv").read_text(encoding="utf-8")
+
+
+def test_after_draft_undoes_failed_tests_and_learns_fill(tmp_path):
+    called = []
+    d = {"id": "d0000", "key": "k", "fill": {"cond": "x"}, "title": "t"}
+    res = gas_hooks.after_draft(d, "直しました\n[NG] 試験（1.0 秒）", root=tmp_path, undo=lambda: called.append(1))
+    assert called == [1] and "下書きを戻しました" in res
+    res = gas_hooks.after_draft(d, "[NG] 1 文字も書いていません", root=tmp_path, undo=lambda: called.append(2))
+    assert called == [1] and "合いません" in res
+    gas_hooks.after_draft(d, "[OK] 試験", root=tmp_path)
+    assert json.loads((tmp_path / ".py_kata.json").read_text(encoding="utf-8"))["k"]["fill"] == {"cond": "x"}

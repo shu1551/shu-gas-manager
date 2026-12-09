@@ -161,7 +161,7 @@ def reload_tools() -> str:
     if "gas_local_extras" in sys.modules:
         import gas_local_extras
         importlib.reload(gas_local_extras)
-    for _mod_name in ("gas_mcp_tiers", "gas_ws_catalog", "gas_ws_find", "gas_ws_check", "gas_ws_ask", "gas_ws_api", "gas_ws_insights", "gas_ws_direct", "gas_ws_browser", "gas_workspace", "gas_ws_combo"):
+    for _mod_name in ("gas_mcp_tiers", "gas_ws_catalog", "gas_ws_find", "gas_ws_check", "gas_ws_ask", "gas_ws_api", "gas_ws_insights", "gas_ws_direct", "gas_ws_browser", "gas_workspace", "gas_ws_combo", "gas_hooks"):
         if _mod_name in sys.modules:
             importlib.reload(sys.modules[_mod_name])
     gas_mcp_tiers.load_tier_manifest(force_reload=True)
@@ -5285,18 +5285,35 @@ def _py_fix_then_publish(res: str, publish: str) -> str:
 
 @mcp.tool(**_ALWAYS_LOAD)
 @safe_tool
-def py_fix_batch(edits: list | str, test: str = "auto", force_large: bool = False, publish: str = "") -> str:
+def py_fix_batch(edits: list | str = "", test: str = "auto", force_large: bool = False, publish: str = "",
+                 draft: str = "", fill: dict | str = "") -> str:
     """複数ファイル修正を1トランザクション・1リロード・1テストで一括適用。
     edits=[{"path": "a.py", "replacements": [{"old": "...", "new": "..."}], "line_edits": [{"start_line": 10, "end_line": 12, "expect_first": "...", "new_text": "..."}]}]
-    publish="コミットの題" で、当たる試験が通れば commit→push まで 1 回で済ませる（全部の試験は push の後に裏で。落ちたら次の返事で知らせる）。"""
+    publish="コミットの題" で、当たる試験が通れば commit→push まで 1 回で済ませる（全部の試験は push の後に裏で。落ちたら次の返事で知らせる）。
+    draft="d…" で、頼みのときに道具が作った下書き（[先撃ち]・[組みかけ] に出る番号）を撃つ（題も下書きの物。穴は fill={"cond": "式", …} で埋める）。"""
+    root = Path(__file__).resolve().parent
+    d = None
+    if draft:
+        # 下書きはフック（gas_hooks.py）が頼みのときに作って .py_drafts.json に置く。AI は考えずに番号を撃つだけ（2026-12-10）
+        import gas_hooks
+        d = gas_hooks.take_draft(draft, fill, root=root)
+        if isinstance(d, str):
+            return d
+        edits, force_large = d["edits"], True
+        if not publish and d.get("publish", True):
+            publish = d.get("title", "")
     res = _py_fix_batch_core(
         edits=edits,
         test=test,
         force_large=force_large,
-        root=Path(__file__).resolve().parent,
+        root=root,
         reload_fn=reload_tools,
         run_tests=_py_fix_run_tests,
     )
+    if d is not None:
+        import gas_hooks
+        res = gas_hooks.after_draft(d, res, root=root,
+                                    undo=lambda: _py_fix_core(undo=True, root=root, reload_fn=reload_tools))
     return _py_fix_then_publish(res, publish)
 
 
