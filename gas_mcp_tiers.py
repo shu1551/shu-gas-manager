@@ -368,6 +368,15 @@ def check_gas_subcommand_allowed(
         return None
 
     data = manifest if manifest is not None else load_tier_manifest()
+    if not (isinstance(data, dict)
+            and isinstance(data.get("gas_combo_read_only_actions", []), list)
+            and isinstance(data.get("gas_mixed_subcommands", {}), dict)
+            and all(
+                isinstance(_v1, dict)
+                and isinstance(_v1.get("forbidden_flags", []), list)
+                for _v1 in data.get("gas_mixed_subcommands", {}).values())
+            and isinstance(data.get("gas_read_only_subcommands", []), list)):
+        return "[READ-ONLY] ティアの目録の形が違うので実行できません。"
     sub = parts[0].lower()
 
     if sub in set(data.get("gas_read_only_subcommands", [])):
