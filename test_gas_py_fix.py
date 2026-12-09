@@ -586,6 +586,14 @@ def test_detect_changed_top_defs_and_smart_server_test_selection(tmp_path):
     ) == ["test_gas_py_fix.py", "test_gas_ws_browser.py", "test_gas_mcp_tiers.py"]
 
 
+def test_select_related_tests_picks_test_gas_hooks_for_gas_hooks(tmp_path):
+    """gas_hooks.py を直したら test_gas_hooks.py が当たる試験に選ばれること（2026-12-10）"""
+    (tmp_path / "gas_hooks.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "test_gas_hooks.py").write_text("", encoding="utf-8")
+    (tmp_path / "test_other.py").write_text("", encoding="utf-8")
+    assert srv._select_related_tests_for_paths(tmp_path, ["gas_hooks.py"]) == ["test_gas_hooks.py"]
+
+
 def test_py_inspect_budget_grouping_and_docstring_filter(tmp_path):
     """py_inspect が max_chars 上限・ファイル単位集約・docstring/長文定数ノイズ除外・include_callers=False を守ること"""
     (tmp_path / "src_mod.py").write_text(
