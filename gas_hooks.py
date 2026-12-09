@@ -112,6 +112,9 @@ def about_other_tool(prompt: str, root: Path = ROOT) -> bool:
 def build(prompt: str, root: Path = ROOT) -> str:
     if not prompt or not root.is_dir() or about_other_tool(prompt, root):
         return ""
+    # アプリが会話に流す知らせ（ほかの会話の報告など）は頼みではない。引用された頼みの文に反応しない（2026-12-10）
+    if re.search(r"<(?:side-sessions-event|task-notification|ci-monitor-event)\b|quoted child output", prompt):
+        return ""
     # main・setup のようなよくある語で荷物を増やさない（_ を含むか 7 字以上の名前だけ）
     words = {w for w in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", prompt) if "_" in w or len(w) >= 7}
     if not words:

@@ -225,6 +225,8 @@ def test_draft_skips_questions_and_records_misses(tmp_path):
     out = gas_hooks.build("mod_io.py の save_conf は、書けないときに「書けませんでした」と返す？", root=root)
     assert "[先撃ち]" not in out and "[組みかけ]" not in out and "(save_conf)" in out
     assert "問いの頼み" in (root / ".py_fix_misses.tsv").read_text(encoding="utf-8")
+    ev = "<side-sessions-event>報告: mod_io.py の save_conf で、書けないときは「書けませんでした」と返す</side-sessions-event>"
+    assert gas_hooks.build(ev, root=root) == ""
 
 
 def test_after_draft_undoes_failed_tests_and_learns_fill(tmp_path):
