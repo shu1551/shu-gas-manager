@@ -42,3 +42,11 @@ def test_install_is_idempotent_and_keeps_others(tmp_path):
     gas_hooks.install(p, remove=True)
     d = json.loads(p.read_text(encoding="utf-8"))
     assert d["hooks"]["UserPromptSubmit"] == [other] and "Stop" not in d["hooks"]
+
+
+def test_install_skips_broken_json(tmp_path):
+    p = tmp_path / "settings.json"
+    p.write_text("{broken", encoding="utf-8")
+    out = gas_hooks.install(p)
+    assert "settings.json が読めないので書きませんでした" in out
+    assert p.read_text(encoding="utf-8") == "{broken"

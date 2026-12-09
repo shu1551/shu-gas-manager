@@ -152,7 +152,10 @@ def install(path: Path = None, remove: bool = False) -> str:
     path = path or _settings_path()
     data = {}
     if path.exists():
-        data = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
+        except json.JSONDecodeError:
+            return f"settings.json が読めないので書きませんでした: {path}"
         (path.with_name(path.name + ".bak")).write_text(path.read_text(encoding="utf-8-sig"), encoding="utf-8")
     hooks = data.setdefault("hooks", {})
     base = f'"{sys.executable}" "{Path(__file__).resolve()}"'
