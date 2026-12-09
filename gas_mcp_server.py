@@ -5249,7 +5249,7 @@ def _py_fix_then_publish(res: str, publish: str) -> str:
     m = re.search(r"\b[0-9a-f]{7,40}\b", out)
     sha = f"（{m.group(0)[:7]}）" if m else ""
     t = re.search(r"経過 (\d+)s", res)
-    took = f"・頬みから {t.group(1)} 秒" if t else ""
+    took = f"・頼みから {t.group(1)} 秒" if t else ""
     return res + "\n" + out + f"\n[報告の1行] 「{msg}」を直して push しました{sha}{took}。"
 
 
