@@ -211,6 +211,11 @@ def install(path: Path = None, remove: bool = False) -> str:
             return f"settings.json が読めないので書きませんでした: {path}"
         if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
             return f"settings.json の形が違うので書きませんでした: {path}"
+        if remove and not any(MARK in str(h.get("command", ""))
+                              for e in ("UserPromptSubmit", "Stop")
+                              for g in data.get("hooks", {}).get(e, [])
+                              for h in g.get("hooks", [])):
+            return f"登録はありませんでした: {path}"
         (path.with_name(path.name + ".bak")).write_text(path.read_text(encoding="utf-8-sig"), encoding="utf-8")
     elif remove:
         return f"登録はありませんでした: {path}"
