@@ -809,7 +809,8 @@ def _situation(prompt, m, name):
 
 
 def _title(prompt, m, name, rel) -> str:
-    sent = next((x for x in re.split(r"[。\n]", prompt) if m.group("say") in x), m.group(0))
+    # 「」の中の「。」では切らない（返す文が「〜。」のとき、題が「と返」で切れていた・2026-12-10）
+    sent = next((x for x in re.split(r"[。\n](?![^「\n]*」)", prompt) if m.group("say") in x), m.group(0))
     i = sent.find(name)
     rest = sent[i + len(name):] if i >= 0 else sent
     rest = re.sub(r"^\s*(?:[(（][^)）]*[)）])?\s*(?:の中で|で|は|が|に|を)?[、,\s]*", "", rest)

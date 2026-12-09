@@ -244,6 +244,12 @@ def test_draft_shape_builds_nested_guard_from_how_it_reads(tmp_path, monkeypatch
     assert 'json.dumps({"hooks": {"Start": [{"hooks": ["x"]}]}})' in (root / "test_mod_io.py").read_text(encoding="utf-8")
 
 
+def test_title_keeps_period_inside_quote():
+    p = "mod_io.py の save_conf で、書けないときは「書けません。」と返す。試験も足す"
+    m = gas_hooks.FIX_RE.search(p)
+    assert gas_hooks._title(p, m, "save_conf", "mod_io.py") == "mod_io save_conf: 書けないときは「書けません。」と返す"
+
+
 def test_draft_hole_fill_then_learned(tmp_path, monkeypatch):
     root = _io_root(tmp_path)
     ask = "mod_io.py の save_conf で、鍵が空のときは「鍵がありません」と返す。試験も足す"
