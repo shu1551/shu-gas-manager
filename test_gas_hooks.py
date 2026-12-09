@@ -21,6 +21,24 @@ def test_build_cuts_long_def_instead_of_dropping(tmp_path):
     assert "省略" not in out and len(out) <= gas_hooks.LIMIT
 
 
+def test_build_adds_one_test_sample_with_imports(tmp_path):
+    (tmp_path / "mod.py").write_text("def wrap_it(x):\n    return x\n", encoding="utf-8")
+    (tmp_path / "test_other.py").write_text("def test_other():\n    assert wrap_it(1) == 1\n", encoding="utf-8")
+    (tmp_path / "test_mod.py").write_text(
+        "import mod\n\n\ndef test_wrap_long():\n    v = 1\n    assert mod.wrap_it(v) == 1\n", encoding="utf-8")
+    out = gas_hooks.build("wrap_it を直して", root=tmp_path)
+    assert "当たる試験の 1 本" in out and "test_mod.py:L4-L6" in out
+    assert "L1: import mod" in out and "L6:     assert mod.wrap_it(v) == 1" in out
+
+
+def test_build_orders_by_prompt_and_prefers_named_file(tmp_path):
+    (tmp_path / "a.py").write_text("def same_name():\n    return 1\n\n\ndef zeta_func():\n    return 2\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("def same_name():\n    return 3\n", encoding="utf-8")
+    out = gas_hooks.build("zeta_func と b.py の same_name を直して", root=tmp_path)
+    assert out.index("(zeta_func)") < out.index("(same_name)")
+    assert "### b.py:L1-L2 (same_name)" in out and "a.py:L1-L2" not in out
+
+
 def test_mark_writes_sid(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "abcdef1234")
     log = tmp_path / "t.jsonl"

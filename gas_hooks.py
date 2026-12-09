@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parent
 LOG = ROOT / ".py_turns.jsonl"
 LIMIT = 3000
 MAX_DEF_LINES = 60
+SAMPLE_LIMIT = 1200  # 当たる試験の 1 本を中身ごと入れる分
 MARK = "gas_hooks.py"
 
 
@@ -58,6 +59,42 @@ def _render(rel: str, lines: list, node, cap: int = MAX_DEF_LINES) -> str:
     return f"### {rel}:L{s}-L{e} ({node.name})\n{body}{more}"
 
 
+def _test_sample(samples, picked) -> str:
+    """当たる試験の 1 本を中身ごと返す（試験を足す頼みで、試験ファイルを読みに行く往復を消す・2026-12-10）。
+
+    頼みの的（最初に拾った定義）を使う試験のうち、的のファイルに対応する test_<名>.py の物を先に、短い物を選ぶ。
+    試験ファイルの頭の import も添える。上限は SAMPLE_LIMIT 字。
+    """
+    if not samples or not picked:
+        return ""
+    first_rel, _, first_node, _ = picked[0]
+    want = "test_" + first_rel
+    cands = [s for s in samples if first_node.name in s[3]] or samples
+    tp, ttext, m, chunk = min(cands, key=lambda s: (s[0].name != want, len(s[3])))
+    lines = ttext.splitlines()
+    start = ttext.count("\n", 0, m.start()) + 1
+    body = chunk.rstrip().splitlines()
+    end = start + len(body) - 1
+    head = []
+    for i, ln in enumerate(lines[:20], 1):
+        if ln.startswith(("def ", "class ", "@")):
+            break
+        if ln.strip():
+            head.append(f"L{i}: {ln if len(ln) <= 160 else ln[:160] + ' …'}")
+    res = (f"### 当たる試験の 1 本（試験を足すならこの形で、この後ろに続ける）: {tp.name}:L{start}-L{end}"
+           f"（全 {len(lines)} 行）\n")
+    res += "".join(h + "\n" for h in head[:8])
+    room = SAMPLE_LIMIT - len(res) - 60
+    for k, ln in enumerate(body):
+        row = f"L{start + k}: {ln}\n"
+        if len(row) > room:
+            res += f"... (続きは {tp.name}:L{start + k}-L{end})\n"
+            break
+        res += row
+        room -= len(row)
+    return res
+
+
 def build(prompt: str, root: Path = ROOT) -> str:
     if not prompt or not root.is_dir():
         return ""
@@ -68,7 +105,9 @@ def build(prompt: str, root: Path = ROOT) -> str:
     srcs, tests = [], []
     for p in sorted(root.glob("*.py")):
         (tests if p.name.startswith("test_") else srcs).append(p)
-    picked, seen = [], set()
+    # 頼みの文で先に出た名前を先に並べる（的が先頭に来て、上限で押し出されない）。
+    # 同じ名前の定義が複数のファイルにあれば、頼みの文に出たファイルの物を取る（2026-12-10）
+    found = {}
     for p in srcs:
         try:
             text = p.read_text(encoding="utf-8-sig", errors="replace")
@@ -79,27 +118,32 @@ def build(prompt: str, root: Path = ROOT) -> str:
             continue
         defs = _defs(text)
         lines = text.splitlines()
-        for w in sorted(hit):
-            node = defs.get(w)
-            if node is None or w in seen:
-                continue
-            seen.add(w)
-            picked.append((p.name, lines, node, MAX_DEF_LINES))
-            # 薄い包み（20 行以下）なら中で呼ぶ同じファイルの関数を 1 段足す（短い順）
-            if getattr(node, "end_lineno", node.lineno) - node.lineno <= 20:
-                calls = []
-                for c in ast.walk(node):
-                    if isinstance(c, ast.Call) and isinstance(c.func, ast.Name):
-                        nm = c.func.id
-                        if nm in defs and nm not in seen:
-                            seen.add(nm)
-                            calls.append(defs[nm])
-                calls.sort(key=lambda d: getattr(d, "end_lineno", d.lineno) - d.lineno)
-                picked.extend((p.name, lines, d, 25) for d in calls)
+        for w in hit:
+            if w in defs and (w not in found or (p.name in prompt and found[w][0] not in prompt)):
+                found[w] = (p.name, lines, defs)
+    picked, seen = [], set()
+    for w in sorted(found, key=prompt.find):
+        if w in seen:
+            continue
+        seen.add(w)
+        rel, lines, defs = found[w]
+        node = defs[w]
+        picked.append((rel, lines, node, MAX_DEF_LINES))
+        # 薄い包み（20 行以下）なら中で呼ぶ同じファイルの関数を 1 段足す（短い順）
+        if getattr(node, "end_lineno", node.lineno) - node.lineno <= 20:
+            calls = []
+            for c in ast.walk(node):
+                if isinstance(c, ast.Call) and isinstance(c.func, ast.Name):
+                    nm = c.func.id
+                    if nm in defs and nm not in seen:
+                        seen.add(nm)
+                        calls.append(defs[nm])
+            calls.sort(key=lambda d: getattr(d, "end_lineno", d.lineno) - d.lineno)
+            picked.extend((rel, lines, d, 25) for d in calls)
     if not picked:
         return ""
     names = [n.name for _, _, n, _ in picked]
-    test_hits = []
+    test_hits, samples = [], []
     pat = re.compile(r"^def (test_\w+)", re.M)
     for tp in tests:
         try:
@@ -113,6 +157,7 @@ def build(prompt: str, root: Path = ROOT) -> str:
             chunk = ttext[m.start(): nxt.start() if nxt else len(ttext)]
             if any(n in chunk for n in names):
                 test_hits.append(f"{tp.name}:{m.group(1)}")
+                samples.append((tp, ttext, m, chunk))
     out = ("[先回り] 頼みの文に出た関数の定義（py_inspect と同じ中身）。"
            "これで足りれば読まずに py_fix_batch(publish=題) を撃つ。足りない所だけ py_inspect。\n")
     skipped = []
@@ -140,7 +185,7 @@ def build(prompt: str, root: Path = ROOT) -> str:
         t = "関連テスト: " + ", ".join(test_hits[:8]) + "\n"
         if len(out) + len(t) <= LIMIT + 300:
             out += t
-    return out
+    return out + _test_sample(samples, picked)
 
 
 # ---- 登録 ----
