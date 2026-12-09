@@ -4982,6 +4982,48 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
                         tests_total += 1
                         ref_s = ", ".join(f"L{n}" for n in leftover[:5])
                         test_lines.append(f"- {rel} (モジュール参照: {ref_s})")
+            if not test_lines:
+                # 直の試験が無いときは、呼び元の関数を試している試験を出す（2026-12-09）
+                t_short_v = target.split(".")[-1]
+                via = []
+                for rel, p in src_files:
+                    if p.suffix.lower() != ".py":
+                        continue
+                    txt_c, lines_c = _read_lines(p)
+                    if t_short_v not in txt_c:
+                        continue
+                    tree_c = _parse_py(p)
+                    if tree_c is None:
+                        continue
+                    hits_c = [i for i, ln in enumerate(lines_c, 1) if tok_pat.search(ln)]
+                    for node in _ast.walk(tree_c):
+                        if (isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)) and node.name != t_short_v
+                                and node.name not in via
+                                and any(node.lineno < n <= getattr(node, "end_lineno", node.lineno) for n in hits_c)):
+                            via.append(node.name)
+                seen_t = set()
+                for cname in via[:8]:
+                    pat_c = _re.compile(rf"\b{_re.escape(cname)}\b")
+                    for rel, tp in test_files:
+                        if rel in seen_t:
+                            continue
+                        txt_t, lines_t = _read_lines(tp)
+                        if cname not in txt_t:
+                            continue
+                        tree_t = _parse_py(tp)
+                        if tree_t is None:
+                            continue
+                        fns = sorted((node.lineno, node.name) for node in _ast.walk(tree_t)
+                                     if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef))
+                                     and node.name.startswith("test_")
+                                     and any(pat_c.search(lines_t[n - 1])
+                                             for n in range(node.lineno, getattr(node, "end_lineno", node.lineno) + 1)))
+                        if fns:
+                            seen_t.add(rel)
+                            tests_total += len(fns)
+                            items_v = ", ".join(f"L{s} {nm}" for s, nm in fns[:5])
+                            more_v = f" 他{len(fns) - 5}件" if len(fns) > 5 else ""
+                            test_lines.append(f"- {rel}（呼び元 {cname} 経由・{len(fns)}件）: {items_v}{more_v}")
 
         blk = [f"## Target: {target}"]
         blk.append("#### 1. 定義箇所")

@@ -18,6 +18,15 @@ def _setup(tmp_path):
     return calls, reload_fn, run_tests
 
 
+def test_py_inspect_lists_tests_via_caller_when_no_direct_test(tmp_path):
+    """直の試験が無い関数は、呼び元を試す試験を関連テストに出す（2026-12-09）。"""
+    (tmp_path / "mod.py").write_text("def inner():\n    return 1\n\n\ndef outer():\n    return inner()\n", encoding="utf-8")
+    (tmp_path / "test_mod.py").write_text("import mod\n\n\ndef test_outer():\n    assert mod.outer() == 1\n", encoding="utf-8")
+    out = srv._py_inspect_core(targets=["inner"], root=tmp_path)
+    assert "関連テスト（1 件）" in out, out
+    assert "test_mod.py" in out and "outer 経由" in out and "test_outer" in out, out
+
+
 def test_ruff_left_rows_follow_lines_after_ruff_fix(tmp_path):
     """Ruff が上の行を消したら、未修正の指摘は消した後の行番号で返す（2026-12-09）。"""
     import pytest
