@@ -142,6 +142,17 @@ def test_publish_runs_full_tests_after_push_in_background(monkeypatch, tmp_path)
     assert srv._bg_publish_status_note(tmp_path / "none.json") == ""
 
 
+def test_last_ask_ts_keeps_first_ask_until_done(tmp_path, monkeypatch):
+    """頼みの途中の一言（ask）で数え直さず、終わりの印（done）の後の一番早い ask から数える（2026-12-09）。"""
+    monkeypatch.setattr("time.time", lambda: 10000.0)
+    p = tmp_path / "t.jsonl"
+    p.write_text('{"ts": 9000.0, "kind": "ask", "sid": "aaaa"}\n{"ts": 9100.0, "kind": "done", "sid": "aaaa"}\n'
+                 '{"ts": 9200.0, "kind": "ask", "sid": "aaaa"}\n{"ts": 9300.0, "kind": "fix", "elapsed": 100, "sid": "aaaa"}\n'
+                 '{"ts": 9400.0, "kind": "ask", "sid": "aaaa"}\n{"ts": 9450.0, "kind": "done", "sid": "bbbb"}\n', encoding="utf-8")
+    assert srv._last_ask_ts(p, "aaaa") == 9200.0
+    assert srv._last_ask_ts(p, "bbbb") is None
+
+
 def test_ruff_left_rows_follow_lines_after_ruff_fix(tmp_path):
     """Ruff が上の行を消したら、未修正の指摘は消した後の行番号で返す（2026-12-09）。"""
     import pytest

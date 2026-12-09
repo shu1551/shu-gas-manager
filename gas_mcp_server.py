@@ -4609,8 +4609,9 @@ def _last_ask_ts(path=None, mine=None):
         return None
     import time as _t
     now = _t.time()
-    for ln in reversed(tail):
-        if '"kind": "ask"' not in ln:
+    recs = []  # この会話の ask（頼みを受けた）と done（返事を書き終えた）
+    for ln in tail:
+        if '"kind": "ask"' not in ln and '"kind": "done"' not in ln:
             continue
         try:
             rec = json.loads(ln)
@@ -4620,10 +4621,19 @@ def _last_ask_ts(path=None, mine=None):
                     continue
             elif not 0 <= now - ts < 600:
                 continue
-            return ts
+            recs.append((rec.get("kind"), ts))
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
-    return None
+    if not any(k == "done" for k, _t2 in recs):
+        asks = [t2 for k, t2 in recs if k == "ask"]
+        return asks[-1] if asks else None
+    # 終わりの印があれば、その後の一番早い ask から数える（頼みの途中の一言で数え直さない・2026-12-09）
+    found = None
+    for k, t2 in reversed(recs):
+        if k == "done":
+            return found
+        found = t2
+    return found
 
 
 def _track_ai_turn(kind: str = "", reset: bool = False) -> str:
