@@ -248,3 +248,12 @@ def test_install_cannot_read(tmp_path, monkeypatch):
     monkeypatch.setattr("pathlib.Path.read_text", _boom)
     out = gas_hooks.install(p)
     assert "settings.json が読めないので書きませんでした" in out
+
+
+def test_install_guard(tmp_path):
+    p = tmp_path / "settings.json"
+    other = {"hooks": [{"type": "command", "command": "other.py"}]}
+    p.write_text(json.dumps({"hooks": {"UserPromptSubmit": [other]}, "x": 1}), encoding="utf-8")
+    p.write_text(json.dumps({"hooks": {"UserPromptSubmit": [other], "Stop": other}}), encoding="utf-8")
+    out = gas_hooks.install(p)
+    assert "settings.json の形が違うので書きませんでした" in out
