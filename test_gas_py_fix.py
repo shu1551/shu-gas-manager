@@ -131,7 +131,15 @@ def test_publish_runs_full_tests_after_push_in_background(monkeypatch, tmp_path)
     seen = []
     monkeypatch.setattr(srv, "_gas_dispatch", lambda c: seen.append(c) or "[OK] commit 済み")
     out = srv._py_fix_then_publish("[OK] 直しました", "題")
-    assert seen == ["publish --bg --bg-full 題"] and "commit 済み" in out, (seen, out)
+    assert seen == ['publish --bg --bg-full "題"'] and "commit 済み" in out, (seen, out)
+    # 2 行目からは本文: Co-Authored-By などが題に混ざらない（2026-12-10・bd6ee32）
+    seen.clear()
+    out = srv._py_fix_then_publish("[OK] 直しました", "題の行\nCo-Authored-By: A <a@b.c>")
+    parts = srv._split_gas_command(seen[0])
+    assert parts[:3] == ["publish", "--bg", "--bg-full"], parts
+    assert srv._publish_commit_msg(parts[3:]) == "題の行\n\nCo-Authored-By: A <a@b.c>"
+    assert "「題の行」を直して push" in out, out
+    assert srv._publish_commit_msg(["一行", "の題"]) == "一行 の題"
     assert srv._bg_test_note({"sha": "abc", "rc": 0, "test_rc": 0}) == ""
     assert srv._bg_test_note({"sha": "abc", "rc": 0, "test_rc": None}) == ""
     note = srv._bg_test_note({"sha": "abc", "rc": 0, "test_rc": 1, "test_tail": ["FAILED test_x.py::test_y", "1 failed"]})

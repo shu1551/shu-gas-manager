@@ -2124,6 +2124,20 @@ def _split_gas_command(command: str) -> list:
         return cleaned
     return shlex.split(command.strip())
 
+
+def _publish_commit_msg(msg_parts) -> str:
+    """publish の引数から commit の文を作る。1 行目を題、2 行目からを本文にして間に空行を 1 つ置く（2026-12-10）。
+
+    改行を空白に潰すと、Co-Authored-By などの行が題の 1 行目に混ざったまま公開される（bd6ee32）。
+    """
+    msg = " ".join(msg_parts).strip()
+    lines = msg.splitlines()
+    if len(lines) <= 1:
+        return msg
+    body = "\n".join(ln.rstrip() for ln in lines[1:]).strip()
+    return lines[0].strip() + ("\n\n" + body if body else "")
+
+
 @mcp.tool()
 @safe_tool
 def gas(command: str) -> str:
@@ -3269,7 +3283,7 @@ def _gas_dispatch(command: str) -> str:
         # --bg-full: 当たる試験は呼び元（py_fix）が済ませた。全部の試験は push の後に裏で回し、落ちたら次の返事で知らせる（2026-12-09）
         bg_full = "--bg-full" in parts
         msg_parts = [p for p in parts[1:] if p not in ("--full", "--fast", "--bg", "--bg-full")]
-        commit_msg = " ".join(msg_parts).strip()
+        commit_msg = _publish_commit_msg(msg_parts)
         if not commit_msg:
             return "コミットメッセージを指定してください: gas('publish \"変更内容\" [--full]')"
         # 公開物に足した新しいファイル（まだ git が追っていない物）も載せる（2026-12-10・add -u だけでは漏れた）
@@ -5257,7 +5271,8 @@ def _py_fix_then_publish(res: str, publish: str) -> str:
         return res + f"\n[報告の1行] 直しました（push はしていません）{took}。"
     if "[NG]" in res:
         return res + "\n[push せず] 直しか試験が通っていないので止めました。"
-    out = _gas_dispatch(f"publish --bg --bg-full {msg}")
+    # 題は引用符で 1 つの引数にして渡す（改行を空白に潰さない。2 行目からは本文になり、Co-Authored-By などが題に混ざらない・2026-12-10）
+    out = _gas_dispatch(f'publish --bg --bg-full "{msg}"')
     # 番頭が報告を考えずに写せる 1 行を道具が作る（2026-12-09）
     if "[NG]" in out or "失敗" in out:
         return res + "\n" + out
@@ -5265,7 +5280,7 @@ def _py_fix_then_publish(res: str, publish: str) -> str:
     sha = f"（{m.group(0)[:7]}）" if m else ""
     t = re.search(r"経過 (\d+)s", res)
     took = f"・頼みから {t.group(1)} 秒" if t else ""
-    return res + "\n" + out + f"\n[報告の1行] 「{msg}」を直して push しました{sha}{took}。"
+    return res + "\n" + out + f"\n[報告の1行] 「{msg.splitlines()[0].strip()}」を直して push しました{sha}{took}。"
 
 
 @mcp.tool(**_ALWAYS_LOAD)
