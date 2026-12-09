@@ -5193,7 +5193,9 @@ def py_fix_batch(edits: list | str, test: str = "auto", force_large: bool = Fals
 def py_inspect(targets: list[str] | str, files: list[str] | str | None = None,
                include_tests: bool = True, max_lines_per_hit: int = 80,
                include_callers: bool = True, max_chars: int = 7500) -> str:
-    """シンボルの定義・呼出元・関連テスト、または行範囲(file.py:L10-L40)・@語抽出(fn@kw)を省トークン(既定7500字上限)で1回取得。"""
+    """シンボルの定義・呼出元・関連テスト、または行範囲(file.py:L10-L40)・@語抽出(fn@kw)を省トークン(既定7500字上限)で1回取得。
+    読む頼み（調べる・読み直し・点検）も 1 手目はこれ。読む所は targets に全部並べて 1 回で取る
+    （Bash・Grep・Read で小分けに読まない。足りなければ max_chars を上げる）。読んだら考えを 1 回でまとめ、次の手は py_fix_batch。"""
     return _py_inspect_core(
         targets=targets,
         files=files,
