@@ -9,6 +9,8 @@
 3. 「〜のときは「〜」と返す」の直しは、道具が下書き（直し・試験・題）まで作って差し込む（先撃ち）。
    AI は py_fix_batch(draft=番号) を 1 手撃って写すだけ。道具が決め切れない所は穴（条件の式・試験の中身）だけ空ける。
    AI が埋めた穴は言い回しごとに覚え、次の同じ頼みは道具が埋める。
+   「形が違うとき」は、関数がデータをどう読んでいるか（.get・[]・for・.items）から、入れ子の中まで確かめる式を道具が組む
+   （穴の式を AI に考えさせると、max で前より長く考えたため・2026-12-10）。
 
 登録: py gas_hooks.py --install（~/.claude/settings.json に足す・何度撃っても 1 つだけ）。
 外す: py gas_hooks.py --uninstall
@@ -407,20 +409,239 @@ def _wrap_try(idiom, stmts, lines, text, msg):
     return _rep(lines, text, s, e, mid), sorted(x for x in patch if x)
 
 
-def _shape_guard(fn, stmts, lines, text, msg, kind):
-    """解いた値の型を確かめる守りを、解いた直後（try の中なら try の後）に置く。もう確かめていれば None。"""
+def _extend_if(lines, text, st, tail):
+    """if の条件の後ろに tail（" or …"）を足す置換。"""
+    t = st.test
+    seg = ast.get_source_segment(text, t)
+    new_t = (f"({seg})" if isinstance(t, (ast.IfExp, ast.Lambda, ast.NamedExpr)) else seg) + tail
+    s, e = st.lineno, t.end_lineno
+    blk = "\n".join(lines[s - 1:e])
+    o0 = sum(len(x) + 1 for x in lines[s - 1:t.lineno - 1]) + _ch(lines[t.lineno - 1], t.col_offset)
+    o1 = sum(len(x) + 1 for x in lines[s - 1:t.end_lineno - 1]) + _ch(lines[t.end_lineno - 1], t.end_col_offset)
+    return _rep(lines, text, s, e, (blk[:o0] + new_t + blk[o1:]).split("\n"))
+
+
+# 形の型: 関数がデータをどう読んでいるか（.get・[]・for・.items）から、形を確かめる式を道具が組む（2026-12-10）。
+# 穴の条件を AI に考えさせると直しを一から組むのと同じだけ考える（max で 217 秒）ので、条件まで道具が決める。
+_DICT_M = {"get", "setdefault", "items", "keys", "values", "update", "pop", "popitem"}
+_LIST_M = {"append", "extend", "insert", "sort", "index", "count"}
+
+
+_LOAD_RE = re.compile(r"(?:^|_)loads?(?:_|$)", re.I)
+
+
+def _data_var(stmts):
+    """形を確かめる相手（解いた値か、load の付く関数で読んだ値）と、確かめを置く文（try の中なら try）。"""
     for st, ch in stmts:
-        if not any(k == "parse" for k, _, _ in _calls_in(st)):
+        if not (isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name)):
             continue
-        tg = st.targets if isinstance(st, ast.Assign) else [getattr(st, "target", None)]
-        var = tg[0].id if len(tg) == 1 and isinstance(tg[0], ast.Name) else None
-        if not var or any(isinstance(c, ast.Call) and getattr(c.func, "id", "") == "isinstance" and c.args
-                          and getattr(c.args[0], "id", "") == var for c in ast.walk(fn)):
-            return None
-        at = _anc(ch, -2) if len(ch) >= 2 and isinstance(_anc(ch, -2), ast.Try) and ch[-1][0] is _anc(ch, -2).body else st
-        ind, n = " " * at.col_offset, at.end_lineno
-        return _rep(lines, text, n, n, [lines[n - 1], ind + f"if not isinstance({var}, {kind}):", ind + f"    return {msg}"])
-    return None
+        if any(isinstance(c, ast.Call) and (_call_kind(c)[0] == "parse"
+                                            or _LOAD_RE.search(str(getattr(c.func, "id", "") or getattr(c.func, "attr", ""))))
+               for c in ast.walk(st.value)):
+            up = _anc(ch, -2) if len(ch) >= 2 else None
+            return st.targets[0].id, (up if isinstance(up, ast.Try) and ch[-1][0] is up.body else st)
+    return None, None
+
+
+def _int_index(s) -> bool:
+    if isinstance(s, ast.UnaryOp) and isinstance(s.op, ast.USub):
+        s = s.operand
+    return isinstance(s, ast.Constant) and isinstance(s.value, int)
+
+
+def _shape_tree(fn, var):
+    """var の読み方から形の木（道筋 → "dict" / "list"）と、.get の既定の値と、要素に関数が付けた名前を集める。
+    道筋の一歩は ("key", 名)・("keys", 名の並び＝定数を回す変数)・("any",)＝どの値も・("item",)＝一覧の要素。
+    同じ所を辞書とも一覧とも読んでいれば ValueError（道具が形を決め切れない）。"""
+    consts = {}
+
+    def addc(name, vals):
+        old = consts.get(name, ())
+        consts[name] = old + tuple(v for v in vals if v not in old)
+
+    for n in ast.walk(fn):
+        if isinstance(n, (ast.For, ast.comprehension)) and isinstance(n.iter, (ast.Tuple, ast.List)) and n.iter.elts:
+            els = n.iter.elts
+            if isinstance(n.target, ast.Name) and all(isinstance(x, ast.Constant) for x in els):
+                addc(n.target.id, [x.value for x in els])
+            elif isinstance(n.target, ast.Tuple) and all(isinstance(x, ast.Tuple) for x in els):
+                for i, t in enumerate(n.target.elts):
+                    col = [x.elts[i] for x in els if len(x.elts) > i]
+                    if isinstance(t, ast.Name) and len(col) == len(els) and all(isinstance(c, ast.Constant) for c in col):
+                        addc(t.id, [c.value for c in col])
+    alias, kinds, defaults, iterated, clash = {var: ()}, {}, {}, set(), set()
+
+    def mark(p, k):
+        if kinds.setdefault(p, k) != k:
+            clash.add(p)
+
+    def step(k):
+        if isinstance(k, ast.Constant) and isinstance(k.value, str):
+            return ("key", k.value)
+        vals = consts.get(getattr(k, "id", None))
+        return ("keys", vals) if vals and all(isinstance(x, str) for x in vals) else ("any",)
+
+    def path(e):
+        if isinstance(e, ast.Name):
+            return alias.get(e.id)
+        if isinstance(e, ast.BoolOp) and isinstance(e.op, ast.Or):
+            return path(e.values[0])
+        if isinstance(e, ast.Subscript):
+            p = path(e.value)
+            if p is None or isinstance(e.slice, ast.Slice):
+                return None
+            if _int_index(e.slice):
+                mark(p, "list")
+                return p + (("item",),)
+            mark(p, "dict")
+            return p + (step(e.slice),)
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute):
+            p, a = path(e.func.value), e.func.attr
+            if p is None:
+                return None
+            if a in _LIST_M or (a == "pop" and not e.args):
+                mark(p, "list")
+            elif a in _DICT_M:
+                mark(p, "dict")
+                if a in ("get", "setdefault", "pop") and e.args:
+                    c = p + (step(e.args[0]),)
+                    d = e.args[1] if len(e.args) > 1 else None
+                    if isinstance(d, (ast.Dict, ast.List)):
+                        mark(c, "dict" if isinstance(d, ast.Dict) else "list")
+                        defaults.setdefault(c, "{}" if isinstance(d, ast.Dict) else "[]")
+                    return c
+        return None
+
+    def bind(target, it):
+        if isinstance(it, ast.Call) and isinstance(it.func, ast.Attribute) and it.func.attr in ("items", "values", "keys"):
+            p = path(it.func.value)
+            if p is not None:
+                mark(p, "dict")
+                v = target if it.func.attr == "values" else (
+                    target.elts[1] if it.func.attr == "items" and isinstance(target, ast.Tuple) and len(target.elts) == 2 else None)
+                if isinstance(v, ast.Name):
+                    alias[v.id] = p + (("any",),)
+            return
+        p = path(it)
+        if p is not None:
+            iterated.add(p)
+            if isinstance(target, ast.Name):
+                alias[target.id] = p + (("item",),)
+
+    for _ in range(3):
+        for n in ast.walk(fn):
+            if isinstance(n, (ast.Call, ast.Subscript)):
+                path(n)
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and n.targets[0].id != var:
+                p = path(n.value)
+                if p is not None:
+                    alias[n.targets[0].id] = p
+            elif isinstance(n, (ast.For, ast.comprehension)):
+                bind(n.target, n.iter)
+    if clash:
+        raise ValueError("同じ所を辞書とも一覧とも読んでいる")
+    for p in iterated:
+        kinds.setdefault(p, "list")
+    for q in list(kinds):  # 辞書を回した（鍵を回した）のを一覧と取り違えた道筋は捨てる
+        if any(s == ("item",) and kinds.get(q[:i]) == "dict" for i, s in enumerate(q)):
+            kinds.pop(q, None)
+            defaults.pop(q, None)
+    names = {}
+    for nm, p in alias.items():
+        if p and p[-1][0] in ("item", "any") and nm not in (var, "dict", "list", "isinstance", "all"):
+            names.setdefault(p, nm)
+    return kinds, defaults, names
+
+
+def _all_expr(inner, v, src):
+    """一覧（や値）の中身を all(...) で確かめる式。長ければ 1 行 1 つに割る（続きの行は相対の字下げ）。"""
+    one = f"all({' and '.join(inner)} for {v} in {src})"
+    if len(one) <= 80 and "\n" not in one:
+        return one
+    body = "\n    and ".join(x.replace("\n", "\n    ") for x in inner)
+    return f"all(\n    {body}\n    for {v} in {src})"
+
+
+def _shape_parts(var, kinds, defaults, names=None):
+    """形の木から、根から順に and で並べる確かめの式 [(道筋, 式), ...]（外側が先・一覧や値の中身は all(...)）。
+    中身を回す名前は関数が同じ所に付けた名前（g・h など）を使い、無ければ _v1…。"""
+    names = names or {}
+    taken = set(names.values()) | {var}
+    n = [0]
+
+    def name_for(c):
+        if c in names:
+            return names[c]
+        while True:
+            n[0] += 1
+            if f"_v{n[0]}" not in taken:
+                return f"_v{n[0]}"
+
+    def kids(p):
+        return sorted({q[len(p)] for q in kinds if len(q) > len(p) and q[:len(p)] == p}, key=repr)
+
+    def parts(e, p):
+        out = [(p, f"isinstance({e}, {kinds[p]})")] if kinds.get(p) in ("dict", "list") else []
+        for s in kids(p):
+            c = p + (s,)
+            if s[0] in ("key", "keys"):
+                d = defaults.get(c) or {"dict": "{}", "list": "[]"}.get(kinds.get(c), "None")
+                for k in ((s[1],) if s[0] == "key" else s[1]):
+                    out += parts(f"{e}.get({_q(k)}, {d})", c)
+            else:
+                v = name_for(c)
+                inner = [x for _, x in parts(v, c)]
+                if inner:
+                    out.append((c, _all_expr(inner, v, f"{e}.values()" if s[0] == "any" else e)))
+        return out
+
+    return parts(var, ())
+
+
+def _bad_doc(p, kinds):
+    """道筋 p の所だけ形を崩し、外側は正しい形の値（試験で書く JSON の元）。"""
+    leaf = ([] if kinds.get(p) == "dict" else {}) if not p else "x"
+    for s in reversed(p):
+        leaf = [leaf] if s[0] == "item" else {(s[1] if s[0] == "key" else s[1][0] if s[0] == "keys" else "x"): leaf}
+    return leaf
+
+
+def _shape_guard(fn, stmts, lines, text, msg, lit):
+    """読み方から組んだ形の確かめを、同じ文を返す守りの条件に足すか、読んだ直後に置く。
+    返すのは (置換, 試験で書く崩れた JSON)。足す所が無ければ None。"""
+    var, at = _data_var(stmts)
+    if var is None:
+        return None
+    kinds, defaults, names = _shape_tree(fn, var)
+    seen = set()
+    parts = [(p, x) for p, x in _shape_parts(var, kinds, defaults, names) if not (x in seen or seen.add(x))]
+
+    def sq(s):
+        return re.sub(r"\s+", "", s or "")
+
+    have = sq(ast.get_source_segment(text, fn))
+    fresh = [(p, x) for p, x in parts if sq(x) not in have]
+    if not fresh:
+        return None
+    # 試験は新しく確かめる所のいちばん奥だけを崩す（外側は正しい形なので、奥の確かめまで通ることも試せる）
+    deep = max((q for q in kinds if any(q[:len(p)] == p for p, _ in fresh)), key=len, default=fresh[0][0])
+    bad = json.dumps(_bad_doc(deep, kinds), ensure_ascii=False)
+    guard = next((st for st, _ in stmts if _is_msg_guard(st) and lit in _str_text(st.body[0].value)
+                  and st.lineno > at.end_lineno), None)
+    use = [x for _, x in parts if guard is None or sq(x) not in sq(ast.get_source_segment(text, guard.test))]
+    if sum(map(len, use)) > 1500:
+        raise ValueError("形の式が長すぎる")
+    anchor = guard if guard is not None else at
+    cont = "\n" + " " * (anchor.col_offset + 8)
+    body = (cont + "and ").join(x.replace("\n", cont) for x in use)
+    one = len(use) == 1 and "\n" not in body
+    if guard is not None:
+        return _extend_if(lines, text, guard, (" or not " + body) if one else (
+            " or not (" + (cont if len(body) > 60 else "") + body + ")")), bad
+    ind, n = " " * at.col_offset, at.end_lineno
+    head = f"if not {body}:" if one else f"if not ({body}):"
+    return _rep(lines, text, n, n, [lines[n - 1]] + (ind + head).split("\n") + [ind + f"    return {msg}"]), bad
 
 
 def _missing_guard(fn, stmts, lines, text, msg):
@@ -447,15 +668,8 @@ def _hole_guard(fn, stmts, lines, text, msg, lit, rel):
     cond = HOLES["cond"]
     for st, _ in stmts:
         if _is_msg_guard(st) and lit in _str_text(st.body[0].value):
-            t = st.test
-            seg = ast.get_source_segment(text, t)
-            new_t = (f"({seg})" if isinstance(t, (ast.IfExp, ast.Lambda, ast.NamedExpr)) else seg) + f" or ({cond})"
-            s, e = st.lineno, t.end_lineno
-            blk = "\n".join(lines[s - 1:e])
-            o0 = sum(len(x) + 1 for x in lines[s - 1:t.lineno - 1]) + _ch(lines[t.lineno - 1], t.col_offset)
-            o1 = sum(len(x) + 1 for x in lines[s - 1:t.end_lineno - 1]) + _ch(lines[t.end_lineno - 1], t.end_col_offset)
-            return (_rep(lines, text, s, e, (blk[:o0] + new_t + blk[o1:]).split("\n")),
-                    f"{rel} の L{s} の if（同じ文を返す守り）の条件の後ろに `or (式)` で足す式")
+            return (_extend_if(lines, text, st, f" or ({cond})"),
+                    f"{rel} の L{st.lineno} の if（同じ文を返す守り）の条件の後ろに `or (式)` で足す式")
     sides = [st.lineno for st, _ in stmts if _side(st)]
     guards = [st for st, ch in stmts if _is_msg_guard(st) and not _in_orelse(ch) and (not sides or st.end_lineno < min(sides))]
     if guards:
@@ -533,8 +747,12 @@ def _test_draft(root, rel, name, idiom, patch, lit, hint, holes, bad):
     elif idiom in ("broken", "shape", "missing"):
         ys = [ast.get_source_segment(ttext, c.func.value) for st in setup for c in ast.walk(st)
               if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr == "write_text"]
-        if ys:
-            extra = [f"    {ys[-1]}.unlink()" if idiom == "missing" else f"    {ys[-1]}.write_text({_q(bad)}, encoding=\"utf-8\")"]
+        if ys and idiom == "missing":
+            extra = [f"    {ys[-1]}.unlink()"]
+        elif ys and idiom == "shape" and "json.dumps(" in ssrc:  # 見本が json.dumps で書くなら崩れた形も同じ書き方で
+            extra = [f"    {ys[-1]}.write_text(json.dumps({bad}), encoding=\"utf-8\")"]
+        elif ys:
+            extra = [f"    {ys[-1]}.write_text({_q(bad)}, encoding=\"utf-8\")"]
         else:
             extra, holes["setup"] = ["    " + HOLES["setup"]], None
     else:
@@ -686,7 +904,10 @@ def _draft(prompt, picked, root):
     fn = _defs(text).get(name)
     if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
         raise ValueError("的が関数ではない")
-    if any(isinstance(n, ast.Return) and isinstance(n.value, (ast.Dict, ast.List, ast.Set, ast.Tuple)) for n in ast.walk(fn)):
+    rets = [n.value for n in ast.walk(fn) if isinstance(n, ast.Return) and n.value is not None]
+    if (any(isinstance(v, (ast.Dict, ast.List, ast.Set, ast.Tuple)) for v in rets)
+            and not any(isinstance(v, (ast.JoinedStr, ast.BinOp)) or (isinstance(v, ast.Constant) and isinstance(v.value, str))
+                        for v in rets)):
         raise ValueError("文を返す関数ではない")
     say = m.group("say").strip()
     lit = say.split("{")[0].rstrip(" :：") or say
@@ -696,14 +917,16 @@ def _draft(prompt, picked, root):
     names |= {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
     msg = _msg_expr(say, names)
     stmts = list(_walk_stmts(fn.body))
-    kind = "list" if re.search(r"リスト|list|配列", sit) else "dict"
+    bad = "{" if idiom == "broken" else "[]"  # 試験で書く崩れた中身（形の型は道具が組んだ式に当たる物に替える）
     code, patch, where, holes = None, [], "", {}
     if idiom in _CATCH:
         code, patch = _wrap_try(idiom, stmts, lines, text, msg)
         if code is None:
             raise ValueError("書く・読む所が無いか、もう守りがある")
     elif idiom == "shape":
-        code = _shape_guard(fn, stmts, lines, text, msg, kind)
+        got = _shape_guard(fn, stmts, lines, text, msg, lit)
+        if got:
+            code, bad = got
     elif idiom == "missing":
         code = _missing_guard(fn, stmts, lines, text, msg)
     if code is None:
@@ -713,8 +936,7 @@ def _draft(prompt, picked, root):
     edits = [{"path": rel, "replacements": [code]}]
     test_name = sample = ""
     if re.search(r"試験|テスト|test", prompt, re.I):
-        t_edit, test_name, sample = _test_draft(root, rel, name, idiom, patch, lit, hint, holes,
-                                                "{" if idiom == "broken" else ("{}" if kind == "list" else "[]"))
+        t_edit, test_name, sample = _test_draft(root, rel, name, idiom, patch, lit, hint, holes, bad)
         edits.append(t_edit)
     _check_draft(root, edits, name)
     norm = re.sub(r"[\s、。,.・()（）「」]", "", sit)

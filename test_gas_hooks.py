@@ -155,15 +155,42 @@ TEST_MOD_IO = (
 )
 
 
-def _io_root(tmp_path):
+MOD_NEST = (
+    "import json\nfrom pathlib import Path\n\n\n"
+    "def add_hook(path: Path, cmd: str) -> str:\n"
+    '    """設定の hooks にコマンドを足す。"""\n'
+    "    data = {}\n"
+    "    if path.exists():\n"
+    '        data = json.loads(path.read_text(encoding="utf-8") or "{}")\n'
+    "        if not isinstance(data, dict):\n"
+    '            return f"形が違います: {path}"\n'
+    '    for e in ("Start", "Stop"):\n'
+    '        for g in data.get("hooks", {}).get(e, []):\n'
+    '            if cmd in [h.get("command") for h in g.get("hooks", [])]:\n'
+    '                return f"もうあります: {path}"\n'
+    '    data.setdefault("hooks", {}).setdefault("Start", []).append({"hooks": [{"command": cmd}]})\n'
+    '    path.write_text(json.dumps(data), encoding="utf-8")\n'
+    '    return f"足しました: {path}"\n'
+)
+TEST_MOD_NEST = (
+    "import json\n\nimport mod_io\n\n\n"
+    "def test_add_hook_adds(tmp_path):\n"
+    '    p = tmp_path / "c.json"\n'
+    '    p.write_text(json.dumps({"hooks": {"Stop": [{"hooks": []}]}}), encoding="utf-8")\n'
+    '    out = mod_io.add_hook(p, "x.py")\n'
+    '    assert "足しました" in out\n'
+)
+
+
+def _io_root(tmp_path, mod=MOD_IO, test=TEST_MOD_IO):
     root = tmp_path / "root"
     root.mkdir()
-    (root / "mod_io.py").write_text(MOD_IO, encoding="utf-8")
-    (root / "test_mod_io.py").write_text(TEST_MOD_IO, encoding="utf-8")
+    (root / "mod_io.py").write_text(mod, encoding="utf-8")
+    (root / "test_mod_io.py").write_text(test, encoding="utf-8")
     return root
 
 
-def _run_draft(root, monkeypatch, out, fill=None):
+def _run_draft(root, monkeypatch, out, fill=None, sample="test_save_conf_adds_key"):
     d = gas_hooks.take_draft(re.search(r'draft="(d[0-9a-f]+)"', out).group(1), fill, root=root)
     assert isinstance(d, dict), d
     for e in d["edits"]:
@@ -180,7 +207,7 @@ def _run_draft(root, monkeypatch, out, fill=None):
     importlib.invalidate_caches()
     try:
         tm = importlib.import_module("test_mod_io")
-        for name in ("test_save_conf_adds_key", d["test_name"]):
+        for name in (sample, d["test_name"]):
             work = root.parent / name
             work.mkdir()
             fn = getattr(tm, name)
@@ -204,6 +231,17 @@ def test_draft_full_kinds_pass_their_own_test(tmp_path, monkeypatch, sit, say, s
     assert out.startswith("[先撃ち]") and "### mod_io.py" not in out
     d = _run_draft(root, monkeypatch, out)
     assert d["test_name"] == f"test_save_conf_{slug}" and d["title"].startswith("mod_io save_conf: ")
+
+
+def test_draft_shape_builds_nested_guard_from_how_it_reads(tmp_path, monkeypatch):
+    root = _io_root(tmp_path, MOD_NEST, TEST_MOD_NEST)
+    ask = "mod_io.py の add_hook で、hooks の中身の形が違うときは「形が違います: {path}」と返す。試験も足す"
+    out = gas_hooks.build(ask, root=root)
+    assert out.startswith("[先撃ち]") and "⟪" not in out
+    _run_draft(root, monkeypatch, out, sample="test_add_hook_adds")
+    src = (root / "mod_io.py").read_text(encoding="utf-8")
+    assert 'for g in data.get("hooks", {}).get("Stop", [])' in src and src.count("isinstance(data, dict)") == 1
+    assert 'json.dumps({"hooks": {"Start": [{"hooks": ["x"]}]}})' in (root / "test_mod_io.py").read_text(encoding="utf-8")
 
 
 def test_draft_hole_fill_then_learned(tmp_path, monkeypatch):
