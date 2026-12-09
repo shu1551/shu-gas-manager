@@ -75,3 +75,13 @@ def test_install_remove_without_settings_writes_nothing(tmp_path):
     out = gas_hooks.install(p, remove=True)
     assert "登録はありませんでした" in out
     assert not p.parent.exists()
+
+
+def test_install_skips_wrong_shape(tmp_path):
+    p = tmp_path / "settings.json"
+    for text in ("[]", '{"hooks": []}'):
+        p.write_text(text, encoding="utf-8")
+        out = gas_hooks.install(p)
+        assert "settings.json の形が違うので書きませんでした" in out
+        assert p.read_text(encoding="utf-8") == text
+        assert not (tmp_path / "settings.json.bak").exists()
