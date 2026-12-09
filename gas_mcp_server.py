@@ -3987,6 +3987,17 @@ def _ruff_cmd():
 _RUFF_SELECT = "F,E7,E9,W291,W293,B"
 
 
+def _ruff_lines(text):
+    """Ruff と同じ区切り（CRLF・CR・LF だけ）で行に分ける（行の終わりは残す・2026-12-09）。
+
+    str.splitlines は改ページ（x0c）や U+2028 でも行を分けるので、Ruff の行番号とずれる。
+    """
+    parts = re.split(r"(?<=\n)|(?<=\r)(?!\n)", text)
+    if parts and parts[-1] == "":
+        parts.pop()
+    return parts
+
+
 def _ruff_fix_changed_lines(path, orig, cur):
     """直した行にだけ Ruff を当てる（2026-12-09）。
 
@@ -4001,7 +4012,8 @@ def _ruff_fix_changed_lines(path, orig, cur):
     cmd = _ruff_cmd()
     if not cmd or orig == cur:
         return cur, []
-    a, b = orig.splitlines(), cur.splitlines()
+    a = [ln.rstrip("\r\n") for ln in _ruff_lines(orig)]
+    b = [ln.rstrip("\r\n") for ln in _ruff_lines(cur)]
     changed = set()
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
         if tag != "equal":
@@ -4021,7 +4033,7 @@ def _ruff_fix_changed_lines(path, orig, cur):
         r0, r1 = d["location"]["row"], d["end_location"]["row"]
         return any(r in changed for r in range(r0, r1 + 1))
 
-    lines = cur.splitlines(keepends=True)
+    lines = _ruff_lines(cur)
     starts = [0]
     for ln in lines:
         starts.append(starts[-1] + len(ln))
@@ -4032,13 +4044,12 @@ def _ruff_fix_changed_lines(path, orig, cur):
             return len(cur)
         return starts[r] + loc["column"] - 1
 
+    # 指摘は本文中の位置で持ち、行番号は返す直前に直した後の本文で数え直す（2026-12-09）
     edits, fixed, left = [], [], []
     for d in diags:
         if not _hits(d):
             continue
         fx = d.get("fix") or {}
-        tag = f"L{d['location']['row']} {d['code']}"
-        # 未修正の指摘は本文中の位置で持ち、Ruff が直した後の行番号に付け替える（2026-12-09）
         here = (_off(d["location"]), d["code"], d["message"])
         if fx.get("applicability") == "safe" and fx.get("edits"):
             span = [(_off(e["location"]), _off(e["end_location"]), e["content"]) for e in fx["edits"]]
@@ -4046,7 +4057,7 @@ def _ruff_fix_changed_lines(path, orig, cur):
                 left.append(here)
                 continue
             edits.extend(span)
-            fixed.append(f"{tag} {fx.get('message') or d['message']}")
+            fixed.append((here[0], d["code"], fx.get("message") or d["message"], d["message"]))
         else:
             left.append(here)
     new = cur
@@ -4056,19 +4067,35 @@ def _ruff_fix_changed_lines(path, orig, cur):
         try:
             compile(new, str(path), "exec")
         except SyntaxError:
+            # 直すと構文が壊れるなら全部戻し、直すはずだった指摘は未修正として返す
+            left = sorted(left + [(o, code, msg) for o, code, _fm, msg in fixed], key=lambda x: x[0])
             new, fixed = cur, []
-    applied = edits if new != cur else []
+    applied = sorted(edits, key=lambda x: (x[0], x[1])) if new != cur else []
 
     def _row_after(off):
-        delta = sum(len(c) - (e - s) for s, e, c in applied if e <= off)
-        return new.count("\n", 0, off + delta) + 1
+        # 前にある直しの分だけ位置をずらし、直しの中に入る位置は直しの頭に寄せる（行の区切りは Ruff と同じ）
+        shift = 0
+        for s, e, c in applied:
+            if e <= off:
+                shift += len(c) - (e - s)
+                continue
+            if s < off:
+                off = s
+            break
+        p = off + shift
+        return new.count("\n", 0, p) + new.count("\r", 0, p) - new.count("\r\n", 0, p) + 1
 
-    left = [f"L{_row_after(o)} {code} {msg}" for o, code, msg in left]
+    def _fmt(items):
+        out = [f"L{_row_after(o)} {code} {msg}" for o, code, msg in items[:6]]
+        if len(items) > 6:
+            out.append(f"ほか {len(items) - 6} 件")
+        return " / ".join(out)
+
     notes = []
     if fixed:
-        notes.append("Ruff が直した: " + " / ".join(fixed[:6]))
+        notes.append("Ruff が直した: " + _fmt([(o, code, fm) for o, code, fm, _m in fixed]))
     if left:
-        notes.append("Ruff の指摘（直した行・未修正）: " + " / ".join(left[:6]))
+        notes.append("Ruff の指摘（直した行・未修正）: " + _fmt(left))
     return new, notes
 
 
@@ -4515,20 +4542,38 @@ def _time_now() -> float:
 _AI_TURN_IDLE_SEC = 90
 
 
-def _last_ask_ts():
-    """UserPromptSubmit フックが .py_turns.jsonl に残した、頼みを受けた時刻（無ければ None・2026-12-09）。"""
-    if "PYTEST_CURRENT_TEST" in os.environ:
-        return None
+def _ai_sid():
+    """この道具を起こした Claude Code の会話の印（先頭 8 文字・無ければ空）。フックも同じ環境変数を書く。"""
+    return (os.environ.get("CLAUDE_CODE_SESSION_ID") or "")[:8]
+
+
+def _last_ask_ts(path=None, mine=None):
+    """UserPromptSubmit フックが .py_turns.jsonl に残した、頼みを受けた時刻（無ければ None・2026-12-09）。
+
+    ほかの会話の印（sid が違う）は飛ばす。sid の無い古い形の印は、どの会話の物でも拾う。
+    """
+    if path is None:
+        if "PYTEST_CURRENT_TEST" in os.environ:
+            return None
+        path = Path(__file__).resolve().parent / ".py_turns.jsonl"
+    mine = _ai_sid() if mine is None else mine
     try:
-        with open(Path(__file__).resolve().parent / ".py_turns.jsonl", "rb") as f_a:
+        with open(path, "rb") as f_a:
             f_a.seek(0, 2)
-            f_a.seek(max(0, f_a.tell() - 4096))
+            f_a.seek(max(0, f_a.tell() - 16384))
             tail = f_a.read().decode("utf-8", "ignore").splitlines()
-        for ln in reversed(tail):
-            if '"kind": "ask"' in ln:
-                return float(json.loads(ln)["ts"])
-    except Exception:
-        pass
+    except OSError:
+        return None
+    for ln in reversed(tail):
+        if '"kind": "ask"' not in ln:
+            continue
+        try:
+            rec = json.loads(ln)
+            if rec.get("sid") and rec["sid"] != mine:
+                continue
+            return float(rec["ts"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
     return None
 
 
@@ -4539,8 +4584,9 @@ def _track_ai_turn(kind: str = "", reset: bool = False) -> str:
     st = globals().setdefault("_AI_TURN_STATE", {"start_ts": now, "last_ts": now, "inspect": 0, "fix": 0})
     # 90 秒空いたら次の頼みとみなして 0 に戻す（頼みの中の間は 35 秒ほど・頼みの間は 2 分前後。2026-12-09）
     # フックが頼みを受けた時刻を残していれば、そこから数える（頭の中で考えた分も入る・間が空いても数え直さない）
+    # 10 分より古い印は別の会話の物かもしれないので、まだ印を見ていないときだけ捨てる
     ask_ts = None if reset else _last_ask_ts()
-    if ask_ts and ask_ts != st.get("ask_ts") and 0 <= now - ask_ts < 600:
+    if ask_ts and ask_ts != st.get("ask_ts") and (st.get("ask_ts") or 0 <= now - ask_ts < 600):
         st.update(start_ts=ask_ts, last_ts=now, inspect=0, fix=0, ask_ts=ask_ts)
     elif reset or (not st.get("ask_ts") and now - st.get("last_ts", now) > _AI_TURN_IDLE_SEC):
         st["start_ts"] = now
@@ -4559,7 +4605,10 @@ def _track_ai_turn(kind: str = "", reset: bool = False) -> str:
             raise RuntimeError
         import json as _jt
         with open(Path(__file__).resolve().parent / ".py_turns.jsonl", "a", encoding="utf-8") as f_t:
-            f_t.write(_jt.dumps({"ts": round(now, 2), "kind": kind, "elapsed": elapsed}) + "\n")
+            rec_t = {"ts": round(now, 2), "kind": kind, "elapsed": elapsed}
+            if _ai_sid():
+                rec_t["sid"] = _ai_sid()  # 会話ごとに分けて測れるように
+            f_t.write(_jt.dumps(rec_t) + "\n")
     except Exception:
         pass
     warn = ""
@@ -5020,11 +5069,17 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
                     tree_c = _parse_py(p)
                     if tree_c is None:
                         continue
-                    hits_c = [i for i, ln in enumerate(lines_c, 1) if tok_pat.search(ln)]
-                    for node in _ast.walk(tree_c):
-                        if (isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)) and node.name != t_short_v
-                                and node.name not in via
-                                and any(node.lineno < n <= getattr(node, "end_lineno", node.lineno) for n in hits_c)):
+                    # コメント・文字列の中の名前は呼び出しではないので外す（呼び元の一覧と同じ見方）
+                    skip_v = _skip_literal_lines(p)
+                    hits_c = [i for i, ln in enumerate(lines_c, 1)
+                              if i not in skip_v and not ln.lstrip().startswith("#") and tok_pat.search(ln)]
+                    # 呼び元は一番外の関数（クラスの中ならメソッド）で数える。入れ子の小さな関数の名前は試験に出てこない
+                    outer = [n for n in tree_c.body if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef))]
+                    for cls in (n for n in tree_c.body if isinstance(n, _ast.ClassDef)):
+                        outer.extend(n for n in cls.body if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef)))
+                    for node in sorted(outer, key=lambda n: n.lineno):
+                        e_v = getattr(node, "end_lineno", node.lineno)
+                        if node.name != t_short_v and node.name not in via and any(node.lineno <= n <= e_v for n in hits_c):
                             via.append(node.name)
                 seen_t = set()
                 for cname in via[:8]:

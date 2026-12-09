@@ -19,32 +19,41 @@ def _setup(tmp_path):
 
 
 def test_py_inspect_lists_tests_via_caller_when_no_direct_test(tmp_path):
-    """直の試験が無い関数は、呼び元を試す試験を関連テストに出す（2026-12-09）。"""
-    (tmp_path / "mod.py").write_text("def inner():\n    return 1\n\n\ndef outer():\n    return inner()\n", encoding="utf-8")
-    (tmp_path / "test_mod.py").write_text("import mod\n\n\ndef test_outer():\n    assert mod.outer() == 1\n", encoding="utf-8")
+    """直の試験が無い関数は、呼び元を試す試験を関連テストに出す（2026-12-09）。
+
+    呼び元は一番外の関数で数え、コメントの中の名前は呼び出しに数えない。
+    """
+    (tmp_path / "mod.py").write_text(
+        "def inner():\n    return 1\n\n\n"
+        "def outer():\n    def helper():\n        return inner()\n    return helper()\n\n\n"
+        "def noted():\n    # inner は呼ばない\n    return 2\n", encoding="utf-8")
+    (tmp_path / "test_mod.py").write_text(
+        "import mod\n\n\ndef test_outer():\n    assert mod.outer() == 1\n\n\n"
+        "def test_noted():\n    assert mod.noted() == 2\n\n\n"
+        "def test_other():\n    helper = 3\n    assert helper == 3\n", encoding="utf-8")
     out = srv._py_inspect_core(targets=["inner"], root=tmp_path)
     assert "関連テスト（1 件）" in out, out
     assert "test_mod.py" in out and "outer 経由" in out and "test_outer" in out, out
+    assert "test_noted" not in out and "test_other" not in out, out
 
 
 def test_ai_turn_elapsed_restarts_after_idle_gap(monkeypatch):
     """呼び出しの間が 90 秒空いたら、経過と回数は次の頼みとして 0 から数える（2026-12-09）。"""
     t = [1000.0]
     monkeypatch.setattr("time.time", lambda: t[0])
-    srv._track_ai_turn(reset=True)
+    monkeypatch.setattr(srv, "_AI_TURN_STATE", {"start_ts": t[0], "last_ts": t[0], "inspect": 0, "fix": 0}, raising=False)
     srv._track_ai_turn("inspect")
     t[0] = 1035.0
     assert "経過 35s | inspect:1 / fix:1" in srv._track_ai_turn("fix")
     t[0] = 1035.0 + 121
     assert "経過 0s | inspect:1 / fix:0" in srv._track_ai_turn("inspect")
-    srv._track_ai_turn(reset=True)
 
 
 def test_ai_turn_counts_from_ask_mark(monkeypatch):
     """フックの「頼みを受けた」印があればそこから数え、90 秒考えても数え直さない（2026-12-09）。"""
     t = [2000.0]
     monkeypatch.setattr("time.time", lambda: t[0])
-    srv._track_ai_turn(reset=True)
+    monkeypatch.setattr(srv, "_AI_TURN_STATE", {"start_ts": t[0], "last_ts": t[0], "inspect": 0, "fix": 0}, raising=False)
     monkeypatch.setattr(srv, "_last_ask_ts", lambda: 1990.0)
     assert "経過 10s | inspect:1 / fix:0" in srv._track_ai_turn("inspect")
     t[0] = 2150.0
@@ -52,8 +61,33 @@ def test_ai_turn_counts_from_ask_mark(monkeypatch):
     monkeypatch.setattr(srv, "_last_ask_ts", lambda: 2200.0)
     t[0] = 2205.0
     assert "経過 5s | inspect:1 / fix:0" in srv._track_ai_turn("inspect")
-    srv._track_ai_turn(reset=True)
-    srv._AI_TURN_STATE.pop("ask_ts", None)
+    # 印を一度見た後なら、初めの呼び出しが頼みから 10 分を過ぎても印から数える
+    monkeypatch.setattr(srv, "_last_ask_ts", lambda: 2300.0)
+    t[0] = 3000.0
+    assert "経過 700s | inspect:1 / fix:0" in srv._track_ai_turn("inspect")
+
+
+def test_last_ask_ts_skips_other_sessions(tmp_path):
+    """頼みの印は同じ会話の物だけ拾う。sid の無い古い形の印はどの会話でも拾う（2026-12-09）。"""
+    p = tmp_path / ".py_turns.jsonl"
+    p.write_text('{"ts": 1.0, "kind": "ask"}\n{"ts": 2.0, "kind": "ask", "sid": "aaaa"}\n'
+                 '{"ts": 3.0, "kind": "ask", "sid": "bbbb"}\n{"ts": 4.0, "kind": "fix", "elapsed": 1}\n', encoding="utf-8")
+    assert srv._last_ask_ts(p, "aaaa") == 2.0
+    assert srv._last_ask_ts(p, "bbbb") == 3.0
+    assert srv._last_ask_ts(p, "") == 1.0
+    assert srv._last_ask_ts(tmp_path / "none.jsonl", "aaaa") is None
+
+
+def test_ruff_rows_split_lines_like_ruff(tmp_path):
+    """改ページの字（x0c）がある本文でも Ruff と同じ行で数え、直した指摘も直した後の行番号で返す（2026-12-09）。"""
+    import pytest
+    if not srv._ruff_cmd():
+        pytest.skip("ruff なし")
+    cur = "a = 1\n\x0cb = 2\nimport os\nprint(y)\n"
+    new, notes = srv._ruff_fix_changed_lines(tmp_path / "m.py", "x = 1\n", cur)
+    assert new == "a = 1\n\x0cb = 2\nprint(y)\n", repr(new)
+    assert any(n.startswith("Ruff が直した: L3 F401") for n in notes), notes
+    assert any("未修正" in n and "L3 F821" in n for n in notes), notes
 
 
 def test_ruff_left_rows_follow_lines_after_ruff_fix(tmp_path):
