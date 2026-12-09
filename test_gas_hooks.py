@@ -84,6 +84,16 @@ def test_install_remove_without_settings_writes_nothing(tmp_path):
     assert not p.parent.exists()
 
 
+def test_install_already_registered_writes_nothing(tmp_path):
+    p = tmp_path / "settings.json"
+    gas_hooks.install(p)
+    before = p.read_text(encoding="utf-8")
+    out = gas_hooks.install(p)
+    assert "もう登録されています" in out
+    assert p.read_text(encoding="utf-8") == before
+    assert not (tmp_path / "settings.json.bak").exists()
+
+
 def test_install_remove_without_our_hooks_writes_nothing(tmp_path):
     p = tmp_path / "settings.json"
     text = json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "other"}]}]}})

@@ -203,6 +203,7 @@ def _settings_path() -> Path:
 
 def install(path: Path = None, remove: bool = False) -> str:
     path = path or _settings_path()
+    base = f'"{sys.executable}" "{Path(__file__).resolve()}"'
     data = {}
     if path.exists():
         try:
@@ -216,11 +217,15 @@ def install(path: Path = None, remove: bool = False) -> str:
                               for g in data.get("hooks", {}).get(e, [])
                               for h in g.get("hooks", [])):
             return f"登録はありませんでした: {path}"
+        if not remove and all(
+                [h.get("command") for g in data.get("hooks", {}).get(e, []) for h in g.get("hooks", [])
+                 if MARK in str(h.get("command", ""))] == [base + arg]
+                for e, arg in (("UserPromptSubmit", ""), ("Stop", " done"))):
+            return f"もう登録されています: {path}"
         (path.with_name(path.name + ".bak")).write_text(path.read_text(encoding="utf-8-sig"), encoding="utf-8")
     elif remove:
         return f"登録はありませんでした: {path}"
     hooks = data.setdefault("hooks", {})
-    base = f'"{sys.executable}" "{Path(__file__).resolve()}"'
     for event, arg in (("UserPromptSubmit", ""), ("Stop", " done")):
         lst = [g for g in hooks.get(event, [])
                if not any(MARK in str(h.get("command", "")) for h in g.get("hooks", []))]
