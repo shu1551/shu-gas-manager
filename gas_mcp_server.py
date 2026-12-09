@@ -3935,6 +3935,106 @@ def _apply_line_edits_to_text(cur_text: str, maj_nl: str, item_list: list,
         joined += maj_nl
     return joined, []
 
+def _ruff_cmd():
+    """Ruff の呼び出し方（無ければ None）。見つけた結果は覚えておく（2026-12-09）。"""
+    cache = globals().get("_RUFF_CMD_CACHE")
+    if cache is not None:
+        return cache or None
+    import shutil as _sh
+    import importlib.util as _ilu_r
+    cmd = []
+    exe = _sh.which("ruff")
+    if exe:
+        cmd = [exe]
+    elif _ilu_r.find_spec("ruff") is not None:
+        try:
+            from ruff.__main__ import find_ruff_bin as _frb
+            cmd = [str(_frb())]
+        except Exception:
+            cmd = [sys.executable, "-m", "ruff"]
+    globals()["_RUFF_CMD_CACHE"] = cmd
+    return cmd or None
+
+
+_RUFF_SELECT = "F,E7,E9,W291,W293,B"
+
+
+def _ruff_fix_changed_lines(path, orig, cur):
+    """直した行にだけ Ruff を当てる（2026-12-09）。
+
+    安全な直し（fix の applicability が safe）は直した行に掛かるものだけ当て、
+    直せない指摘は直した行のものだけ一言で返す。前からある指摘・設定ファイルには左右されない
+    （--isolated で選ぶ規則を固定）。Ruff が無ければ黙って何もしない。
+    戻り値: (直した後の本文, 返事に載せる行のリスト)
+    """
+    import difflib
+    import json as _json
+    import subprocess as _sp
+    cmd = _ruff_cmd()
+    if not cmd or orig == cur:
+        return cur, []
+    a, b = orig.splitlines(), cur.splitlines()
+    changed = set()
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag != "equal":
+            changed.update(range(j1 + 1, j2 + 1))
+    if not changed:
+        return cur, []
+    try:
+        cp = _sp.run(cmd + ["check", "--isolated", "--no-cache", "--select", _RUFF_SELECT, "--output-format", "json",
+                            "--exit-zero", "--stdin-filename", str(path), "-"],
+                     input=cur.encode("utf-8"), capture_output=True, timeout=15,
+                     creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
+        diags = _json.loads(cp.stdout.decode("utf-8") or "[]")
+    except Exception:
+        return cur, []
+
+    def _hits(d):
+        r0, r1 = d["location"]["row"], d["end_location"]["row"]
+        return any(r in changed for r in range(r0, r1 + 1))
+
+    lines = cur.splitlines(keepends=True)
+    starts = [0]
+    for ln in lines:
+        starts.append(starts[-1] + len(ln))
+
+    def _off(loc):
+        r = loc["row"] - 1
+        if r >= len(lines):
+            return len(cur)
+        return starts[r] + loc["column"] - 1
+
+    edits, fixed, left = [], [], []
+    for d in diags:
+        if not _hits(d):
+            continue
+        fx = d.get("fix") or {}
+        tag = f"L{d['location']['row']} {d['code']}"
+        if fx.get("applicability") == "safe" and fx.get("edits"):
+            span = [(_off(e["location"]), _off(e["end_location"]), e["content"]) for e in fx["edits"]]
+            if any(not (e1 <= s2 or e2 <= s1) for s1, e1, _c in span for s2, e2, _d in edits):
+                left.append(f"{tag} {d['message']}")
+                continue
+            edits.extend(span)
+            fixed.append(f"{tag} {fx.get('message') or d['message']}")
+        else:
+            left.append(f"{tag} {d['message']}")
+    new = cur
+    for s, e, c in sorted(edits, key=lambda x: x[0], reverse=True):
+        new = new[:s] + c + new[e:]
+    if new != cur:
+        try:
+            compile(new, str(path), "exec")
+        except SyntaxError:
+            new, fixed = cur, []
+    notes = []
+    if fixed:
+        notes.append("Ruff が直した: " + " / ".join(fixed[:6]))
+    if left:
+        notes.append("Ruff の指摘（直した行・未修正）: " + " / ".join(left[:6]))
+    return new, notes
+
+
 def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_tests=None,
                  line_edits=None, force_large=False):
     """直す・構文の確かめ・読み直し・当たる試験までを 1 回で回す（2026-12-04）。
@@ -4168,6 +4268,12 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
     if errs:
         return "[NG] 1 文字も書いていません\n" + "\n".join(f"- {x}" for x in errs)
 
+    ruff_notes = []
+    for p, st in plan.items():
+        if p.suffix == ".py":
+            st["cur"], r_notes = _ruff_fix_changed_lines(p, st["orig"], st["cur"])
+            ruff_notes.extend(r_notes)
+
     overrides_map = {p: st["cur"] for p, st in plan.items()}
     ui_js_checked = False
     for p, st in plan.items():
@@ -4280,6 +4386,7 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
     out = [f"[OK] 直しました（{len(plan)} ファイル・{total_ops} か所）"] + report
     if le_notes:
         out.append("注: " + " / ".join(le_notes[:6]))
+    out.extend(ruff_notes)
     rel_paths = [str(p.relative_to(root)).replace("\\", "/") for p in plan]
     sync_msg = _sync_combo_if_needed(rel_paths)
     if sync_msg:
