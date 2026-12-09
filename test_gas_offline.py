@@ -1194,7 +1194,9 @@ def test_check_setup_wizard(tmp_path):
         assert "セットアップ完了" in res_ready["message"]
 
     # 3. MCP setup_check および gas("setup") の呼び出し確認
-    with patch.object(GasClient, "check_setup", return_value=res_ready):
+    # reload_tools の試験の後は道具が新しい GasClient を使うので、そちらも差し替える（順番で落ちていた・2026-12-09）
+    with patch.object(GasClient, "check_setup", return_value=res_ready), \
+         patch.object(gas_mcp_server.GasClient, "check_setup", return_value=res_ready):
         mcp_msg = gas_mcp_server.setup_check(open_browser=False)
         assert "[READY]" in mcp_msg
         assert "セットアップ完了" in mcp_msg
