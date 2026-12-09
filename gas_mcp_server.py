@@ -4986,7 +4986,7 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
                 # 直の試験が無いときは、呼び元の関数を試している試験を出す（2026-12-09）
                 t_short_v = target.split(".")[-1]
                 via = []
-                for rel, p in src_files:
+                for _rel_v, p in src_files:
                     if p.suffix.lower() != ".py":
                         continue
                     txt_c, lines_c = _read_lines(p)
