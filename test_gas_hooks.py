@@ -236,3 +236,15 @@ def test_after_draft_undoes_failed_tests_and_learns_fill(tmp_path):
     assert called == [1] and "合いません" in res
     gas_hooks.after_draft(d, "[OK] 試験", root=tmp_path)
     assert json.loads((tmp_path / ".py_kata.json").read_text(encoding="utf-8"))["k"]["fill"] == {"cond": "x"}
+
+
+def test_install_cannot_read(tmp_path, monkeypatch):
+    p = tmp_path / "settings.json"
+    other = {"hooks": [{"type": "command", "command": "other.py"}]}
+    p.write_text(json.dumps({"hooks": {"UserPromptSubmit": [other]}, "x": 1}), encoding="utf-8")
+
+    def _boom(*a, **k):
+        raise OSError("読めない")
+    monkeypatch.setattr("pathlib.Path.read_text", _boom)
+    out = gas_hooks.install(p)
+    assert "settings.json が読めないので書きませんでした" in out

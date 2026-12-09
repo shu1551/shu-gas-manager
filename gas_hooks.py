@@ -815,7 +815,10 @@ def install(path: Path = None, remove: bool = False) -> str:
     base = f'"{sys.executable}" "{Path(__file__).resolve()}"'
     data, raw = {}, None
     if path.exists():
-        raw = path.read_text(encoding="utf-8-sig")
+        try:
+            raw = path.read_text(encoding="utf-8-sig")
+        except OSError:
+            return f"settings.json が読めないので書きませんでした: {path}"
         try:
             data = json.loads(raw or "{}")
         except json.JSONDecodeError:
