@@ -202,6 +202,8 @@ def install(path: Path = None, remove: bool = False) -> str:
         except json.JSONDecodeError:
             return f"settings.json が読めないので書きませんでした: {path}"
         (path.with_name(path.name + ".bak")).write_text(path.read_text(encoding="utf-8-sig"), encoding="utf-8")
+    elif remove:
+        return f"登録はありませんでした: {path}"
     hooks = data.setdefault("hooks", {})
     base = f'"{sys.executable}" "{Path(__file__).resolve()}"'
     for event, arg in (("UserPromptSubmit", ""), ("Stop", " done")):

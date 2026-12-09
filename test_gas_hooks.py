@@ -68,3 +68,10 @@ def test_install_skips_broken_json(tmp_path):
     out = gas_hooks.install(p)
     assert "settings.json が読めないので書きませんでした" in out
     assert p.read_text(encoding="utf-8") == "{broken"
+
+
+def test_install_remove_without_settings_writes_nothing(tmp_path):
+    p = tmp_path / "sub" / "settings.json"
+    out = gas_hooks.install(p, remove=True)
+    assert "登録はありませんでした" in out
+    assert not p.parent.exists()
