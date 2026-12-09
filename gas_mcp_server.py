@@ -3265,7 +3265,8 @@ def _gas_dispatch(command: str) -> str:
         # 2) 直前の全テスト合格スタンプと差分指紋が一致すれば重複テストを安全スキップ、
         #    1文字でも変更があれば必ず差分テスト（または --full で全テスト）を実行してから commit/push
         full_mode = "--full" in parts
-        msg_parts = [p for p in parts[1:] if p not in ("--full", "--fast")]
+        bg_mode = "--bg" in parts
+        msg_parts = [p for p in parts[1:] if p not in ("--full", "--fast", "--bg")]
         commit_msg = " ".join(msg_parts).strip()
         if not commit_msg:
             return "コミットメッセージを指定してください: gas('publish \"変更内容\" [--full]')"
@@ -3296,11 +3297,38 @@ def _gas_dispatch(command: str) -> str:
         m_cm = re.search(r"\[([^\s\]]+)\s+([0-9a-f]{7,})\]", cm_p.stdout or "")
         branch = m_cm.group(1) if m_cm else "main"
         sha = m_cm.group(2) if m_cm else ""
+        # 前回の裏の push の結末を確かめる（走っていれば最大 60 秒待つ・失敗なら今回の push でまとめて送る）（2026-12-09）
+        bg_f = Path(tempfile.gettempdir()) / "gas_manager_push_bg.json"
+        bg_note = ""
+        if bg_f.is_file():
+            try:
+                info_bg = {}
+                for _ in range(120):
+                    info_bg = json.loads(bg_f.read_text(encoding="utf-8"))
+                    if info_bg.get("rc") is not None or time.time() - bg_f.stat().st_mtime > 300:
+                        break
+                    time.sleep(0.5)
+                if info_bg.get("rc") not in (0, None):
+                    bg_note = (f"[注] 前回の裏の push は失敗していた（{info_bg.get('sha', '')}・"
+                               f"{str(info_bg.get('err', ''))[:200]}）。今回の push でまとめて送ります。")
+            except Exception:
+                pass
+        if bg_mode:
+            bg_code = ("import json,subprocess,sys;r,b,f,s=sys.argv[1:5];"
+                       "p=subprocess.run(['git','-C',r,'push','origin',b],capture_output=True,text=True,encoding='utf-8',errors='replace');"
+                       "open(f,'w',encoding='utf-8').write(json.dumps({'sha':s,'rc':p.returncode,'err':(p.stderr or '')[-400:] if p.returncode else ''}))")
+            bg_f.write_text(json.dumps({"sha": sha, "rc": None}), encoding="utf-8")
+            kw_bg = {"creationflags": 0x08000000 | 0x00000200} if os.name == "nt" else {"start_new_session": True}
+            subprocess.Popen([sys.executable, "-c", bg_code, str(root_dir), branch, str(bg_f), sha],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw_bg)
+            sec = time.perf_counter() - t_pub0
+            return "\n".join(x for x in (bg_note, chk, syn, test_res,
+                                         f"[OK] commit 済み ({sec:.2f} 秒): {branch} @ {sha}（{len(changed_files)} ファイル）・push は裏で送っています（失敗は次の publish で知らせる）") if x)
         ps_p = _git_run(["push", "origin", branch])
         if ps_p.returncode != 0:
             return f"[NG] git push 失敗: {(ps_p.stderr or ps_p.stdout).strip()}"
         sec = time.perf_counter() - t_pub0
-        out_lines = [chk, syn, test_res, f"[OK] push 完了 ({sec:.2f} 秒): {branch} @ {sha} ({len(changed_files)} ファイル)"]
+        out_lines = [x for x in (bg_note, chk, syn, test_res, f"[OK] push 完了 ({sec:.2f} 秒): {branch} @ {sha} ({len(changed_files)} ファイル)") if x]
         return "\n".join(out_lines)
 
     if sub in ("ws-check", "ws_check"):
@@ -4993,7 +5021,7 @@ def _py_fix_then_publish(res: str, publish: str) -> str:
         return res
     if "[NG]" in res:
         return res + "\n[push せず] 直しか試験が通っていないので止めました。"
-    return res + "\n" + _gas_dispatch(f"publish --full {msg}")
+    return res + "\n" + _gas_dispatch(f"publish --full --bg {msg}")
 
 
 @mcp.tool(**_ALWAYS_LOAD)
