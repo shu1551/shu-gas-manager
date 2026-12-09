@@ -5305,7 +5305,11 @@ def py_fix(edits: list | str = "", test: str = "", undo: bool = False,
                        root=Path(__file__).resolve().parent,
                        reload_fn=reload_tools, run_tests=_py_fix_run_tests,
                        line_edits=line_edits, force_large=force_large)
-    return res if undo else _py_fix_then_publish(res, publish)
+    if undo:
+        if "[NG]" in res:
+            return res
+        return res + "\n[報告の1行] 直前の直しを戻しました（push はしていません）。"
+    return _py_fix_then_publish(res, publish)
 
 
 _PYTEST_STANDBY_SCRIPT = (
