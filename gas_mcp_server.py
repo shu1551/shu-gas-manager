@@ -3272,6 +3272,15 @@ def _gas_dispatch(command: str) -> str:
         commit_msg = " ".join(msg_parts).strip()
         if not commit_msg:
             return "コミットメッセージを指定してください: gas('publish \"変更内容\" [--full]')"
+        # 公開物に足した新しいファイル（まだ git が追っていない物）も載せる（2026-12-10・add -u だけでは漏れた）
+        try:
+            import publish_check as _pc_mod
+            _pub_set = set(_pc_mod.PUBLIC_FILES)
+        except Exception:
+            _pub_set = set()
+        _new_p = _git_run(["ls-files", "--others", "--exclude-standard", "-z"])
+        new_public = [f for f in (_new_p.stdout or "").split("\0") if f and f in _pub_set] if _new_p.returncode == 0 else []
+        changed_files = list(changed_files) + [f for f in new_public if f not in changed_files]
         if not changed_files:
             return "コミット対象の追跡ファイルに変更はありません。"
         chk = _run_inproc_publish_check()
@@ -3293,6 +3302,8 @@ def _gas_dispatch(command: str) -> str:
             if not t_files:
                 _save_test_stamp("full")
         add_p = _git_run(["add", "-u"])
+        if add_p.returncode == 0 and new_public:
+            add_p = _git_run(["add", "--"] + new_public)
         if add_p.returncode != 0:
             return f"[NG] git add 失敗: {(add_p.stderr or add_p.stdout).strip()}"
         cm_p = _git_run(["commit", "-m", commit_msg])
