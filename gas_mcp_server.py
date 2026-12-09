@@ -5239,7 +5239,11 @@ def _py_fix_then_publish(res: str, publish: str) -> str:
     """直しと当たる試験が通ったときだけ、同じ呼び出しの中で commit→push まで進める。全部の試験は push の後に裏で（2026-12-09）。"""
     msg = (publish or "").replace('"', "").replace("'", "").strip()
     if not msg:
-        return res
+        if "[NG]" in res:
+            return res
+        t = re.search(r"経過 (\d+)s", res)
+        took = f"・頼みから {t.group(1)} 秒" if t else ""
+        return res + f"\n[報告の1行] 直しました（push はしていません）{took}。"
     if "[NG]" in res:
         return res + "\n[push せず] 直しか試験が通っていないので止めました。"
     out = _gas_dispatch(f"publish --bg --bg-full {msg}")
