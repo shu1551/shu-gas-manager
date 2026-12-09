@@ -84,6 +84,18 @@ def test_install_remove_without_settings_writes_nothing(tmp_path):
     assert not p.parent.exists()
 
 
+def test_install_readonly_settings_says_cannot_write(tmp_path):
+    p = tmp_path / "settings.json"
+    p.write_text('{"model": "x"}', encoding="utf-8")
+    p.chmod(0o444)
+    try:
+        out = gas_hooks.install(p)
+    finally:
+        p.chmod(0o644)
+    assert "settings.json に書けませんでした" in out
+    assert json.loads(p.read_text(encoding="utf-8")) == {"model": "x"}
+
+
 def test_install_already_registered_writes_nothing(tmp_path):
     p = tmp_path / "settings.json"
     gas_hooks.install(p)

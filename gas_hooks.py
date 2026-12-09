@@ -204,10 +204,11 @@ def _settings_path() -> Path:
 def install(path: Path = None, remove: bool = False) -> str:
     path = path or _settings_path()
     base = f'"{sys.executable}" "{Path(__file__).resolve()}"'
-    data = {}
+    data, raw = {}, None
     if path.exists():
+        raw = path.read_text(encoding="utf-8-sig")
         try:
-            data = json.loads(path.read_text(encoding="utf-8-sig") or "{}")
+            data = json.loads(raw or "{}")
         except json.JSONDecodeError:
             return f"settings.json が読めないので書きませんでした: {path}"
         if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
@@ -222,7 +223,6 @@ def install(path: Path = None, remove: bool = False) -> str:
                  if MARK in str(h.get("command", ""))] == [base + arg]
                 for e, arg in (("UserPromptSubmit", ""), ("Stop", " done"))):
             return f"もう登録されています: {path}"
-        (path.with_name(path.name + ".bak")).write_text(path.read_text(encoding="utf-8-sig"), encoding="utf-8")
     elif remove:
         return f"登録はありませんでした: {path}"
     hooks = data.setdefault("hooks", {})
@@ -235,8 +235,13 @@ def install(path: Path = None, remove: bool = False) -> str:
             hooks[event] = lst
         else:
             hooks.pop(event, None)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    try:
+        if raw is not None:
+            path.with_name(path.name + ".bak").write_text(raw, encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        return f"settings.json に書けませんでした: {path}"
     return f"{'外しました' if remove else '登録しました'}: {path}（次の会話から効きます）"
 
 
