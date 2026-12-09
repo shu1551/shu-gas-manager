@@ -13,6 +13,14 @@ def test_build_inserts_def_and_tests(tmp_path):
     assert gas_hooks.build("表を整えて", root=tmp_path) == ""
 
 
+def test_build_cuts_long_def_instead_of_dropping(tmp_path):
+    body = "".join(f"    x{i} = '{'a' * 70}'\n" for i in range(55))
+    (tmp_path / "big.py").write_text("def long_func_here():\n" + body, encoding="utf-8")
+    out = gas_hooks.build("long_func_here を直して", root=tmp_path)
+    assert "### big.py:L1-L56 (long_func_here)" in out and "続きは big.py:L" in out
+    assert "省略" not in out and len(out) <= gas_hooks.LIMIT
+
+
 def test_mark_writes_sid(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "abcdef1234")
     log = tmp_path / "t.jsonl"

@@ -119,8 +119,20 @@ def build(prompt: str, root: Path = ROOT) -> str:
     for rel, lines, node, cap in picked:
         block = _render(rel, lines, node, cap) + "\n"
         if len(out) + len(block) > LIMIT:
-            skipped.append(node.name)
-            continue
+            # 丸ごと落とさず、上限に収まる所まで切って入れる（頭の行と続きの番地があれば読む往復が減る・2026-12-10）
+            room = LIMIT - len(out) - 80
+            if room < 400:
+                skipped.append(node.name)
+                continue
+            kept, used = [], 0
+            for ln in block.splitlines():
+                if used + len(ln) + 1 > room:
+                    break
+                kept.append(ln)
+                used += len(ln) + 1
+            m = re.match(r"L(\d+):", kept[-1]) if kept else None
+            nxt = int(m.group(1)) + 1 if m else node.lineno
+            block = "\n".join(kept) + f"\n... (続きは {rel}:L{nxt}-L{getattr(node, 'end_lineno', node.lineno)})\n"
         out += block
     if skipped:
         out += f"... (上限 {LIMIT} 字のため省略: {'・'.join(skipped)}。要るなら py_inspect で読む)\n"
