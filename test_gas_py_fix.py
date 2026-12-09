@@ -61,20 +61,26 @@ def test_ai_turn_counts_from_ask_mark(monkeypatch):
     monkeypatch.setattr(srv, "_last_ask_ts", lambda: 2200.0)
     t[0] = 2205.0
     assert "経過 5s | inspect:1 / fix:0" in srv._track_ai_turn("inspect")
-    # 印を一度見た後なら、初めの呼び出しが頼みから 10 分を過ぎても印から数える
+    # 初めの呼び出しが頼みから 10 分を過ぎても、拾えた印から数える
     monkeypatch.setattr(srv, "_last_ask_ts", lambda: 2300.0)
     t[0] = 3000.0
     assert "経過 700s | inspect:1 / fix:0" in srv._track_ai_turn("inspect")
 
 
-def test_last_ask_ts_skips_other_sessions(tmp_path):
-    """頼みの印は同じ会話の物だけ拾う。sid の無い古い形の印はどの会話でも拾う（2026-12-09）。"""
-    p = tmp_path / ".py_turns.jsonl"
-    p.write_text('{"ts": 1.0, "kind": "ask"}\n{"ts": 2.0, "kind": "ask", "sid": "aaaa"}\n'
-                 '{"ts": 3.0, "kind": "ask", "sid": "bbbb"}\n{"ts": 4.0, "kind": "fix", "elapsed": 1}\n', encoding="utf-8")
-    assert srv._last_ask_ts(p, "aaaa") == 2.0
-    assert srv._last_ask_ts(p, "bbbb") == 3.0
-    assert srv._last_ask_ts(p, "") == 1.0
+def test_last_ask_ts_skips_other_sessions(tmp_path, monkeypatch):
+    """頼みの印は同じ会話の物だけを古くても拾う。sid の無い古い形の印は 10 分以内の物だけ（2026-12-09）。"""
+    monkeypatch.setattr("time.time", lambda: 10000.0)
+    p = tmp_path / "a.jsonl"
+    p.write_text('{"ts": 8500.0, "kind": "ask", "sid": "aaaa"}\n{"ts": 9990.0, "kind": "ask", "sid": "bbbb"}\n'
+                 '{"ts": 9995.0, "kind": "fix", "elapsed": 5}\n', encoding="utf-8")
+    assert srv._last_ask_ts(p, "aaaa") == 8500.0
+    assert srv._last_ask_ts(p, "bbbb") == 9990.0
+    assert srv._last_ask_ts(p, "") is None
+    q = tmp_path / "b.jsonl"
+    q.write_text('{"ts": 8000.0, "kind": "ask"}\n', encoding="utf-8")
+    assert srv._last_ask_ts(q, "aaaa") is None
+    q.write_text('{"ts": 9970.0, "kind": "ask"}\n', encoding="utf-8")
+    assert srv._last_ask_ts(q, "aaaa") == 9970.0
     assert srv._last_ask_ts(tmp_path / "none.jsonl", "aaaa") is None
 
 

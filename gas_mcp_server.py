@@ -4550,7 +4550,8 @@ def _ai_sid():
 def _last_ask_ts(path=None, mine=None):
     """UserPromptSubmit フックが .py_turns.jsonl に残した、頼みを受けた時刻（無ければ None・2026-12-09）。
 
-    ほかの会話の印（sid が違う）は飛ばす。sid の無い古い形の印は、どの会話の物でも拾う。
+    ほかの会話の印（sid が違う）は飛ばす。同じ会話の印は古くても拾う（読むだけで 10 分を超える頼みもある）。
+    sid の無い古い形の印は、別の会話の物かもしれないので 10 分以内の物だけ拾う。
     """
     if path is None:
         if "PYTEST_CURRENT_TEST" in os.environ:
@@ -4564,14 +4565,20 @@ def _last_ask_ts(path=None, mine=None):
             tail = f_a.read().decode("utf-8", "ignore").splitlines()
     except OSError:
         return None
+    import time as _t
+    now = _t.time()
     for ln in reversed(tail):
         if '"kind": "ask"' not in ln:
             continue
         try:
             rec = json.loads(ln)
-            if rec.get("sid") and rec["sid"] != mine:
-                continue
-            return float(rec["ts"])
+            ts = float(rec["ts"])
+            if rec.get("sid"):
+                if rec["sid"] != mine:
+                    continue
+            elif not 0 <= now - ts < 600:
+                return None
+            return ts
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
     return None
@@ -4584,9 +4591,8 @@ def _track_ai_turn(kind: str = "", reset: bool = False) -> str:
     st = globals().setdefault("_AI_TURN_STATE", {"start_ts": now, "last_ts": now, "inspect": 0, "fix": 0})
     # 90 秒空いたら次の頼みとみなして 0 に戻す（頼みの中の間は 35 秒ほど・頼みの間は 2 分前後。2026-12-09）
     # フックが頼みを受けた時刻を残していれば、そこから数える（頭の中で考えた分も入る・間が空いても数え直さない）
-    # 10 分より古い印は別の会話の物かもしれないので、まだ印を見ていないときだけ捨てる
     ask_ts = None if reset else _last_ask_ts()
-    if ask_ts and ask_ts != st.get("ask_ts") and (st.get("ask_ts") or 0 <= now - ask_ts < 600):
+    if ask_ts and ask_ts != st.get("ask_ts"):
         st.update(start_ts=ask_ts, last_ts=now, inspect=0, fix=0, ask_ts=ask_ts)
     elif reset or (not st.get("ask_ts") and now - st.get("last_ts", now) > _AI_TURN_IDLE_SEC):
         st["start_ts"] = now
