@@ -4515,13 +4515,34 @@ def _time_now() -> float:
 _AI_TURN_IDLE_SEC = 90
 
 
+def _last_ask_ts():
+    """UserPromptSubmit フックが .py_turns.jsonl に残した、頼みを受けた時刻（無ければ None・2026-12-09）。"""
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return None
+    try:
+        with open(Path(__file__).resolve().parent / ".py_turns.jsonl", "rb") as f_a:
+            f_a.seek(0, 2)
+            f_a.seek(max(0, f_a.tell() - 4096))
+            tail = f_a.read().decode("utf-8", "ignore").splitlines()
+        for ln in reversed(tail):
+            if '"kind": "ask"' in ln:
+                return float(json.loads(ln)["ts"])
+    except Exception:
+        pass
+    return None
+
+
 def _track_ai_turn(kind: str = "", reset: bool = False) -> str:
     """AI の経過時間・ツール呼出回数を可視化し、小出し調査やターン浪費を毎ターン自己検知させる。"""
     import time as _t
     now = _t.time()
     st = globals().setdefault("_AI_TURN_STATE", {"start_ts": now, "last_ts": now, "inspect": 0, "fix": 0})
     # 90 秒空いたら次の頼みとみなして 0 に戻す（頼みの中の間は 35 秒ほど・頼みの間は 2 分前後。2026-12-09）
-    if reset or (now - st.get("last_ts", now) > _AI_TURN_IDLE_SEC):
+    # フックが頼みを受けた時刻を残していれば、そこから数える（頭の中で考えた分も入る・間が空いても数え直さない）
+    ask_ts = None if reset else _last_ask_ts()
+    if ask_ts and ask_ts != st.get("ask_ts") and 0 <= now - ask_ts < 600:
+        st.update(start_ts=ask_ts, last_ts=now, inspect=0, fix=0, ask_ts=ask_ts)
+    elif reset or (not st.get("ask_ts") and now - st.get("last_ts", now) > _AI_TURN_IDLE_SEC):
         st["start_ts"] = now
         st["last_ts"] = now
         st["inspect"] = 0

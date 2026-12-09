@@ -40,6 +40,22 @@ def test_ai_turn_elapsed_restarts_after_idle_gap(monkeypatch):
     srv._track_ai_turn(reset=True)
 
 
+def test_ai_turn_counts_from_ask_mark(monkeypatch):
+    """フックの「頼みを受けた」印があればそこから数え、90 秒考えても数え直さない（2026-12-09）。"""
+    t = [2000.0]
+    monkeypatch.setattr("time.time", lambda: t[0])
+    srv._track_ai_turn(reset=True)
+    monkeypatch.setattr(srv, "_last_ask_ts", lambda: 1990.0)
+    assert "経過 10s | inspect:1 / fix:0" in srv._track_ai_turn("inspect")
+    t[0] = 2150.0
+    assert "経過 160s | inspect:1 / fix:1" in srv._track_ai_turn("fix")
+    monkeypatch.setattr(srv, "_last_ask_ts", lambda: 2200.0)
+    t[0] = 2205.0
+    assert "経過 5s | inspect:1 / fix:0" in srv._track_ai_turn("inspect")
+    srv._track_ai_turn(reset=True)
+    srv._AI_TURN_STATE.pop("ask_ts", None)
+
+
 def test_ruff_left_rows_follow_lines_after_ruff_fix(tmp_path):
     """Ruff が上の行を消したら、未修正の指摘は消した後の行番号で返す（2026-12-09）。"""
     import pytest
