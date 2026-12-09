@@ -5220,7 +5220,13 @@ def _py_fix_then_publish(res: str, publish: str) -> str:
         return res
     if "[NG]" in res:
         return res + "\n[push せず] 直しか試験が通っていないので止めました。"
-    return res + "\n" + _gas_dispatch(f"publish --bg --bg-full {msg}")
+    out = _gas_dispatch(f"publish --bg --bg-full {msg}")
+    # 番頭が報告を考えずに写せる 1 行を道具が作る（2026-12-09）
+    if "[NG]" in out or "失敗" in out:
+        return res + "\n" + out
+    m = re.search(r"\b[0-9a-f]{7,40}\b", out)
+    sha = f"（{m.group(0)[:7]}）" if m else ""
+    return res + "\n" + out + f"\n[報告の1行] 「{msg}」を直して push しました{sha}。"
 
 
 @mcp.tool(**_ALWAYS_LOAD)
