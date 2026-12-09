@@ -237,7 +237,8 @@ def test_draft_shape_builds_nested_guard_from_how_it_reads(tmp_path, monkeypatch
     root = _io_root(tmp_path, MOD_NEST, TEST_MOD_NEST)
     ask = "mod_io.py の add_hook で、hooks の中身の形が違うときは「形が違います: {path}」と返す。試験も足す"
     out = gas_hooks.build(ask, root=root)
-    assert out.startswith("[先撃ち]") and "⟪" not in out
+    assert out.startswith("[先撃ち]") and "⟪" not in out and "直す所・試験・題まで" in out
+    assert "直す所・題まで" in gas_hooks.build(ask.replace("。試験も足す", ""), root=root)
     _run_draft(root, monkeypatch, out, sample="test_add_hook_adds")
     src = (root / "mod_io.py").read_text(encoding="utf-8")
     assert 'for g in data.get("hooks", {}).get("Stop", [])' in src and src.count("isinstance(data, dict)") == 1

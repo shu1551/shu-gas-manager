@@ -960,7 +960,7 @@ def _draft(prompt, picked, root):
     tail = ("道具が書く→当たる試験→" + ("通れば push まで進め" if push else "通れば止め（push はしない）")
             + "、落ちたら書いた物を戻して知らせます。返事の [報告の1行] をそのまま写して終える（読み直し・確かめには行かない）。\n")
     if not holes:
-        return (f"[先撃ち] 道具が直しの下書きを作りました{learned}（直す所・試験・題まで。構文は確かめ済み）。\n"
+        return (f"[先撃ち] 道具が直しの下書きを作りました{learned}（直す所・{'試験・' if test_name else ''}題まで。構文は確かめ済み）。\n"
                 f"考えずに、次の 1 手だけを撃つ: py_fix_batch(draft=\"{did}\")\n{tail}"
                 f"--- 下書き（読むだけ）\n{_diff(edits)}\n題: {title}\n"), "full"
     notes = []
