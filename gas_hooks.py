@@ -167,7 +167,10 @@ def build(prompt: str, root: Path = ROOT) -> str:
                 test_hits.append(f"{tp.name}:{m.group(1)}")
                 samples.append((tp, ttext, m, chunk))
     out = ("[先回り] 頼みの文に出た関数の定義（py_inspect と同じ中身）。"
-           "これで足りれば読まずに py_fix_batch(publish=題) を撃つ。足りない所だけ py_inspect。\n")
+           "これで足りれば読まずに py_fix_batch(publish=題) を撃つ。足りない所だけ py_inspect。\n"
+           # 撃ち損じが安いと先に言い、深く考える会話でも撃つ前に考える時間を縮める（2026-12-10・max は 139 秒考えていた）
+           "撃ち損じても安い: 当たる試験が落ちれば push されず、py_fix(undo=True) で戻せる。"
+           "案を比べたり頼みに無い場合まで考えたりせず、頼みどおりの最小の直しで 1 回撃つ。落ちたら返事を見て直す。\n")
     skipped = []
     for rel, lines, node, cap in picked:
         block = _render(rel, lines, node, cap) + "\n"
