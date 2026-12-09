@@ -3266,7 +3266,9 @@ def _gas_dispatch(command: str) -> str:
         #    1文字でも変更があれば必ず差分テスト（または --full で全テスト）を実行してから commit/push
         full_mode = "--full" in parts
         bg_mode = "--bg" in parts
-        msg_parts = [p for p in parts[1:] if p not in ("--full", "--fast", "--bg")]
+        # --bg-full: 当たる試験は呼び元（py_fix）が済ませた。全部の試験は push の後に裏で回し、落ちたら次の返事で知らせる（2026-12-09）
+        bg_full = "--bg-full" in parts
+        msg_parts = [p for p in parts[1:] if p not in ("--full", "--fast", "--bg", "--bg-full")]
         commit_msg = " ".join(msg_parts).strip()
         if not commit_msg:
             return "コミットメッセージを指定してください: gas('publish \"変更内容\" [--full]')"
@@ -3278,7 +3280,9 @@ def _gas_dispatch(command: str) -> str:
         syn = _fast_inproc_syntax_check(changed_files)
         if not syn.startswith("[OK]"):
             return chk + "\n" + syn
-        if not full_mode and _has_valid_full_stamp():
+        if bg_full:
+            test_res = "[OK] 当たる試験は直しの所で通過（全部の試験は push の後に裏で）"
+        elif not full_mode and _has_valid_full_stamp():
             test_res = "[OK] 全テスト合格スタンプ一致（直前の全件合格から変更なし・重複実行スキップ）"
         else:
             t_files = [] if full_mode else _select_related_tests_for_paths(root_dir, changed_files, fallback_all=True)
@@ -3305,25 +3309,41 @@ def _gas_dispatch(command: str) -> str:
                 info_bg = {}
                 for _ in range(120):
                     info_bg = json.loads(bg_f.read_text(encoding="utf-8"))
-                    if info_bg.get("rc") is not None or time.time() - bg_f.stat().st_mtime > 300:
+                    done_bg = info_bg.get("rc") is not None and ("test_rc" not in info_bg or info_bg.get("test_rc") is not None)
+                    if done_bg or time.time() - bg_f.stat().st_mtime > 300:
                         break
                     time.sleep(0.5)
                 if info_bg.get("rc") not in (0, None):
                     bg_note = (f"[注] 前回の裏の push は失敗していた（{info_bg.get('sha', '')}・"
                                f"{str(info_bg.get('err', ''))[:200]}）。今回の push でまとめて送ります。")
+                t_note = _bg_test_note(info_bg)
+                if t_note:
+                    bg_note = (bg_note + "\n" + t_note).strip()
             except Exception:
                 pass
         if bg_mode:
-            bg_code = ("import json,subprocess,sys;r,b,f,s=sys.argv[1:5];"
-                       "p=subprocess.run(['git','-C',r,'push','origin',b],capture_output=True,text=True,encoding='utf-8',errors='replace');"
-                       "open(f,'w',encoding='utf-8').write(json.dumps({'sha':s,'rc':p.returncode,'err':(p.stderr or '')[-400:] if p.returncode else ''}))")
-            bg_f.write_text(json.dumps({"sha": sha, "rc": None}), encoding="utf-8")
+            # 裏の push。--bg-full なら push の後に全部の試験も回し、結果を同じファイルに残す（2026-12-09）
+            bg_code = ("import json,subprocess,sys\n"
+                       "r,b,f,s,full=sys.argv[1:6]\n"
+                       "p=subprocess.run(['git','-C',r,'push','origin',b],capture_output=True,text=True,encoding='utf-8',errors='replace')\n"
+                       "d={'sha':s,'rc':p.returncode,'err':(p.stderr or '')[-400:] if p.returncode else ''}\n"
+                       "if full=='1':\n"
+                       "    d['test_rc']=None\n"
+                       "    open(f,'w',encoding='utf-8').write(json.dumps(d))\n"
+                       "    t=subprocess.run([sys.executable,'-m','pytest','-q','-p','no:cacheprovider'],cwd=r,capture_output=True,"
+                       "text=True,encoding='utf-8',errors='replace',creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))\n"
+                       "    out=(t.stdout or '').strip().splitlines()\n"
+                       "    d['test_rc']=t.returncode\n"
+                       "    d['test_tail']=[x for x in out if x.startswith(('FAILED','ERROR'))][:8]+out[-1:]\n"
+                       "open(f,'w',encoding='utf-8').write(json.dumps(d))\n")
+            bg_f.write_text(json.dumps({"sha": sha, "rc": None, **({"test_rc": None} if bg_full else {})}), encoding="utf-8")
             kw_bg = {"creationflags": 0x08000000 | 0x00000200} if os.name == "nt" else {"start_new_session": True}
-            subprocess.Popen([sys.executable, "-c", bg_code, str(root_dir), branch, str(bg_f), sha],
+            subprocess.Popen([sys.executable, "-c", bg_code, str(root_dir), branch, str(bg_f), sha, "1" if bg_full else "0"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw_bg)
             sec = time.perf_counter() - t_pub0
+            tail_bg = "・全部の試験も push の後に裏で回しています（落ちたら次の返事で知らせる）" if bg_full else "（失敗は次の publish で知らせる）"
             return "\n".join(x for x in (bg_note, chk, syn, test_res,
-                                         f"[OK] commit 済み ({sec:.2f} 秒): {branch} @ {sha}（{len(changed_files)} ファイル）・push は裏で送っています（失敗は次の publish で知らせる）") if x)
+                                         f"[OK] commit 済み ({sec:.2f} 秒): {branch} @ {sha}（{len(changed_files)} ファイル）・push は裏で送っています{tail_bg}") if x)
         ps_p = _git_run(["push", "origin", branch])
         if ps_p.returncode != 0:
             return f"[NG] git push 失敗: {(ps_p.stderr or ps_p.stdout).strip()}"
@@ -4543,6 +4563,27 @@ def _time_now() -> float:
 _AI_TURN_IDLE_SEC = 90
 
 
+def _bg_test_note(info):
+    """裏で回した全部の試験が落ちていたら一言（落ちていなければ空・2026-12-09）。"""
+    if not isinstance(info, dict) or info.get("test_rc") in (0, None):
+        return ""
+    tail = " / ".join(str(x) for x in (info.get("test_tail") or [])[:6])
+    return f"[注] {info.get('sha', '')} を push した後の全部の試験が落ちています: {tail}。直して publish し直してください。"
+
+
+def _bg_publish_status_note(path=None):
+    """前回の裏の全部の試験の結果を読む（py の道具の返事の末尾に出す・試験中は本物を読まない）。"""
+    if path is None:
+        if "PYTEST_CURRENT_TEST" in os.environ:
+            return ""
+        import tempfile as _tf
+        path = Path(_tf.gettempdir()) / "gas_manager_push_bg.json"
+    try:
+        return _bg_test_note(json.loads(Path(path).read_text(encoding="utf-8")))
+    except Exception:
+        return ""
+
+
 def _ai_sid():
     """この道具を起こした Claude Code の会話の印（先頭 8 文字・無ければ空）。フックも同じ環境変数を書く。"""
     return (os.environ.get("CLAUDE_CODE_SESSION_ID") or "")[:8]
@@ -4621,7 +4662,8 @@ def _track_ai_turn(kind: str = "", reset: bool = False) -> str:
     warn = ""
     if ic >= 4 or elapsed >= 120:
         warn = " | ⚠️ ターン過多注意: 調査は並列一括で切り上げ py_fix_batch へ移行"
-    return f"[⏱ 経過 {elapsed}s | inspect:{ic} / fix:{fc}{warn}]"
+    bg_n = _bg_publish_status_note()
+    return f"[⏱ 経過 {elapsed}s | inspect:{ic} / fix:{fc}{warn}]" + (f"\n{bg_n}" if bg_n else "")
 
 
 def _py_fix_batch_core(edits, test="auto", force_large=False, root=None, reload_fn=None, run_tests=None):
@@ -5162,13 +5204,13 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
     return "\n\n".join(sections) + "\n" + _track_ai_turn("inspect")
 
 def _py_fix_then_publish(res: str, publish: str) -> str:
-    """直しが通ったときだけ、同じ呼び出しの中で全部の試験→commit→push まで進める（push 用の別ターンを消す）。"""
+    """直しと当たる試験が通ったときだけ、同じ呼び出しの中で commit→push まで進める。全部の試験は push の後に裏で（2026-12-09）。"""
     msg = (publish or "").replace('"', "").replace("'", "").strip()
     if not msg:
         return res
     if "[NG]" in res:
         return res + "\n[push せず] 直しか試験が通っていないので止めました。"
-    return res + "\n" + _gas_dispatch(f"publish --full --bg {msg}")
+    return res + "\n" + _gas_dispatch(f"publish --bg --bg-full {msg}")
 
 
 @mcp.tool(**_ALWAYS_LOAD)
@@ -5176,10 +5218,10 @@ def _py_fix_then_publish(res: str, publish: str) -> str:
 def py_fix_batch(edits: list | str, test: str = "auto", force_large: bool = False, publish: str = "") -> str:
     """複数ファイル修正を1トランザクション・1リロード・1テストで一括適用。
     edits=[{"path": "a.py", "replacements": [{"old": "...", "new": "..."}], "line_edits": [{"start_line": 10, "end_line": 12, "expect_first": "...", "new_text": "..."}]}]
-    publish="コミットの題" で、通れば全部の試験→commit→push まで 1 回で済ませる（そのとき test は省いて全件 1 回だけ）。"""
+    publish="コミットの題" で、当たる試験が通れば commit→push まで 1 回で済ませる（全部の試験は push の後に裏で。落ちたら次の返事で知らせる）。"""
     res = _py_fix_batch_core(
         edits=edits,
-        test="none" if publish else test,
+        test=test,
         force_large=force_large,
         root=Path(__file__).resolve().parent,
         reload_fn=reload_tools,
@@ -5214,8 +5256,8 @@ def py_fix(edits: list | str = "", test: str = "", undo: bool = False,
     """道具のファイルを修正し、構文検査・再読込・関連試験を一括実行（ユーザー依頼時のみ使用）。
     edits=[{"file": "...", "old": "...", "new": "..."}] / line_edits=[{"file": "...", "start_line": 10, "end_line": 12, "expect_first": "...", "new_text": "..."}]（±5行ズレ自動補正）。
     40行超の巨大置換は自動停止(force_large=Trueで解除)。test: ""=関連のみ / "all"=全件 / "none"=省略 / "-k 語"=pytest引数。undo=Trueで直前を戻す。
-    publish="コミットの題" で、通れば全部の試験→commit→push まで 1 回で済ませる。"""
-    res = _py_fix_core(edits, test="none" if (publish and not undo) else test, undo=undo,
+    publish="コミットの題" で、当たる試験が通れば commit→push まで 1 回で済ませる（全部の試験は push の後に裏で）。"""
+    res = _py_fix_core(edits, test=test, undo=undo,
                        root=Path(__file__).resolve().parent,
                        reload_fn=reload_tools, run_tests=_py_fix_run_tests,
                        line_edits=line_edits, force_large=force_large)

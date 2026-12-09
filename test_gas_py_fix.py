@@ -126,6 +126,22 @@ def test_ruff_edits_apply_in_ruff_order_and_skip_same_start(tmp_path, monkeypatc
     assert any("未修正" in n and "L1 X2" in n for n in notes), notes
 
 
+def test_publish_runs_full_tests_after_push_in_background(monkeypatch, tmp_path):
+    """publish は当たる試験だけで push し、全部の試験は push の後に裏で回す。落ちていたら次の返事で知らせる（2026-12-09）。"""
+    seen = []
+    monkeypatch.setattr(srv, "_gas_dispatch", lambda c: seen.append(c) or "[OK] commit 済み")
+    out = srv._py_fix_then_publish("[OK] 直しました", "題")
+    assert seen == ["publish --bg --bg-full 題"] and "commit 済み" in out, (seen, out)
+    assert srv._bg_test_note({"sha": "abc", "rc": 0, "test_rc": 0}) == ""
+    assert srv._bg_test_note({"sha": "abc", "rc": 0, "test_rc": None}) == ""
+    note = srv._bg_test_note({"sha": "abc", "rc": 0, "test_rc": 1, "test_tail": ["FAILED test_x.py::test_y", "1 failed"]})
+    assert "abc" in note and "FAILED test_x.py::test_y" in note, note
+    p = tmp_path / "bg.json"
+    p.write_text('{"sha": "abc", "rc": 0, "test_rc": 1, "test_tail": ["1 failed"]}', encoding="utf-8")
+    assert "1 failed" in srv._bg_publish_status_note(p)
+    assert srv._bg_publish_status_note(tmp_path / "none.json") == ""
+
+
 def test_ruff_left_rows_follow_lines_after_ruff_fix(tmp_path):
     """Ruff が上の行を消したら、未修正の指摘は消した後の行番号で返す（2026-12-09）。"""
     import pytest
