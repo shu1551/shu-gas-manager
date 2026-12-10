@@ -5287,23 +5287,11 @@ def _py_fix_then_publish(res: str, publish: str) -> str:
 
 @mcp.tool(**_ALWAYS_LOAD)
 @safe_tool
-def py_fix_batch(edits: list | str = "", test: str = "auto", force_large: bool = False, publish: str = "",
-                 draft: str = "", fill: dict | str = "") -> str:
+def py_fix_batch(edits: list | str = "", test: str = "auto", force_large: bool = False, publish: str = "") -> str:
     """複数ファイル修正を1トランザクション・1リロード・1テストで一括適用。
     edits=[{"path": "a.py", "replacements": [{"old": "...", "new": "..."}], "line_edits": [{"start_line": 10, "end_line": 12, "expect_first": "...", "new_text": "..."}]}]
-    publish="コミットの題" で、当たる試験が通れば commit→push まで 1 回で済ませる（全部の試験は push の後に裏で。落ちたら次の返事で知らせる）。
-    draft="d…" で、頼みのときに道具が作った下書き（[先撃ち]・[組みかけ] に出る番号）を撃つ（題も下書きの物。穴は fill={"cond": "式", …} で埋める）。"""
+    publish="コミットの題" で、当たる試験が通れば commit→push まで 1 回で済ませる（全部の試験は push の後に裏で。落ちたら次の返事で知らせる）。"""
     root = Path(__file__).resolve().parent
-    d = None
-    if draft:
-        # 下書きはフック（gas_hooks.py）が頼みのときに作って .py_drafts.json に置く。AI は考えずに番号を撃つだけ（2026-12-10）
-        import gas_hooks
-        d = gas_hooks.take_draft(draft, fill, root=root)
-        if isinstance(d, str):
-            return d
-        edits, force_large = d["edits"], True
-        if not publish and d.get("publish", True):
-            publish = d.get("title", "")
     res = _py_fix_batch_core(
         edits=edits,
         test=test,
@@ -5312,10 +5300,6 @@ def py_fix_batch(edits: list | str = "", test: str = "auto", force_large: bool =
         reload_fn=reload_tools,
         run_tests=_py_fix_run_tests,
     )
-    if d is not None:
-        import gas_hooks
-        res = gas_hooks.after_draft(d, res, root=root,
-                                    undo=lambda: _py_fix_core(undo=True, root=root, reload_fn=reload_tools))
     return _py_fix_then_publish(res, publish)
 
 
