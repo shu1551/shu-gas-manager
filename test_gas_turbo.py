@@ -11,6 +11,12 @@ import gas_ws_direct as D
 HERE = Path(__file__).resolve().parent
 
 
+def _pin_node_tz_tokyo(monkeypatch):
+    """日付の試験は node の実行環境を JST に決める（CI の Linux は UTC。常駐ワーカーは環境を引き継がないので一回起こしの道で）。"""
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    monkeypatch.setenv("GAS_TURBO_NO_WORKER", "1")
+
+
 def _sample_sheet(title="データ"):
     return {
         "properties": {
@@ -603,7 +609,8 @@ def test_turbo_step4_freeze_and_hide_show():
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
-def test_turbo_step4_date_read_write_roundtrip():
+def test_turbo_step4_date_read_write_roundtrip(monkeypatch):
+    _pin_node_tz_tokyo(monkeypatch)
     """Step 4: Asia/Tokyo の日付シリアル値読み取りと new Date(y,m,d) 書き込みが往復一致すること"""
     pre = _sample_sheet()
     # 2026-12-06 の Sheets シリアル値 = 46362
@@ -644,7 +651,8 @@ def test_turbo_step4_date_read_write_roundtrip():
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
-def test_turbo_step4_date_edge_cases():
+def test_turbo_step4_date_edge_cases(monkeypatch):
+    _pin_node_tz_tokyo(monkeypatch)
     """Step 4 日付境界テスト: 1899/12/30 基準・うるう年・時刻(12:00 / 23:59:59)・TZ 不一致フォールバック"""
     pre = _sample_sheet()
     # 1900-03-01=61, 2000-02-29=36585, 2024-02-29=45351, 2026-12-06 12:00:00=46362.5, 2026-12-06 23:59:59=46362 + 86399/86400
@@ -1796,7 +1804,8 @@ def test_phase2_4_cross_sheet_struct_touched_and_shrunk_sheet_range_clip(tmp_pat
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
-def test_phase2_5_formula_referencing_date_cells_uses_serial_numbers():
+def test_phase2_5_formula_referencing_date_cells_uses_serial_numbers(monkeypatch):
+    _pin_node_tz_tokyo(monkeypatch)
     """数式内で日付書式セルを参照した際、Dateオブジェクトではなくシリアル値で演算され #VALUE! にならないこと"""
     pre_dt = _sample_sheet()
     pre_dt["sheets"][0]["data"][0]["rowData"] = [

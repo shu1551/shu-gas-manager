@@ -2528,7 +2528,8 @@ process.stdout.write(JSON.stringify(list));
     assert not by_name["式ありマクロ"].get("directOps")
 
 
-def test_my_macro_runs_in_browser_and_falls_back_to_gas():
+def test_my_macro_runs_in_browser_and_falls_back_to_gas(monkeypatch):
+    monkeypatch.setenv("TZ", "Asia/Tokyo")  # 日付の分かれ目（シート Etc/GMT と実行環境の不一致）を CI の UTC でも決めておく
     """マイマクロを画面の中の SpreadsheetApp の代わりで走らせ、代わりに無い所に当たったら何も書かずに GAS の道へ回すこと。"""
     html = combo_mod.SIDEBAR_TEMPLATE.read_text(encoding="utf-8")
     scripts = re.findall(r"<script[^>]*>([\s\S]*?)</script>", html)
