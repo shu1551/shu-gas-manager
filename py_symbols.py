@@ -10,6 +10,9 @@ Python の ast だけで軽く（言語サーバーを立てずに）やる。
 - 直した関数の呼び元を、同じ名前の別物と分けて挙げる（どの関数の中かも添える）。
 - ファイルの見取り図（クラス・関数と行の範囲。長ければ段々に縮める）。
 
+呼び元探しは、名前が出てこないファイルは ast にせず、出てくるファイルも名前が出てくる最上位の文だけを読む
+（文の区切りは初めて全部を読んだときに覚える）。from import・import * で取り込んだ名前は、取り込みの先までたどる。
+
 GAS マネージャーと Excel マネージャーの py_fix・py_inspect が同じ物を使う（両方のリポに同じ中身で置く）。
 """
 from __future__ import annotations
@@ -504,13 +507,18 @@ _COMMON_NAMES = frozenset((
     "render build make fit sum min max name value data text result").split())
 
 
-def _needs(rel: str, text: str, key) -> bool:
+def _needs(rel: str, text: str, key, graph: _Graph | None = None) -> bool:
     """このファイルを ast にして調べる要があるか（重いので、呼べるはずのないファイルは読まない）。"""
     mod, q = key
     parts = q.split(".")
     last = parts[-1]
-    if len(parts) == 1:  # モジュール直下の物は、同じファイルか、そのモジュールを取り込むファイルからしか呼べない
-        return last in text and (module_name(rel) == mod or mod.rsplit(".", 1)[-1] in text)
+    if len(parts) == 1:
+        # モジュール直下の物は、同じファイルか、そのモジュール（か、それを from import・import * で取り込んで持つモジュール）を取り込むファイルからしか呼べない
+        if last not in text:
+            return False
+        if module_name(rel) == mod or mod.rsplit(".", 1)[-1] in text:
+            return True
+        return graph is not None and any(m.rsplit(".", 1)[-1] in text for m in graph.exporters(mod, last))
     if last == "__init__" or last in _COMMON_NAMES or len(last) <= 3:
         return parts[-2] in text  # よくある名前のメソッドは、クラスの名前が出てくるファイルだけ見る
     return last in text
@@ -552,10 +560,10 @@ def _scope_imports(tree) -> tuple[dict, dict]:
     return mods, names
 
 
-def _hot_lines(text: str, names) -> list[int] | None:
+def _hot_lines(text: str, names, lines: list | None = None) -> list[int] | None:
     """名前が語として出てくる行の番号（小さい順）。import で付けた別名（from m import f as g の g）も数える。
 
-    改行が \\r だけの所があると ast と行がずれるので None（全部見る）。
+    改行が \\r だけの所があると ast と行がずれるので None（全部見る）。lines に text.split("\\n") を渡せば使い回す。
     """
     if text.count("\r") != text.count("\r\n"):
         return None
@@ -565,7 +573,157 @@ def _hot_lines(text: str, names) -> list[int] | None:
     if not names:
         return []
     pat = re.compile(r"\b(?:" + "|".join(sorted(map(re.escape, names), key=len, reverse=True)) + r")\b")
-    return [i for i, ln in enumerate(text.split("\n"), 1) if pat.search(ln)]
+    return [i for i, ln in enumerate(text.split("\n") if lines is None else lines, 1) if pat.search(ln)]
+
+
+@dataclass
+class _Info:
+    """1 つの本文の、最上位の文の行の範囲と、モジュール直下の import・関数とクラスの名前（ast を持たずに覚えておく分）。"""
+
+    spans: list
+    mods: dict
+    names: dict
+    tops: frozenset
+
+
+_INFO_CACHE: dict = {}
+
+
+def _info_of(key, tree) -> _Info:
+    """全部を読んだ ast から _Info を作って覚える（本文が同じなら、2 度目からは名前が出てくる文だけを読めばよい）。"""
+    spans: list = []
+    for n in tree.body:
+        s = min([d.lineno for d in getattr(n, "decorator_list", None) or []] + [n.lineno])
+        e = getattr(n, "end_lineno", None) or n.lineno
+        if spans and s <= spans[-1][1]:  # 「;」で同じ行に並んだ文
+            spans[-1] = (spans[-1][0], max(e, spans[-1][1]))
+        else:
+            spans.append((s, e))
+    mods, names = _scope_imports(tree)
+    info = _Info(spans, mods, names, frozenset(n.name for n in _scope_defs(tree)))
+    if len(_INFO_CACHE) >= 500:
+        del _INFO_CACHE[next(iter(_INFO_CACHE))]
+    _INFO_CACHE[key] = info
+    return info
+
+
+def _module_view(text: str, hot, lines: list | None = None) -> tuple:
+    """(_Info, 見る最上位の文の ast)。全部の ast が手元に無ければ、名前が出てくる最上位の文だけを読む。
+
+    文の区切りは初めて全部を読んだときに覚える。改行が \\r だけの所があるとき（hot が None）は全部を読む。
+    """
+    key = (len(text), hash(text))
+    info = _INFO_CACHE.get(key)
+    whole = _TREE_CACHE.get(key)
+    if info is None or hot is None or (whole is not None and not isinstance(whole, SyntaxError)):
+        tree = tree_of(text)
+        if tree is None:
+            return None, []
+        return (info or _info_of(key, tree)), tree.body
+    lines = text.split("\n") if lines is None else lines
+    nodes: list = []
+    i = 0
+    for s, e in info.spans:
+        i = bisect.bisect_left(hot, s, i)
+        if i < len(hot) and hot[i] <= e:
+            try:
+                nodes.extend(ast.parse("\n" * (s - 1) + "\n".join(lines[s - 1:e])).body)
+            except (SyntaxError, ValueError):  # 区切りが合わない（来ないはず）→ 全部を読む
+                tree = tree_of(text)
+                return (info, tree.body) if tree is not None else (None, [])
+    return info, nodes
+
+
+_STAR_RE = re.compile(r"^[ \t]*from[ \t]+([A-Za-z_][\w.]*)[ \t]+import[ \t]+\*", re.M)
+_FROM_RE = re.compile(r"^from[ \t]+([A-Za-z_][\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n;]*)", re.M)
+_DEF_RE = re.compile(r"^(?:async[ \t]+)?(?:def|class)[ \t]+(\w+)|^(\w+)[ \t]*(?::[^=\n]*)?=(?!=)", re.M)
+_LINKS_CACHE: dict = {}
+
+
+def _links(text: str) -> tuple:
+    """モジュールのつながりを正規表現で拾う（ast にしない）→ (import * の先, 直下で付く名前, from import の名前 {名前: (先, 元の名前)})。"""
+    key = (len(text), hash(text))
+    hit = _LINKS_CACHE.get(key)
+    if hit is None:
+        names: dict = {}
+        for mod, body in _FROM_RE.findall(text):
+            for part in re.sub(r"#[^\n]*", "", body).replace("(", " ").replace(")", " ").split(","):
+                bits = part.split()
+                if len(bits) == 1 and bits[0] != "*":
+                    names[bits[0]] = (mod, bits[0])
+                elif len(bits) == 3 and bits[1] == "as":
+                    names[bits[2]] = (mod, bits[0])
+        hit = (_STAR_RE.findall(text), {a or b for a, b in _DEF_RE.findall(text)}, names)
+        if len(_LINKS_CACHE) >= 2000:
+            _LINKS_CACHE.clear()
+        _LINKS_CACHE[key] = hit
+    return hit
+
+
+class _Graph:
+    """道具のフォルダのモジュールの from import・import * のつながり（呼び元を、取り込みの先までたどるため）。
+
+    Excel マネージャーは from vbam_core import * でモジュールをつなぎ、試験は vm.get_workbook のように
+    取り込んだ先のモジュールから呼ぶ。
+    """
+
+    def __init__(self, texts: dict, want=()):
+        self.links = {module_name(rel): _links(text) for rel, text in texts.items()}
+        self.known = {(m, q.split(".")[0]) for m, q in want}  # 探す物の定め場所（if の中の def など、正規表現で拾えない物も）
+        self._src: dict = {}
+        self._exp: dict = {}
+        self._rev = None
+
+    def sources(self, mod: str, name: str) -> list:
+        """mod の name の、もとの (モジュール, 名前)（mod で付けた・from import の先・import * の先）。たどれなければ []。"""
+        k = (mod, name)
+        if k not in self._src:
+            self._src[k] = self._walk(mod, name, set())
+        return self._src[k]
+
+    def _walk(self, mod: str, name: str, seen: set) -> list:
+        if (mod, name) in seen or mod not in self.links:
+            return []
+        seen.add((mod, name))
+        stars, defs, names = self.links[mod]
+        if name in defs or (mod, name) in self.known:
+            return [(mod, name)]
+        if name in names:
+            return self._walk(*names[name], seen)
+        if name.startswith("_"):
+            return []  # import * は _ で始まる名前を取り込まない
+        out: list = []
+        for s in stars:
+            out.extend(x for x in self._walk(s, name, seen) if x not in out)
+        return out
+
+    def exporters(self, mod: str, name: str) -> set:
+        """mod の name を、from import・import * で取り込んで持っているモジュール（その先も）。"""
+        k = (mod, name)
+        if k not in self._exp:
+            if self._rev is None:
+                rev_star: dict = {}
+                rev_named: dict = {}
+                for a, (stars, _defs, names) in self.links.items():
+                    for s in stars:
+                        rev_star.setdefault(s, set()).add(a)
+                    for alias, src in names.items():
+                        rev_named.setdefault(src, set()).add((a, alias))
+                self._rev = (rev_star, rev_named)
+            rev_star, rev_named = self._rev
+            out: set = set()
+            seen, stack = {k}, [k]
+            while stack:
+                m, n = stack.pop()
+                nxt = set(rev_named.get((m, n), ()))
+                if not n.startswith("_"):
+                    nxt.update((a, n) for a in rev_star.get(m, ()))
+                for x in nxt - seen:
+                    seen.add(x)
+                    out.add(x[0])
+                    stack.append(x)
+            self._exp[k] = out
+        return self._exp[k]
 
 
 def _local_names(fn) -> set[str]:
@@ -601,16 +759,21 @@ def _kind(fn) -> str:
 
 
 class _Finder(ast.NodeVisitor):
-    """1 ファイルの中で、want（(モジュール, qual) → {"kind": …}）を指す所を拾う。"""
+    """1 ファイルの中で、want（(モジュール, qual) → {"kind": …}）を指す所を拾う。
 
-    def __init__(self, rel: str, text: str, tree, want: dict, extra_tops=(), hot=None):
+    from import・import * で取り込んだ名前は、graph で取り込みの先までたどる（vm.get_workbook → vbam_core.get_workbook）。
+    """
+
+    def __init__(self, rel: str, lines: list, info: _Info, want: dict, graph: _Graph, extra_tops=(), hot=None):
         self.rel = rel
         self.module = module_name(rel)
-        self.lines = text.split("\n")  # 行の番号は ast と同じ（行末の \r は strip で落ちる）
+        self.lines = lines  # text.split("\n")（行の番号は ast と同じ。行末の \r は strip で落ちる）
         self.hot = hot  # 名前が出てくる行（小さい順）。None なら全部見る
         self.want = want
-        self.mods, self.from_names = _scope_imports(tree)
-        self.tops = {n.name for n in _scope_defs(tree)} | set(extra_tops)
+        self.graph = graph
+        self.mods, self.from_names = dict(info.mods), dict(info.names)  # 関数の中の import を足すので写しに
+        self.tops = set(info.tops) | set(extra_tops)
+        self.want_names = {q.split(".")[0] for _m, q in want}
         self.methods: dict = {}
         self.texts: dict = {}
         for m, q in want:
@@ -656,32 +819,44 @@ class _Finder(ast.NodeVisitor):
         code = self.lines[ln - 1].strip() if 0 < ln <= len(self.lines) else ""
         self.refs.append(Ref(self.rel, ln, code, self._where(), sure, kind, key, call, bound))
 
-    # 名前の行き先
-    def _top(self, name: str):
+    # 名前の行き先（(モジュール, 名前, 確か) の並び）
+    def _origins(self, mod: str, name: str) -> list:
+        """mod の name の、もとの所。from import・import * の先をたどる（たどれなければ mod の name のまま）。"""
+        if (mod, name) in self.want or (mod, f"{name}.__init__") in self.want or self._is_class(mod, name):
+            return [(mod, name, True)]
+        src = self.graph.sources(mod, name)
+        return [(m, n, len(src) == 1) for m, n in src] or [(mod, name, True)]
+
+    def _top(self, name: str) -> list:
+        """裸で使った名前の行き先（from import・同じファイルの def・import * の先）。"""
         if name in self.from_names:
-            return self.from_names[name]
+            return self._origins(*self.from_names[name])
+        if name not in self.want_names:
+            return []
         if name in self.tops:
-            return (self.module, name)
-        return None
+            return [(self.module, name, True)]
+        src = self.graph.sources(self.module, name)
+        return [(m, n, len(src) == 1) for m, n in src]
 
     def _is_class(self, m: str, c: str) -> bool:
         return any(km == m and kq.startswith(c + ".") for km, kq in self.want)
 
     def _class_of(self, v):
-        """v（self・cls・クラスの名前・モジュール.クラス）がさすクラス → (モジュール, クラスの qual, 呼び方)。"""
+        """v（self・cls・クラスの名前・モジュール.クラス）がさすクラス → (モジュール, クラスの qual, 呼び方, 確か)。"""
         if isinstance(v, ast.Name):
             if v.id in ("self", "cls"):
                 cq = self._self_class()
-                return (self.module, cq, v.id) if cq else None
+                return (self.module, cq, v.id, True) if cq else None
             if self._shadowed(v.id):
                 return None
-            mt = self._top(v.id)
-            if mt and self._is_class(*mt):
-                return (mt[0], mt[1], "class")
-        elif isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name) and v.value.id in self.mods:
-            mt = (self.mods[v.value.id], v.attr)
-            if self._is_class(*mt):
-                return (mt[0], mt[1], "class")
+            for m, c, sure in self._top(v.id):
+                if self._is_class(m, c):
+                    return (m, c, "class", sure)
+        elif (isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name) and v.value.id in self.mods
+              and v.attr in self.want_names):
+            for m, c, sure in self._origins(self.mods[v.value.id], v.attr):
+                if self._is_class(m, c):
+                    return (m, c, "class", sure)
         return None
 
     def _bound(self, how: str, key) -> bool:
@@ -691,30 +866,30 @@ class _Finder(ast.NodeVisitor):
             return kind == "classmethod"
         return kind != "staticmethod"
 
-    def _add_top(self, out, mt, for_call):
-        m, top = mt
-        if (m, top) in self.want:
-            out.append(((m, top), True, False))
-        if for_call and (m, f"{top}.__init__") in self.want:
-            out.append(((m, f"{top}.__init__"), True, True))
+    def _add_tops(self, out: list, origins: list, for_call: bool) -> None:
+        for m, top, sure in origins:
+            if (m, top) in self.want:
+                out.append(((m, top), sure, False))
+            if for_call and (m, f"{top}.__init__") in self.want:
+                out.append(((m, f"{top}.__init__"), sure, True))
 
     def _resolve(self, expr, for_call=False) -> list:
         out: list = []
         if isinstance(expr, ast.Name):
             if not self._shadowed(expr.id):
-                mt = self._top(expr.id)
-                if mt:
-                    self._add_top(out, mt, for_call)
+                self._add_tops(out, self._top(expr.id), for_call)
         elif isinstance(expr, ast.Attribute):
             v = expr.value
-            if isinstance(v, ast.Name) and v.id in self.mods and self._top(v.id) is None and not self._shadowed(v.id):
-                self._add_top(out, (self.mods[v.id], expr.attr), for_call)
+            if (isinstance(v, ast.Name) and v.id in self.mods and v.id not in self.from_names
+                    and v.id not in self.tops and not self._shadowed(v.id)):
+                if expr.attr in self.want_names:  # モジュール.名前（取り込みの先までたどる）
+                    self._add_tops(out, self._origins(self.mods[v.id], expr.attr), for_call)
                 return out
             cq = self._class_of(v)
             if cq is not None:
                 key = (cq[0], f"{cq[1]}.{expr.attr}")
                 if key in self.want:
-                    out.append((key, True, self._bound(cq[2], key)))
+                    out.append((key, cq[3], self._bound(cq[2], key)))
                 return out
             for key in self.methods.get(expr.attr, []):
                 out.append((key, False, self._bound("obj", key)))
@@ -774,8 +949,10 @@ class _Finder(ast.NodeVisitor):
     def visit_ImportFrom(self, node):
         if node.module and not node.level:
             for a in node.names:
-                if (node.module, a.name) in self.want:
-                    self._add(node, (node.module, a.name), True, "import")
+                if a.name in self.want_names:
+                    for m, n, sure in self._origins(node.module, a.name):
+                        if (m, n) in self.want:
+                            self._add(node, (m, n), sure, "import")
 
     def visit_Constant(self, node):
         if isinstance(node.value, str):
@@ -786,21 +963,28 @@ class _Finder(ast.NodeVisitor):
 def find_refs(texts: dict[str, str], want: dict, extra_tops: dict | None = None) -> dict:
     """texts（rel → 本文）から want（(モジュール, qual) → {"kind": …}）を使っている所を探す。戻り値は key → [Ref]。
 
-    名前が出てこないファイルは ast にせず、出てくるファイルも名前が出てくる文だけを見る（大きなファイルを速く見るため）。
+    名前が出てこないファイルは ast にせず、出てくるファイルも名前が出てくる最上位の文だけを読む
+    （文の区切りは初めて全部を読んだときに覚える）。from import・import * で取り込んだ名前は取り込みの先までたどる。
     """
     shorts = set()
     for _m, q in want:
         parts = q.split(".")
         shorts.add(parts[-2] if parts[-1] == "__init__" and len(parts) > 1 else parts[-1])
+    graph = _Graph(texts, want)
     out: dict = {k: [] for k in want}
     for rel, text in texts.items():
-        if not any(_needs(rel, text, k) for k in want):
+        if not any(_needs(rel, text, k, graph) for k in want):
             continue
-        tree = tree_of(text)
-        if tree is None:
+        lines = text.split("\n")
+        hot = _hot_lines(text, shorts, lines)
+        if hot == []:
             continue
-        f = _Finder(rel, text, tree, want, (extra_tops or {}).get(module_name(rel), ()), hot=_hot_lines(text, shorts))
-        f.visit(tree)
+        info, nodes = _module_view(text, hot, lines)
+        if info is None:
+            continue
+        f = _Finder(rel, lines, info, want, graph, (extra_tops or {}).get(module_name(rel), ()), hot=hot)
+        for n in nodes:
+            f.visit(n)
         for r in f.refs:
             out.setdefault(r.key, []).append(r)
     return out

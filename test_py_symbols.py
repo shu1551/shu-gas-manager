@@ -304,6 +304,37 @@ def test_hot_lines_follow_aliases_and_whole_words():
     assert ps._hot_lines("a = 1\rb = fetch\n", {"fetch"}) is None  # \\r だけの改行は全部見る
 
 
+def test_check_callers_follows_star_imports_and_reexports(tmp_path):
+    """from X import * でつないだモジュール（Excel マネージャーの組み方）でも、取り込みの先の呼び元を見つける。"""
+    _write(tmp_path, {
+        "core.py": "def get_wb(path):\n    return path\n\n\ndef _hidden(a):\n    return a\n",
+        "view.py": "from core import *  # noqa\n\n\ndef show():\n    return get_wb('a')\n",
+        "mgr.py": "from core import *  # noqa\nfrom view import *  # noqa\nfrom core import _hidden\n",
+        "test_mgr.py": "import mgr as vm\n\n\ndef test_x():\n    assert vm.get_wb('b') == 'b'\n    assert vm._hidden(1) == 1\n",
+        "other.py": "from view import show\n\n\ndef get_wb(path, mode):\n    return path\n\n\ndef use():\n    return get_wb('c', 1) + show()\n",
+    })
+    old = (tmp_path / "core.py").read_text(encoding="utf-8")
+    new = old.replace("def get_wb(path):", "def get_wb(path, mode):").replace("def _hidden(a):", "def _hidden(a, b):")
+    for _ in range(2):  # 2 回目は、1 回目に覚えた文の区切りで、名前が出てくる最上位の文だけを読む
+        ps._TREE_CACHE.clear()
+        hard, _soft = ps.check_callers(tmp_path, [("core.py", old, new)])
+        assert len(hard) == 3 and any("view.py:L5（show）" in h and "mode が渡っていない" in h for h in hard), hard
+        assert any("test_mgr.py:L5（test_x）" in h for h in hard) and any("test_mgr.py:L6（test_x）" in h for h in hard), hard
+
+
+def test_module_view_reads_only_statements_with_the_name_after_the_first_time():
+    src = "import os\n\n\ndef a():\n    return 1\n\n\n@dec\ndef b():\n    return fetch(2)\n\n\nX = 3; Y = 4\n"
+    hot = ps._hot_lines(src, {"fetch"})
+    ps._TREE_CACHE.clear()
+    ps._INFO_CACHE.clear()
+    info, nodes = ps._module_view(src, hot)
+    assert len(nodes) == 5 and info.spans == [(1, 1), (4, 5), (8, 10), (13, 13)]  # 1 回目は全部を読んで区切りを覚える
+    ps._TREE_CACHE.clear()
+    info2, nodes2 = ps._module_view(src, hot)
+    assert info2 is info and [n.name for n in nodes2] == ["b"], nodes2
+    assert nodes2[0].lineno == 9 and nodes2[0].decorator_list[0].lineno == 8 and nodes2[0].end_lineno == 10
+
+
 # ---------------------------------------------------------------- 見直し・見取り図・未定義の名前
 
 def test_review_note_marks_where_and_skips_other_objects(tmp_path):
