@@ -170,7 +170,7 @@ def build(prompt: str, root: Path = ROOT) -> str:
                 test_hits.append(f"{tp.name}:{m.group(1)}")
                 samples.append((tp, ttext, m, chunk))
     out = ("[先回り] 頼みの文に出た関数の定義（py_inspect と同じ中身）。"
-           "これで足りれば読まずに py_fix_batch(publish=題) を撃つ。足りない所だけ py_inspect。\n")
+           "直す前に、足りない所（呼び元・試験）は py_inspect で読む。\n")
     lim = LIMIT
     skipped = []
     for rel, lines, node, cap in picked:

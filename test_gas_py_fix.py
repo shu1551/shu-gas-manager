@@ -126,19 +126,22 @@ def test_ruff_edits_apply_in_ruff_order_and_skip_same_start(tmp_path, monkeypatc
     assert any("未修正" in n and "L1 X2" in n for n in notes), notes
 
 
-def test_publish_runs_full_tests_after_push_in_background(monkeypatch, tmp_path):
-    """publish は当たる試験だけで push し、全部の試験は push の後に裏で回す。落ちていたら次の返事で知らせる（2026-12-09）。"""
+def test_publish_runs_full_tests_before_push(monkeypatch, tmp_path):
+    """publish は全部の試験を通してから push する。落ちたら push せずに止める（2026-12-10 速さより質）。"""
     seen = []
-    monkeypatch.setattr(srv, "_gas_dispatch", lambda c: seen.append(c) or "[OK] commit 済み")
+    monkeypatch.setattr(srv, "_gas_dispatch", lambda c: seen.append(c) or "[OK] push 完了 (1.0 秒): main @ abc1234")
     out = srv._py_fix_then_publish("[OK] 直しました", "題")
-    assert seen == ['publish --bg --bg-full "題"'] and "commit 済み" in out, (seen, out)
+    assert seen == ['publish --full "題"'] and "全部の試験を通して push しました（abc1234）" in out, (seen, out)
+    monkeypatch.setattr(srv, "_gas_dispatch", lambda c: "[NG] 全部の試験\n1 failed")
+    assert "[push せず]" in srv._py_fix_then_publish("[OK] 直しました", "題")
+    monkeypatch.setattr(srv, "_gas_dispatch", lambda c: seen.append(c) or "[OK] push 完了 (1.0 秒): main @ abc1234")
     # 2 行目からは本文: Co-Authored-By などが題に混ざらない（2026-12-10・bd6ee32）
     seen.clear()
     out = srv._py_fix_then_publish("[OK] 直しました", "題の行\nCo-Authored-By: A <a@b.c>")
     parts = srv._split_gas_command(seen[0])
-    assert parts[:3] == ["publish", "--bg", "--bg-full"], parts
-    assert srv._publish_commit_msg(parts[3:]) == "題の行\n\nCo-Authored-By: A <a@b.c>"
-    assert "「題の行」を直して push" in out, out
+    assert parts[:2] == ["publish", "--full"], parts
+    assert srv._publish_commit_msg(parts[2:]) == "題の行\n\nCo-Authored-By: A <a@b.c>"
+    assert "「題の行」を直して、全部の試験を通して push" in out, out
     assert srv._publish_commit_msg(["一行", "の題"]) == "一行 の題"
     assert srv._bg_test_note({"sha": "abc", "rc": 0, "test_rc": 0}) == ""
     assert srv._bg_test_note({"sha": "abc", "rc": 0, "test_rc": None}) == ""
@@ -879,6 +882,14 @@ def test_py_inspect_includes_import_summary_and_expands_lines(tmp_path):
 
 
 
+def test_review_note_lists_callers_of_fixed_funcs(tmp_path):
+    (tmp_path / "m.py").write_text("def f(x):\n    return x\n\n\ndef g():\n    return f(1)\n", encoding="utf-8")
+    (tmp_path / "n.py").write_text("import m\n\nY = m.f(2)\n", encoding="utf-8")
+    note = srv._py_fix_review_note("[OK] 直しました（1 ファイル）\n- m.py: 2 行目（+1 −1）", root=tmp_path)
+    assert "f（m.py）" in note and "m.py:L6 return f(1)" in note and "n.py:L3 Y = m.f(2)" in note, note
+    assert srv._py_fix_review_note("[OK] 直しました", root=tmp_path) == ""
+
+
 def test_ai_turn_tracker_and_budget_warning():
     """_track_ai_turn が経過秒数・呼出回数を出力し、inspect>=4 で警告を出すこと。"""
     srv._track_ai_turn(reset=True)
@@ -887,6 +898,6 @@ def test_ai_turn_tracker_and_budget_warning():
     srv._track_ai_turn("inspect")
     srv._track_ai_turn("inspect")
     s4 = srv._track_ai_turn("inspect")
-    assert "inspect:4 / fix:0" in s4 and "ターン過多注意" in s4
+    assert "inspect:4 / fix:0" in s4 and "ターン過多注意" not in s4  # 読むのを急かさない（2026-12-10）
     srv._track_ai_turn(reset=True)
 

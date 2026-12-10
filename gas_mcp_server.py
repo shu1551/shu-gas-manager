@@ -4696,11 +4696,8 @@ def _track_ai_turn(kind: str = "", reset: bool = False) -> str:
             f_t.write(_jt.dumps(rec_t) + "\n")
     except Exception:
         pass
-    warn = ""
-    if ic >= 4 or elapsed >= 120:
-        warn = " | ⚠️ ターン過多注意: 調査は並列一括で切り上げ py_fix_batch へ移行"
     bg_n = _bg_publish_status_note()
-    return f"[⏱ 経過 {elapsed}s | inspect:{ic} / fix:{fc}{warn}]" + (f"\n{bg_n}" if bg_n else "")
+    return f"[⏱ 経過 {elapsed}s | inspect:{ic} / fix:{fc}]" + (f"\n{bg_n}" if bg_n else "")
 
 
 def _py_fix_batch_core(edits, test="auto", force_large=False, root=None, reload_fn=None, run_tests=None):
@@ -5262,27 +5259,64 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
         sections.append(sec_txt)
     return "\n\n".join(sections) + "\n" + _track_ai_turn("inspect")
 
+def _py_fix_review_note(res: str, root: Path | None = None) -> str:
+    """直した関数と、その呼び元の行を挙げる。公開の前に AI が「この直しで呼び元が困らないか」を見直す材料（2026-12-10）。"""
+    import ast as _ast
+    root = root or Path(__file__).resolve().parent
+    names = []
+    for m in re.finditer(r"^- (\S+\.py): ([\d, \-]+) 行目", res, re.M):
+        try:
+            tree = _ast.parse((root / m.group(1)).read_text(encoding="utf-8-sig"))
+        except (OSError, SyntaxError, ValueError):
+            continue
+        hit = set()
+        for part in m.group(2).split(","):
+            a, _, b = part.strip().partition("-")
+            if a.isdigit():
+                hit.update(range(int(a), int(b or a) + 1))
+        for n in _ast.walk(tree):
+            if (isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef)) and not n.name.startswith("test_")
+                    and any(n.lineno <= x <= (n.end_lineno or n.lineno) for x in hit)
+                    and (n.name, m.group(1)) not in names):
+                names.append((n.name, m.group(1)))
+    if not names:
+        return ""
+    pats = [re.compile(rf"\b{re.escape(nm)}\(") for nm, _ in names]
+    calls = []
+    for p in sorted(root.glob("*.py")):
+        try:
+            text = p.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        for i, ln in enumerate(text.splitlines(), 1):
+            s = ln.strip()
+            if not s.startswith(("def ", "async def ", "#")) and any(rx.search(ln) for rx in pats):
+                calls.append(f"{p.name}:L{i} {s[:80]}")
+    head = "・".join(f"{nm}（{f}）" for nm, f in names[:8])
+    if not calls:
+        return f"\n[見直し] 直した関数: {head}。ほかの所からの呼び元は見つかりませんでした。"
+    more = f"\n  …ほか {len(calls) - 12} 件（py_inspect で読める）" if len(calls) > 12 else ""
+    return (f"\n[見直し] 直した関数: {head}。呼び元 {len(calls)} 件。この直しで呼び元が困らないか確かめる:\n  "
+            + "\n  ".join(calls[:12]) + more)
+
+
 def _py_fix_then_publish(res: str, publish: str) -> str:
-    """直しと当たる試験が通ったときだけ、同じ呼び出しの中で commit→push まで進める。全部の試験は push の後に裏で（2026-12-09）。"""
+    """直しと当たる試験が通ったら、全部の試験を通してから commit→push する（落ちたら push しない。2026-12-10 速さより質）。
+    直した関数の呼び元を [見直し] に付ける。"""
     msg = (publish or "").replace('"', "").replace("'", "").strip()
-    if not msg:
-        if "[NG]" in res:
-            return res
-        t = re.search(r"経過 (\d+)s", res)
-        took = f"・頼みから {t.group(1)} 秒" if t else ""
-        return res + f"\n[報告の1行] 直しました（push はしていません）{took}。"
     if "[NG]" in res:
-        return res + "\n[push せず] 直しか試験が通っていないので止めました。"
+        return res + ("\n[push せず] 直しか試験が通っていないので止めました。" if msg else "")
+    review = _py_fix_review_note(res)
+    if not msg:
+        return (res + review + "\n[結果] 直しました（push はしていません）。"
+                "見直してよければ gas('publish \"題\" --full') で、全部の試験を通してから push します。")
     # 題は引用符で 1 つの引数にして渡す（改行を空白に潰さない。2 行目からは本文になり、Co-Authored-By などが題に混ざらない・2026-12-10）
-    out = _gas_dispatch(f'publish --bg --bg-full "{msg}"')
-    # 番頭が報告を考えずに写せる 1 行を道具が作る（2026-12-09）
-    if "[NG]" in out or "失敗" in out:
-        return res + "\n" + out
+    out = _gas_dispatch(f'publish --full "{msg}"')
+    if "push 完了" not in out:
+        return res + review + "\n" + out + "\n[push せず] 全部の試験か公開の検査が通っていないので止めました（直しは書いたまま）。"
     m = re.search(r"\b[0-9a-f]{7,40}\b", out)
     sha = f"（{m.group(0)[:7]}）" if m else ""
-    t = re.search(r"経過 (\d+)s", res)
-    took = f"・頼みから {t.group(1)} 秒" if t else ""
-    return res + "\n" + out + f"\n[報告の1行] 「{msg.splitlines()[0].strip()}」を直して push しました{sha}{took}。"
+    return res + review + "\n" + out + f"\n[結果] 「{msg.splitlines()[0].strip()}」を直して、全部の試験を通して push しました{sha}。"
 
 
 @mcp.tool(**_ALWAYS_LOAD)
@@ -5290,7 +5324,9 @@ def _py_fix_then_publish(res: str, publish: str) -> str:
 def py_fix_batch(edits: list | str = "", test: str = "auto", force_large: bool = False, publish: str = "") -> str:
     """複数ファイル修正を1トランザクション・1リロード・1テストで一括適用。
     edits=[{"path": "a.py", "replacements": [{"old": "...", "new": "..."}], "line_edits": [{"start_line": 10, "end_line": 12, "expect_first": "...", "new_text": "..."}]}]
-    publish="コミットの題" で、当たる試験が通れば commit→push まで 1 回で済ませる（全部の試験は push の後に裏で。落ちたら次の返事で知らせる）。"""
+    返事の [見直し] に直した関数の呼び元が出る。呼び元が困らないか確かめてから公開する。
+    publish="コミットの題" で、当たる試験と全部の試験が通れば commit→push（落ちたら push しない）。
+    呼び元や振る舞いに関わる直しは publish を付けずに擃ち、見直してから gas('publish "題" --full')。"""
     root = Path(__file__).resolve().parent
     res = _py_fix_batch_core(
         edits=edits,
@@ -5309,8 +5345,8 @@ def py_inspect(targets: list[str] | str, files: list[str] | str | None = None,
                include_tests: bool = True, max_lines_per_hit: int = 80,
                include_callers: bool = True, max_chars: int = 7500) -> str:
     """シンボルの定義・呼出元・関連テスト、または行範囲(file.py:L10-L40)・@語抽出(fn@kw)を省トークン(既定7500字上限)で1回取得。
-    読む頼み（調べる・読み直し・点検）も 1 手目はこれ。読む所は targets に全部並べて 1 回で取る
-    （Bash・Grep・Read で小分けに読まない。足りなければ max_chars を上げる）。読んだら考えを 1 回でまとめ、次の手は py_fix_batch。"""
+    読む所は targets に並べてまとめて取れる（足りなければ max_chars を上げるか、続けて読む）。
+    直す前に、直す関数の呼び元と試験まで読んでから直し方を決める。"""
     return _py_inspect_core(
         targets=targets,
         files=files,
@@ -5329,7 +5365,7 @@ def py_fix(edits: list | str = "", test: str = "", undo: bool = False,
     """道具のファイルを修正し、構文検査・再読込・関連試験を一括実行（ユーザー依頼時のみ使用）。
     edits=[{"file": "...", "old": "...", "new": "..."}] / line_edits=[{"file": "...", "start_line": 10, "end_line": 12, "expect_first": "...", "new_text": "..."}]（±5行ズレ自動補正）。
     40行超の巨大置換は自動停止(force_large=Trueで解除)。test: ""=関連のみ / "all"=全件 / "none"=省略 / "-k 語"=pytest引数。undo=Trueで直前を戻す。
-    publish="コミットの題" で、当たる試験が通れば commit→push まで 1 回で済ませる（全部の試験は push の後に裏で）。"""
+    返事の [見直し] に直した関数の呼び元が出る。publish="コミットの題" で、全部の試験が通れば commit→push（落ちたら push しない）。"""
     res = _py_fix_core(edits, test=test, undo=undo,
                        root=Path(__file__).resolve().parent,
                        reload_fn=reload_tools, run_tests=_py_fix_run_tests,
@@ -5337,7 +5373,7 @@ def py_fix(edits: list | str = "", test: str = "", undo: bool = False,
     if undo:
         if "[NG]" in res:
             return res
-        return res + "\n[報告の1行] 直前の直しを戻しました（push はしていません）。"
+        return res + "\n[結果] 直前の直しを戻しました（push はしていません）。"
     return _py_fix_then_publish(res, publish)
 
 
