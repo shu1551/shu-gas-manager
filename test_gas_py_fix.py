@@ -153,6 +153,26 @@ def test_publish_runs_full_tests_before_push(monkeypatch, tmp_path):
     assert srv._bg_publish_status_note(tmp_path / "none.json") == ""
 
 
+def test_publish_watches_ci_in_background(monkeypatch, tmp_path):
+    """push の後の CI は前で待たず裏で見張り、落ちたときだけ [注] を出す（2026-12-10）。"""
+    started = []
+    monkeypatch.setattr(srv, "_gas_dispatch", lambda c: "[OK] push 完了 (1.0 秒): main @ abc1234")
+    monkeypatch.setattr(srv, "_start_ci_watch", lambda sha, root=None: started.append(sha) or True)
+    out = srv._py_fix_then_publish("[OK] 直しました", "題")
+    assert started == ["abc1234"] and "CI は裏で見張っています" in out, (started, out)
+    monkeypatch.setattr(srv, "_start_ci_watch", lambda sha, root=None: False)
+    assert "CI は裏で" not in srv._py_fix_then_publish("[OK] 直しました", "題")
+    assert srv._bg_ci_note({"sha": "abc", "ci": None}) == ""
+    assert srv._bg_ci_note({"sha": "abc", "ci": "success", "run": "9"}) == ""
+    note = srv._bg_ci_note({"sha": "abc", "ci": "failure", "run": "9", "tail": ["FAILED test_x.py::test_y", "1 failed"]})
+    assert "abc" in note and "FAILED test_x.py::test_y" in note and "gh run view 9 --log-failed" in note, note
+    p = tmp_path / "ci.json"
+    p.write_text('{"sha": "abc", "ci": "failure", "run": "9", "tail": ["1 failed"]}', encoding="utf-8")
+    assert "1 failed" in srv._bg_ci_status_note(p)
+    assert srv._bg_ci_status_note(tmp_path / "none.json") == ""
+    assert srv._start_ci_watch("abc1234") is False  # 試験の中では裏を起こさない
+
+
 def test_last_ask_ts_keeps_first_ask_until_done(tmp_path, monkeypatch):
     """頼みの途中の一言（ask）で数え直さず、終わりの印（done）の後の一番早い ask から数える（2026-12-09）。"""
     monkeypatch.setattr("time.time", lambda: 10000.0)

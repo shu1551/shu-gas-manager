@@ -4589,6 +4589,81 @@ def _bg_publish_status_note(path=None):
         return ""
 
 
+_CI_WATCH_CODE = (
+    "import json,os,subprocess,sys,time\n"
+    "r,s,f=sys.argv[1:4]\n"
+    "kw=dict(capture_output=True,text=True,encoding='utf-8',errors='replace',cwd=r,"
+    "creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))\n"
+    "def put(d):\n"
+    "    open(f,'w',encoding='utf-8').write(json.dumps(d,ensure_ascii=False))\n"
+    "full=(subprocess.run(['git','rev-parse',s],**kw).stdout or '').strip() or s\n"
+    "d={'sha':s,'ci':None}\n"
+    "put(d)\n"
+    "rid=''\n"
+    "for _ in range(40):\n"
+    "    rid=(subprocess.run(['gh','run','list','--commit',full,'-L','1','--json','databaseId','-q','.[0].databaseId'],**kw).stdout or '').strip()\n"
+    "    if rid: break\n"
+    "    time.sleep(3)\n"
+    "if not rid:\n"
+    "    d['ci']='none'\n"
+    "else:\n"
+    "    d['run']=rid\n"
+    "    w=subprocess.run(['gh','run','watch',rid,'--exit-status'],**kw)\n"
+    "    d['ci']='success' if w.returncode==0 else 'failure'\n"
+    "    if w.returncode:\n"
+    "        lg=subprocess.run(['gh','run','view',rid,'--log-failed'],**kw).stdout or ''\n"
+    "        d['tail']=[x.split('Z ',1)[-1].strip() for x in lg.splitlines() if 'FAILED ' in x or ' failed' in x][:8]\n"
+    "put(d)\n"
+)
+
+
+def _ci_watch_path():
+    import tempfile as _tf
+    return Path(_tf.gettempdir()) / "gas_manager_ci_bg.json"
+
+
+def _start_ci_watch(sha: str, root: Path | None = None) -> bool:
+    """push した sha の CI（GitHub Actions）を裏で見張る（前で待たない・2026-12-10）。
+
+    結果は一時ファイルに残し、落ちていれば次の py の道具の返事の末尾に [注] で出す。
+    gh が無い・CI の設定が無い・試験の中なら見張らず False。
+    """
+    import shutil as _sh
+    import subprocess as _sp
+    root = Path(root) if root is not None else Path(__file__).resolve().parent
+    if (not sha or "PYTEST_CURRENT_TEST" in os.environ or not _sh.which("gh")
+            or not (root / ".github" / "workflows").is_dir()):
+        return False
+    try:
+        kw = {"creationflags": 0x08000000 | 0x00000200} if os.name == "nt" else {"start_new_session": True}
+        _sp.Popen([sys.executable, "-c", _CI_WATCH_CODE, str(root), sha, str(_ci_watch_path())],
+                  stdin=_sp.DEVNULL, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, **kw)
+        return True
+    except Exception:
+        return False
+
+
+def _bg_ci_note(info) -> str:
+    """裏で見張った CI が落ちていたら一言（通った・まだ走っているなら空）。"""
+    if not isinstance(info, dict) or info.get("ci") != "failure":
+        return ""
+    tail = " / ".join(str(x) for x in (info.get("tail") or [])[:6])
+    return (f"[注] {info.get('sha', '')} の CI（GitHub Actions）が落ちています: {tail}。"
+            f"gh run view {info.get('run', '')} --log-failed で読んで直し、publish し直してください。")
+
+
+def _bg_ci_status_note(path=None) -> str:
+    """前回 push した後の CI の結果を読む（py の道具の返事の末尾に出す・試験中は本物を読まない）。"""
+    if path is None:
+        if "PYTEST_CURRENT_TEST" in os.environ:
+            return ""
+        path = _ci_watch_path()
+    try:
+        return _bg_ci_note(json.loads(Path(path).read_text(encoding="utf-8")))
+    except Exception:
+        return ""
+
+
 def _ai_sid():
     """この道具を起こした Claude Code の会話の印（先頭 8 文字・無ければ空）。フックも同じ環境変数を書く。"""
     return (os.environ.get("CLAUDE_CODE_SESSION_ID") or "")[:8]
@@ -4674,7 +4749,7 @@ def _track_ai_turn(kind: str = "", reset: bool = False) -> str:
             f_t.write(_jt.dumps(rec_t) + "\n")
     except Exception:
         pass
-    bg_n = _bg_publish_status_note()
+    bg_n = "\n".join(x for x in (_bg_publish_status_note(), _bg_ci_status_note()) if x)
     return f"[⏱ 経過 {elapsed}s | inspect:{ic} / fix:{fc}]" + (f"\n{bg_n}" if bg_n else "")
 
 
@@ -5275,7 +5350,9 @@ def _py_fix_then_publish(res: str, publish: str) -> str:
         return res + review + "\n" + out + "\n[push せず] 全部の試験か公開の検査が通っていないので止めました（直しは書いたまま）。"
     m = re.search(r"\b[0-9a-f]{7,40}\b", out)
     sha = f"（{m.group(0)[:7]}）" if m else ""
-    return res + review + "\n" + out + f"\n[結果] 「{msg.splitlines()[0].strip()}」を直して、全部の試験を通して push しました{sha}。"
+    ci = ("CI は裏で見張っています（前で待たずに報告する。落ちたら次の py の道具の返事に [注] が出る）。"
+          if m and _start_ci_watch(m.group(0)) else "")
+    return res + review + "\n" + out + f"\n[結果] 「{msg.splitlines()[0].strip()}」を直して、全部の試験を通して push しました{sha}。{ci}"
 
 
 @mcp.tool(**_ALWAYS_LOAD)
