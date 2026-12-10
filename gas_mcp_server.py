@@ -282,6 +282,8 @@ def set_alias(name: str, script_id: str) -> str:
         name: 登録するプロジェクト名・別名
         script_id: 対象のスクリプトID
     """
+    if not name:
+        return "別名がありません"
     client = get_client()
     res = client.set_alias(name, script_id)
     return f"[SUCCESS] プロジェクト別名を登録しました: '{res['name']}' -> '{res['script_id']}' (全 {res['total_aliases']}件)"

@@ -942,6 +942,12 @@ def test_disk_content_cache_persistence(tmp_path):
         assert client2._request_with_retry.call_count == 0
         assert res2["files"][0]["name"] == "persisted"
 
+def test_set_alias_empty_name_returns_message():
+    with patch("gas_mcp_server.get_client") as gc:
+        assert gas_mcp_server.set_alias("", "dummy_id") == "別名がありません"
+        gc.assert_not_called()
+
+
 def test_mcp_unified_gas_command(mock_client):
     content = {
         "files": [
