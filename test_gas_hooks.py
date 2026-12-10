@@ -277,6 +277,18 @@ def test_draft_empty_arg_builds_cond_and_call(tmp_path, monkeypatch):
     assert out.startswith("[組みかけ]")  # 引数に当たらない言葉は穴のまま
 
 
+def test_draft_targets_func_in_the_saying_sentence(tmp_path):
+    root = _io_root(tmp_path, MOD_IO + MOD_NEST.split("\n\n\n", 1)[1])
+    ask = "背景: add_hook は別の話です。\nTask:\nmod_io.py の save_conf で、鍵が空のときは「鍵がありません」と返す"
+    out = gas_hooks.build(ask, root=root)
+    assert out.startswith("[先撃ち]") and "+    if not key:" in out and "save_conf: " in out
+    p = root / "mod_io.py"
+    p.write_text(p.read_text(encoding="utf-8").replace('    data = {}\n    if path.exists():\n        raw',
+                                                      '    if not key:\n        return "鍵がありません"\n    data = {}\n    if path.exists():\n        raw'), encoding="utf-8")
+    out = gas_hooks.build(ask, root=root)
+    assert "[先撃ち]" not in out and "もう同じ守りがある" in (root / ".py_fix_misses.tsv").read_text(encoding="utf-8")
+
+
 def test_draft_skips_questions_and_records_misses(tmp_path):
     root = _io_root(tmp_path)
     out = gas_hooks.build("mod_io.py の save_conf は、書けないときに「書けませんでした」と返す？", root=root)

@@ -709,8 +709,10 @@ def _empty_guard(fn, stmts, lines, text, msg, lit, rel, sit):
     else:
         cond = f"not {a.arg}"
         empty = "[]" if re.search(r"list|List|Sequence|tuple", ann or "") else "{}" if re.search(r"dict|Dict|Mapping", ann or "") else '""'
-    for st, _ in stmts:  # 同じ文を返す守りがあればその条件に足す
+    for st, _ in stmts:  # 同じ文を返す守りがあればその条件に足す（もう同じ式があれば下書きを作らない）
         if _is_msg_guard(st) and lit in _str_text(st.body[0].value):
+            if re.sub(r"\s+", "", cond) in re.sub(r"\s+", "", ast.get_source_segment(text, st.test) or ""):
+                raise ValueError("もう同じ守りがある")
             return _extend_if(lines, text, st, f" or {cond}"), (i, a.arg, empty)
     # 引数を初めて使う文の前に置く（例外を投げる呼び出しより先に返す）
     body = fn.body[1:] if ast.get_docstring(fn) is not None and len(fn.body) > 1 else fn.body
@@ -959,7 +961,14 @@ def _draft(prompt, picked, root):
     m = FIX_RE.search(prompt)
     if _ASK_RE.search(prompt):
         raise ValueError("問いの頼み")
-    rel, name = picked[0][0], picked[0][2].name
+    # 的は返す文と同じ文の中で、「」の前にいちばん近く出た関数（前置きや背景に出た名前に引っ張られない・2026-12-10）
+    head = prompt[:m.start()]
+    sent = head[max(head.rfind("。"), head.rfind("\n")) + 1:]
+    at = [(max((x.start() for x in re.finditer(rf"(?<![\w.]){re.escape(p[2].name)}(?!\w)", sent)), default=-1), p) for p in picked]
+    pos, best = max(at, key=lambda x: x[0])
+    if pos < 0:
+        raise ValueError("返す文の文に的の関数が無い")
+    rel, name = best[0], best[2].name
     text = (root / rel).read_text(encoding="utf-8-sig")
     lines = text.splitlines()
     fn = _defs(text).get(name)
