@@ -234,13 +234,19 @@ _IDIOMS = (
     ("shape", re.compile(r"形が(?:違|ちが|おかし|変)|(?:辞書|dict|オブジェクト|リスト|list|配列)\s*(?:で|じゃ)(?:は)?な")),
     ("broken", re.compile(r"壊れ|こわれ|JSON\s*(?:で|じゃ)(?:は)?な|パースでき|解析でき|読めな")),
     ("missing", re.compile(r"(?:ファイル|\.\w{2,5}|パス)\s*が\s*(?:無|な|存在しな|見つからな)")),
+    ("empty", re.compile(r"が\s*(?:空|未設定|未入力|None)")),
 )
+# 「〜が空」の〜を引数の名前に当てる言葉（英字の語はそのまま名前として当てる）
+_EMPTY_RE = re.compile(r"(?P<w>[^\s、,。]+?)\s*が\s*(?:空|未設定|未入力|None)")
+_WORDS = {"鍵": ("key", "token", "secret"), "キー": ("key",), "トークン": ("token",), "名前": ("name",),
+          "パス": ("path",), "番号": ("id", "no", "num"), "本文": ("body", "text"), "文": ("text",), "題": ("title",),
+          "一覧": ("items", "rows", "names"), "値": ("value", "val"), "頼み": ("ask", "prompt"), "式": ("expr", "formula")}
 _OS_ERR = {"OSError", "IOError", "PermissionError", "EnvironmentError", "Exception", "BaseException"}
 _CATCH = {"write": ("OSError", _OS_ERR), "read": ("OSError", _OS_ERR),
           "broken": ("json.JSONDecodeError", {"JSONDecodeError", "ValueError", "Exception", "BaseException"})}
 _KINDS = {"write": {"write"}, "read": {"read"}, "broken": {"parse"}}
 _SLUG = {"write": "cannot_write", "read": "cannot_read", "broken": "broken_json", "shape": "wrong_shape",
-         "missing": "missing_file", "hole": "guard"}
+         "missing": "missing_file", "empty": "empty_value", "hole": "guard"}
 _WRITE_ATTRS = {"write_text", "write_bytes", "mkdir", "touch", "unlink", "rename", "rmdir", "chmod", "symlink_to"}
 _READ_ATTRS = {"read_text", "read_bytes"}
 _MOD_CALLS = {"json": {"dump": "write", "loads": "parse", "load": "parse"}, "pickle": {"dump": "write"},
@@ -684,6 +690,29 @@ def _hole_guard(fn, stmts, lines, text, msg, lit, rel):
             f"{rel} の L{n} の前（書く・変える前）に入る `if 式:` の式")
 
 
+def _empty_guard(fn, stmts, lines, text, msg, lit, rel, sit):
+    """「〜が空のとき」の〜を引数 1 つに当て、`not 引数` の守りを置く。返すのは (置換, (呼び方の位置, 名前, 空の値))。当たらなければ None。"""
+    m = _EMPTY_RE.search(sit)
+    if not m:
+        return None
+    w = re.split(r"の", m.group("w"))[-1]
+    cands = {w, w.lower()} | set(_WORDS.get(w, ()))
+    args = fn.args.posonlyargs + fn.args.args
+    off = 1 if args and args[0].arg in ("self", "cls") else 0
+    hits = [(i - off, a) for i, a in enumerate(args) if i >= off and any(a.arg == c or a.arg.endswith("_" + c) for c in cands)]
+    if len(hits) != 1:
+        return None
+    i, a = hits[0]
+    ann = ast.get_source_segment(text, a.annotation) if a.annotation is not None else ""
+    if "None" in m.group(0):
+        cond, empty = f"{a.arg} is None", "None"
+    else:
+        cond = f"not {a.arg}"
+        empty = "[]" if re.search(r"list|List|Sequence|tuple", ann or "") else "{}" if re.search(r"dict|Dict|Mapping", ann or "") else '""'
+    code, _ = _hole_guard(fn, stmts, lines, text, msg, lit, rel)
+    return {"old": code["old"], "new": code["new"].replace(HOLES["cond"], cond)}, (i, a.arg, empty)
+
+
 def _calls_name(c, name) -> bool:
     return (isinstance(c.func, ast.Attribute) and c.func.attr == name) or (isinstance(c.func, ast.Name) and c.func.id == name)
 
@@ -733,6 +762,18 @@ def _test_draft(root, rel, name, idiom, patch, lit, hint, holes, bad):
         raise ValueError("試験の見本が無い")
     _, tp, ttext, tfn, setup, ssrc, call = best
     call_src = ast.get_source_segment(ttext, call)
+    if idiom == "empty":  # 見本の呼び方の、空にする引数だけを空の値に替える
+        i, pname, empty = patch
+
+        def seg(n):
+            return ast.get_source_segment(ttext, n)
+        pos = [seg(x) for x in call.args]
+        kws = [f"{k.arg}={empty if k.arg == pname else seg(k.value)}" if k.arg else f"**{seg(k.value)}" for k in call.keywords]
+        if pname not in {k.arg for k in call.keywords}:
+            if len(pos) <= i or any(isinstance(x, ast.Starred) for x in call.args[:i + 1]):
+                raise ValueError("見本の呼び方に空にする引数が無い")
+            pos[i] = empty
+        call_src = f"{seg(call.func)}({', '.join(pos + kws)})"
     add = [kw for kw in _kwargs(hint) if kw.split("=")[0].strip() not in {k.arg for k in call.keywords}]
     if add:
         call_src = call_src[:-1].rstrip() + (", " if call.args or call.keywords else "") + ", ".join(add) + ")"
@@ -744,6 +785,8 @@ def _test_draft(root, rel, name, idiom, patch, lit, hint, holes, bad):
                   else f"    monkeypatch.setattr({_q(t)}, _boom)" for t in patch]
         if "monkeypatch" not in fixtures:
             fixtures.append("monkeypatch")
+    elif idiom == "empty":
+        extra = []
     elif idiom in ("broken", "shape", "missing"):
         ys = [ast.get_source_segment(ttext, c.func.value) for st in setup for c in ast.walk(st)
               if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr == "write_text"]
@@ -930,6 +973,10 @@ def _draft(prompt, picked, root):
             code, bad = got
     elif idiom == "missing":
         code = _missing_guard(fn, stmts, lines, text, msg)
+    elif idiom == "empty":
+        got = _empty_guard(fn, stmts, lines, text, msg, lit, rel, sit)
+        if got:
+            code, patch = got
     if code is None:
         idiom = "hole"
         code, where = _hole_guard(fn, stmts, lines, text, msg, lit, rel)

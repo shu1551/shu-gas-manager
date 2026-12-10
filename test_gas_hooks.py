@@ -253,16 +253,28 @@ def test_title_keeps_period_inside_quote():
 
 def test_draft_hole_fill_then_learned(tmp_path, monkeypatch):
     root = _io_root(tmp_path)
-    ask = "mod_io.py の save_conf で、鍵が空のときは「鍵がありません」と返す。試験も足す"
+    ask = "mod_io.py の save_conf で、鍵が長すぎるときは「鍵が長すぎます」と返す。試験も足す"
     out = gas_hooks.build(ask, root=root)
     assert out.startswith("[組みかけ]") and "⟪cond⟫" in out and "### mod_io.py" in out
     did = re.search(r'draft="(d[0-9a-f]+)"', out).group(1)
     assert "穴が残っています: cond" in gas_hooks.take_draft(did, None, root=root)
-    fill = {"cond": "not key", "call": 'mod_io.save_conf(p, "")'}
+    fill = {"cond": "len(key) > 10", "call": 'mod_io.save_conf(p, "x" * 11)'}
     gas_hooks.learn(gas_hooks.take_draft(did, fill, root=root)["key"], fill, root=root)
     again = gas_hooks.build(ask, root=root)
     assert again.startswith("[先撃ち]") and "前に埋めた穴" in again
     _run_draft(root, monkeypatch, again)
+
+
+def test_draft_empty_arg_builds_cond_and_call(tmp_path, monkeypatch):
+    root = _io_root(tmp_path)
+    out = gas_hooks.build("mod_io.py の save_conf で、鍵が空のときは「鍵がありません」と返す。試験も足す", root=root)
+    assert out.startswith("[先撃ち]") and "⟪" not in out
+    d = _run_draft(root, monkeypatch, out)
+    assert d["test_name"] == "test_save_conf_empty_value"
+    assert "if not key:" in (root / "mod_io.py").read_text(encoding="utf-8")
+    assert 'mod_io.save_conf(p, "")' in (root / "test_mod_io.py").read_text(encoding="utf-8")
+    out = gas_hooks.build("mod_io.py の save_conf で、色が空のときは「色がありません」と返す。試験も足す", root=_io_root(tmp_path / "b") if (tmp_path / "b").mkdir() is None else None)
+    assert out.startswith("[組みかけ]")  # 引数に当たらない言葉は穴のまま
 
 
 def test_draft_skips_questions_and_records_misses(tmp_path):
