@@ -709,8 +709,14 @@ def _empty_guard(fn, stmts, lines, text, msg, lit, rel, sit):
     else:
         cond = f"not {a.arg}"
         empty = "[]" if re.search(r"list|List|Sequence|tuple", ann or "") else "{}" if re.search(r"dict|Dict|Mapping", ann or "") else '""'
-    code, _ = _hole_guard(fn, stmts, lines, text, msg, lit, rel)
-    return {"old": code["old"], "new": code["new"].replace(HOLES["cond"], cond)}, (i, a.arg, empty)
+    for st, _ in stmts:  # 同じ文を返す守りがあればその条件に足す
+        if _is_msg_guard(st) and lit in _str_text(st.body[0].value):
+            return _extend_if(lines, text, st, f" or {cond}"), (i, a.arg, empty)
+    # 引数を初めて使う文の前に置く（例外を投げる呼び出しより先に返す）
+    body = fn.body[1:] if ast.get_docstring(fn) is not None and len(fn.body) > 1 else fn.body
+    at = next((st for st in body if any(isinstance(x, ast.Name) and x.id == a.arg for x in ast.walk(st))), body[-1])
+    ind, n = " " * at.col_offset, at.lineno
+    return _rep(lines, text, n, n, [ind + f"if {cond}:", ind + f"    return {msg}", lines[n - 1]]), (i, a.arg, empty)
 
 
 def _calls_name(c, name) -> bool:
@@ -719,19 +725,30 @@ def _calls_name(c, name) -> bool:
 
 def _pick_sample(root, rel, name):
     """見本の試験: 的を素直に呼ぶ 1 本（同じ名の試験ファイル・前置きで JSON を書く・キーワード無しの呼び方・短い物を先に）。"""
-    best, want = None, "test_" + rel
+    best, want, stem = None, "test_" + rel, Path(rel).stem
     for tp in sorted(root.glob("test_*.py"), key=lambda p: p.name != want):
         try:
             ttext = tp.read_text(encoding="utf-8-sig")
             tree = ast.parse(ttext) if name in ttext else None
         except (OSError, SyntaxError):
             continue
+        # 的を呼ぶと言えるのは「モジュール.名前(…)」か「from モジュール import 名前」の名前(…)だけ（同じ名の別のメソッドを拾わない）
+        mods = {(al.asname or al.name) for n in (tree.body if tree else []) if isinstance(n, ast.Import)
+                for al in n.names if al.name == stem}
+        bare = any(isinstance(n, ast.ImportFrom) and n.module == stem and any(al.name == name and not al.asname for al in n.names)
+                   for n in (tree.body if tree else []))
+
+        def mine(c, mods=mods, bare=bare):
+            f = c.func
+            if isinstance(f, ast.Name):
+                return f.id == name and bare
+            return isinstance(f, ast.Attribute) and f.attr == name and isinstance(f.value, ast.Name) and f.value.id in mods
         for t in (tree.body if tree else []):
             if not (isinstance(t, ast.FunctionDef) and t.name.startswith("test_")):
                 continue
             body = t.body[1:] if ast.get_docstring(t) is not None else t.body
             for k, st in enumerate(body):
-                call = next((c for c in ast.walk(st) if isinstance(c, ast.Call) and _calls_name(c, name)), None)
+                call = next((c for c in ast.walk(st) if isinstance(c, ast.Call) and mine(c)), None)
                 if call is None:
                     continue
                 if isinstance(st, (ast.Expr, ast.Assign, ast.AnnAssign, ast.Assert)):
