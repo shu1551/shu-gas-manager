@@ -5338,6 +5338,8 @@ def _py_fix_then_publish(res: str, publish: str) -> str:
     """直しと当たる試験が通ったら、全部の試験を通してから commit→push する（落ちたら push しない。2026-12-10 速さより質）。
     直した関数の呼び元を [見直し] に付ける。"""
     msg = (publish or "").replace('"', "").replace("'", "").strip()
+    if msg and res.startswith("使い方:"):
+        res = ""  # edits なしの公開だけの呼び出し（見直してから公開）では使い方を出さない（2026-12-10）
     if "[NG]" in res:
         return res + ("\n[push せず] 直しか試験が通っていないので止めました。" if msg else "")
     review = _py_fix_review_note(res)
@@ -5352,7 +5354,7 @@ def _py_fix_then_publish(res: str, publish: str) -> str:
     sha = f"（{m.group(0)[:7]}）" if m else ""
     ci = ("CI は裏で見張っています（前で待たずに報告する。落ちたら次の py の道具の返事に [注] が出る）。"
           if m and _start_ci_watch(m.group(0)) else "")
-    return res + review + "\n" + out + f"\n[結果] 「{msg.splitlines()[0].strip()}」を直して、全部の試験を通して push しました{sha}。{ci}"
+    return (res + review + "\n" + out).lstrip("\n") + f"\n[結果] 「{msg.splitlines()[0].strip()}」を直して、全部の試験を通して push しました{sha}。{ci}"
 
 
 @mcp.tool(**_ALWAYS_LOAD)
