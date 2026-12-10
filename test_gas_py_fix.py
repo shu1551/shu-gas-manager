@@ -890,6 +890,52 @@ def test_review_note_lists_callers_of_fixed_funcs(tmp_path):
     assert srv._py_fix_review_note("[OK] 直しました", root=tmp_path) == ""
 
 
+def test_py_fix_symbol_edits_and_count_guard(tmp_path, monkeypatch):
+    """名前で直す（差し替え・足す）と count（数が合えば全部・違えば場所を返して書かない。2026-12-10 Serena に学んだ）。"""
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))
+    (tmp_path / "m.py").write_text(
+        "def f(x):\n    return x\n\n\ndef g():\n    a = 1\n    b = 1\n    return f(a) + f(b)\n", encoding="utf-8")
+    ok = srv._py_fix_batch_core([{"path": "m.py", "replacements": [
+        {"symbol": "f", "body": "def f(x):\n    return x * 2\n"},
+        {"after": "g", "body": "def h():\n    return g() + 1\n"},
+        {"old": "= 1", "new": "= 2", "count": 2, "func": "g"}]}], test="none", root=tmp_path)
+    assert ok.startswith("[OK]") and "名前で: f を差し替えた" in ok, ok
+    txt = (tmp_path / "m.py").read_text(encoding="utf-8")
+    assert "    return x * 2\n" in txt and "    a = 2\n    b = 2\n" in txt and "\n\n\ndef h():\n    return g() + 1\n" in txt, txt
+    ng = srv._py_fix_core([{"file": "m.py", "old": "= 2", "new": "= 3", "count": 3}], test="none", root=tmp_path)
+    assert ng.startswith("[NG]") and "2 か所（L6・L7）" in ng and "count の 3" in ng, ng
+
+
+def test_py_fix_stops_when_callers_no_longer_fit(tmp_path, monkeypatch):
+    """引数を足した・消した関数の呼び元が合わなくなるなら書かない（同じ回で呼び元も直せば通る・force で外せる。2026-12-10）。"""
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))
+    (tmp_path / "m.py").write_text("def f(x):\n    return x\n", encoding="utf-8")
+    (tmp_path / "n.py").write_text("import m\n\n\ndef use():\n    return m.f(1)\n", encoding="utf-8")
+    ng = srv._py_fix_core([{"file": "m.py", "symbol": "f", "body": "def f(x, y):\n    return x + y\n"}],
+                          test="none", root=tmp_path)
+    assert ng.startswith("[NG]") and "呼び元と合わなくなる" in ng and "n.py:L5（use）" in ng and "y が渡っていない" in ng, ng
+    assert (tmp_path / "m.py").read_text(encoding="utf-8") == "def f(x):\n    return x\n"
+    ok = srv._py_fix_batch_core([
+        {"path": "m.py", "symbol": "f", "body": "def f(x, y):\n    return x + y\n"},
+        {"path": "n.py", "old": "m.f(1)", "new": "m.f(1, 2)"}], test="none", root=tmp_path)
+    assert ok.startswith("[OK]"), ok
+    ok2 = srv._py_fix_core([{"file": "m.py", "symbol": "f", "body": "def f(x, y, z=0):\n    return x + y + z\n"}],
+                           test="none", root=tmp_path)
+    assert ok2.startswith("[OK]") and "[呼び元] 引数が変わった" in ok2 and "呼び元 1 件はそのまま合う" in ok2, ok2
+    gone = srv._py_fix_core([{"file": "m.py", "symbol": "f", "delete": True}], test="none", root=tmp_path)
+    assert gone.startswith("[NG]") and "「f」はもう無い" in gone, gone
+    forced = srv._py_fix_core([{"file": "m.py", "symbol": "f", "delete": True, "force": True}], test="none", root=tmp_path)
+    assert forced.startswith("[OK]") and "force で進めた" in forced, forced
+
+
+def test_py_inspect_outline_for_bare_file_target(tmp_path):
+    """ファイル名だけを渡すと見取り図（クラス・関数と行の範囲）を返す（2026-12-10）。"""
+    (tmp_path / "m.py").write_text(
+        'def f(x):\n    """足す。"""\n    return x\n\n\nclass A:\n    def g(self):\n        return 1\n', encoding="utf-8")
+    out = srv._py_inspect_core(targets=["m.py"], root=tmp_path)
+    assert "## m.py の見取り図（全 8 行・関数 2・クラス 1）" in out and "L1-3 f — 足す。" in out and "  L7-8 A.g" in out, out
+
+
 def test_ai_turn_tracker_and_budget_warning():
     """_track_ai_turn が経過秒数・呼出回数を出力し、inspect>=4 で警告を出すこと。"""
     srv._track_ai_turn(reset=True)

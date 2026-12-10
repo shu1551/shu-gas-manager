@@ -41,6 +41,8 @@ PUBLIC_FILES = [
     "gas_mcp_tool_tiers.json",
     "test_gas_mcp_tiers.py",
     "test_gas_py_fix.py",
+    "py_symbols.py",
+    "test_py_symbols.py",
     "gas_hooks.py",
     "test_gas_hooks.py",
     "gas_workspace.py",
