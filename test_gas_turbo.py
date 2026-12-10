@@ -12,9 +12,8 @@ HERE = Path(__file__).resolve().parent
 
 
 def _pin_node_tz_tokyo(monkeypatch):
-    """日付の試験は node の実行環境を JST に決める（CI の Linux は UTC。常駐ワーカーは環境を引き継がないので一回起こしの道で）。"""
+    """日付の試験は node の実行環境を JST に決める（CI の Linux は UTC。常駐ワーカーは TZ が変われば起こし直す）。"""
     monkeypatch.setenv("TZ", "Asia/Tokyo")
-    monkeypatch.setenv("GAS_TURBO_NO_WORKER", "1")
 
 
 def _sample_sheet(title="データ"):
@@ -610,8 +609,8 @@ def test_turbo_step4_freeze_and_hide_show():
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
 def test_turbo_step4_date_read_write_roundtrip(monkeypatch):
-    _pin_node_tz_tokyo(monkeypatch)
     """Step 4: Asia/Tokyo の日付シリアル値読み取りと new Date(y,m,d) 書き込みが往復一致すること"""
+    _pin_node_tz_tokyo(monkeypatch)
     pre = _sample_sheet()
     # 2026-12-06 の Sheets シリアル値 = 46362
     pre["sheets"][0]["data"][0]["rowData"].append({
@@ -651,9 +650,31 @@ def test_turbo_step4_date_read_write_roundtrip(monkeypatch):
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
+def test_turbo_worker_restarts_when_tz_changes(monkeypatch):
+    """常駐ワーカーは TZ が変わったら起こし直す（前の TZ のまま日付を読まない・2026-12-10）。"""
+    monkeypatch.delenv("GAS_TURBO_NO_WORKER", raising=False)
+    pre = _sample_sheet()
+    pre["sheets"][0]["data"][0]["rowData"].append({"values": [{
+        "userEnteredValue": {"numberValue": 46362}, "effectiveValue": {"numberValue": 46362},
+        "formattedValue": "2026/12/06",
+        "userEnteredFormat": {"numberFormat": {"type": "DATE", "pattern": "yyyy/MM/dd"}},
+        "effectiveFormat": {"numberFormat": {"type": "DATE", "pattern": "yyyy/MM/dd"}},
+    }]})
+    job = {
+        "src": 'function __ws_script__() { return String(SpreadsheetApp.getActiveSheet().getRange("A4").getValue().getDate()); }\n',
+        "name": "__ws_script__", "ssId": "SS1", "sheetName": "データ", "selection": "", "pre": pre,
+    }
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    out = D.run_script_core(job)
+    assert out["kind"] == "done" and out["retText"] == "6", out
+    monkeypatch.setenv("TZ", "UTC")  # シートは Asia/Tokyo。起こし直さなければ前の JST の node が done を返してしまう
+    assert D.run_script_core(job)["kind"] == "fallback"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
 def test_turbo_step4_date_edge_cases(monkeypatch):
-    _pin_node_tz_tokyo(monkeypatch)
     """Step 4 日付境界テスト: 1899/12/30 基準・うるう年・時刻(12:00 / 23:59:59)・TZ 不一致フォールバック"""
+    _pin_node_tz_tokyo(monkeypatch)
     pre = _sample_sheet()
     # 1900-03-01=61, 2000-02-29=36585, 2024-02-29=45351, 2026-12-06 12:00:00=46362.5, 2026-12-06 23:59:59=46362 + 86399/86400
     s_235959 = 46362 + 86399 / 86400
@@ -1805,8 +1826,8 @@ def test_phase2_4_cross_sheet_struct_touched_and_shrunk_sheet_range_clip(tmp_pat
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node が未導入")
 def test_phase2_5_formula_referencing_date_cells_uses_serial_numbers(monkeypatch):
-    _pin_node_tz_tokyo(monkeypatch)
     """数式内で日付書式セルを参照した際、Dateオブジェクトではなくシリアル値で演算され #VALUE! にならないこと"""
+    _pin_node_tz_tokyo(monkeypatch)
     pre_dt = _sample_sheet()
     pre_dt["sheets"][0]["data"][0]["rowData"] = [
         {"values": [

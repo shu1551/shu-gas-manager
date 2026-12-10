@@ -777,11 +777,13 @@ def run_script_core(job, timeout=20):
         return _run_script_core_oneshot(node, path, payload_bytes, timeout)
     cur_key = f"{_CORE.get('key', '')}:{path.stat().st_mtime_ns if path.is_file() else 0}"
     cur_hf = os.environ.get("GAS_TURBO_NO_HF", "")
+    cur_tz = os.environ.get("TZ", "")  # node の日付は起動時の TZ で決まる。変わったら起こし直す
     with _TURBO_WORKER_LOCK:
         proc = _TURBO_WORKER.get("proc")
         if (proc is None or proc.poll() is not None
                 or _TURBO_WORKER.get("key") != cur_key
-                or _TURBO_WORKER.get("env_hf") != cur_hf):
+                or _TURBO_WORKER.get("env_hf") != cur_hf
+                or _TURBO_WORKER.get("env_tz") != cur_tz):
             if proc is not None:
                 try:
                     proc.terminate()
@@ -796,7 +798,7 @@ def run_script_core(job, timeout=20):
                 bufsize=0,
                 **kw,
             )
-            _TURBO_WORKER.update(proc=proc, key=cur_key, env_hf=cur_hf)
+            _TURBO_WORKER.update(proc=proc, key=cur_key, env_hf=cur_hf, env_tz=cur_tz)
         try:
             proc.stdin.write(payload_bytes + b"\n")
             proc.stdin.flush()

@@ -2529,8 +2529,8 @@ process.stdout.write(JSON.stringify(list));
 
 
 def test_my_macro_runs_in_browser_and_falls_back_to_gas(monkeypatch):
-    monkeypatch.setenv("TZ", "Asia/Tokyo")  # 日付の分かれ目（シート Etc/GMT と実行環境の不一致）を CI の UTC でも決めておく
     """マイマクロを画面の中の SpreadsheetApp の代わりで走らせ、代わりに無い所に当たったら何も書かずに GAS の道へ回すこと。"""
+    monkeypatch.setenv("TZ", "Asia/Tokyo")  # 日付の分かれ目（シート Etc/GMT と実行環境の不一致）を CI の UTC でも決めておく
     html = combo_mod.SIDEBAR_TEMPLATE.read_text(encoding="utf-8")
     scripts = re.findall(r"<script[^>]*>([\s\S]*?)</script>", html)
     sheet = json.loads((Path(__file__).parent / "test_data" / "combo_runner_probe_sheet.json").read_text(encoding="utf-8"))
