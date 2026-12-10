@@ -161,7 +161,7 @@ def reload_tools() -> str:
     if "gas_local_extras" in sys.modules:
         import gas_local_extras
         importlib.reload(gas_local_extras)
-    for _mod_name in ("py_symbols", "gas_mcp_tiers", "gas_ws_catalog", "gas_ws_find", "gas_ws_check", "gas_ws_ask", "gas_ws_api", "gas_ws_insights", "gas_ws_direct", "gas_ws_browser", "gas_workspace", "gas_ws_combo", "gas_hooks"):
+    for _mod_name in ("py_symbols", "publish_check", "gas_mcp_tiers", "gas_ws_catalog", "gas_ws_find", "gas_ws_check", "gas_ws_ask", "gas_ws_api", "gas_ws_insights", "gas_ws_direct", "gas_ws_browser", "gas_workspace", "gas_ws_combo", "gas_hooks"):
         if _mod_name in sys.modules:
             importlib.reload(sys.modules[_mod_name])
     gas_mcp_tiers.load_tier_manifest(force_reload=True)
@@ -3290,7 +3290,10 @@ def _gas_dispatch(command: str) -> str:
             return "コミットメッセージを指定してください: gas('publish \"変更内容\" [--full]')"
         # 公開物に足した新しいファイル（まだ git が追っていない物）も載せる（2026-12-10・add -u だけでは漏れた）
         try:
+            import importlib as _il_pub
             import publish_check as _pc_mod
+            # 一覧は読み直してから使う（12/10 py_fix で一覧に足した直後に、起動時の古い一覧で新しいファイルが漏れた）
+            _pc_mod = _il_pub.reload(_pc_mod)
             _pub_set = set(_pc_mod.PUBLIC_FILES)
         except Exception:
             _pub_set = set()
