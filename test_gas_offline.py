@@ -948,6 +948,12 @@ def test_set_alias_empty_name_returns_message():
         gc.assert_not_called()
 
 
+def test_set_alias_empty_script_id_returns_message():
+    with patch("gas_mcp_server.get_client") as gc:
+        assert gas_mcp_server.set_alias("name", "") == "スクリプトIDがありません"
+        gc.assert_not_called()
+
+
 def test_mcp_unified_gas_command(mock_client):
     content = {
         "files": [
