@@ -5183,6 +5183,11 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
                 _, lines_rng = _read_lines(p_rng)
                 s_i = max(1, s_raw)
                 e_i = min(len(lines_rng), int(e_raw) if e_raw else min(len(lines_rng), s_i + cur_max_lines - 1))
+                if s_i > e_i:
+                    sec_out = f"## Target: {target}\n（その行はありません: {rel_rng} は全 {len(lines_rng)} 行）"
+                    total_chars += len(sec_out)
+                    sections.append(sec_out)
+                    continue
                 body_rng = [f"L{n}: {lines_rng[n - 1]}" for n in range(s_i, e_i + 1)]
                 sec_rng = f"## Range: {rel_rng}:L{s_i}-L{e_i} (全 {len(lines_rng)} 行)\n" + "\n".join(body_rng)
                 if char_budget > 0 and len(sec_rng) > rem_chars and len(body_rng) > 5:
@@ -5201,6 +5206,10 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
                 total_chars += len(sec_rng)
                 sections.append(sec_rng)
                 continue
+            sec_miss = f"## Target: {target}\n（ファイルがありません: {f_part}）"
+            total_chars += len(sec_miss)
+            sections.append(sec_miss)
+            continue
         # 1b) ファイル名だけ（例 "gas_ws_find.py"）→ 見取り図（クラス・関数と行の範囲。Serena の get_symbols_overview に学んだ・2026-12-10）
         if target.endswith(".py") and "@" not in target:
             p_ol = (_P(target) if _P(target).is_absolute() else (root / target)).resolve()
@@ -5252,6 +5261,12 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
                 total_chars += len(sec_kw)
                 sections.append(sec_kw)
                 continue
+        m_named = _re.fullmatch(r"(.+?\.(?:py|js|gs)):[A-Za-z_$][\w$.]*", target)
+        if m_named and not (root / m_named.group(1)).is_file():
+            sec_nf = f"## Target: {target}\n（ファイルがありません: {m_named.group(1)}）"
+            total_chars += len(sec_nf)
+            sections.append(sec_nf)
+            continue
         sym, only_file = _py_inspect_split(target, root)
         tok_pat = _re.compile(rf"\b{_re.escape(sym.split('.')[-1])}\b")
         def_blocks = []

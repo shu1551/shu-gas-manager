@@ -596,6 +596,20 @@ def test_py_inspect_range_and_keyword_extraction(tmp_path):
     assert "L7:     special_token = x * 2" in out
 
 
+def test_py_inspect_range_of_missing_file_says_so(tmp_path):
+    out = srv._py_inspect_core(targets=["no_file.py:L1-L5"], root=tmp_path)
+    assert "ファイルがありません: no_file.py" in out, out
+
+
+def test_py_inspect_missing_file_name_and_lines_say_so(tmp_path):
+    (tmp_path / "mod_m.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
+    out = srv._py_inspect_core(targets=["no_file.py:alpha"], root=tmp_path)
+    assert "ファイルがありません: no_file.py" in out and "return 1" not in out, out
+    for rng in ("mod_m.py:L50-L60", "mod_m.py:L2-L1", "mod_m.py:L50"):
+        out = srv._py_inspect_core(targets=[rng], root=tmp_path)
+        assert "その行はありません: mod_m.py は全 2 行" in out, out
+
+
 def test_detect_changed_top_defs_and_smart_server_test_selection(tmp_path):
     """gas_mcp_server.py の py_fix 領域のみの変更では test_gas_py_fix.py のみにスマート絞り込みされること"""
     for tf in ("test_gas_py_fix.py", "test_gas_ws_browser.py", "test_gas_mcp_tiers.py"):
