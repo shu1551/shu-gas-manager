@@ -5589,7 +5589,7 @@ def py_fix(edits: list | str = "", test: str = "", undo: bool = False,
     edits=[{"file": "...", "old": "...", "new": "..."}] / line_edits=[{"file": "...", "start_line": 10, "end_line": 12, "expect_first": "...", "new_text": "..."}]（±5行ズレ自動補正）。
     edits の 1 本は名前でも指せる（.py）: {"file", "symbol": "Cls.meth", "body": "def ..."}＝丸ごと差し替え / "after"・"before": 名前＝足す / "delete": true＝消す。old/new に "count": N で N か所とも。
     新しいファイルは {"file": "x.py", "content": "全文"} で作る。
-    40行超の巨大置換は自動停止(force_large=Trueで解除)。test: ""=関連のみ / "all"=全件 / "none"=省略 / "-k 語"=pytest引数。undo=Trueで直前を戻す。
+    40行超の巨大置換は自動停止(force_large=Trueで解除)。test: ""=関連のみ（publish 付きは全件を回すので省略） / "all"=全件 / "none"=省略 / "-k 語"=pytest引数。undo=Trueで直前を戻す。
     返事の [見直し] に直した関数の呼び元が出る。publish="コミットの題" で、全部の試験が通れば commit して push は裏で送る（落ちたら push しない）。"""
     res = _py_fix_core(edits, test=_py_fix_test_for(test, publish), undo=undo,
                        root=Path(__file__).resolve().parent,
