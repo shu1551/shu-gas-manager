@@ -627,7 +627,7 @@ def _clean_tsv_cell(val, limit=200):
 
 
 def log_turbo_event(status, code="", detail="", reason="", elapsed_ms=0, sheet="", log_path=None):
-    """GASターボの実行結果・フォールバック理由を .ws_turbo_fallbacks.tsv に構造化記録する"""
+    """GASターボの実行結果・フォールバック理由を .ws_turbo_fallbacks.tsv に構造化記録する。"""
     lp = Path(log_path) if log_path else TURBO_LOG_FILE
     if log_path is None and os.environ.get("PYTEST_CURRENT_TEST") and lp == _DEFAULT_TURBO_LOG_FILE:
         return
