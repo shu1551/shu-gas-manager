@@ -5513,7 +5513,7 @@ def _py_fix_test_for(test: str, publish: str) -> str:
 
 
 def _py_fix_then_publish(res: str, publish: str) -> str:
-    """直しと当たる試験が通ったら、全部の試験を通してから commit→push する（落ちたら push しない。2026-12-10 速さより質）。
+    """直しが通ったら、全部の試験を通してから commit し、push は裏で送る（落ちたら push しない。2026-12-10 速さより質）。
     直した関数の呼び元を [見直し] に付ける。"""
     msg = (publish or "").replace('"', "").replace("'", "").strip()
     if msg and res.startswith("使い方:"):
