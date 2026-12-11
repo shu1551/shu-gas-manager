@@ -2217,7 +2217,7 @@ def _gas_dispatch(command: str) -> str:
             "  test [ファイル|-k 語|--durations=N] - 道具の試験（pytest・並べて回す・通信なし）。引数なしで全部\n"
             "  bench-tests [N]                   - 遅いテスト上位 N 件（既定15）を1発計測（シェル不要）\n"
             "  publish-check [--fast]            - 公開前の点検（公開物の検査＋試験。--fastで変更関連テストのみ）\n"
-            "  publish <msg> [--full|--no-test]  - 公開前検査→差分テスト→add/commit/pushを1発で最速実行\n"
+            "  publish <msg> [--full|--no-test|--bg]  - 公開前検査→差分テスト→add/commit/pushを1発で最速実行\n"
         )
 
     if sub == "setup":
