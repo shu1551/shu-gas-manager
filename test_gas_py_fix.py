@@ -956,6 +956,71 @@ def test_py_inspect_outline_for_bare_file_target(tmp_path):
     assert "## m.py の見取り図（全 8 行・関数 2・クラス 1）" in out and "L1-3 f — 足す。" in out and "  L7-8 A.g" in out, out
 
 
+def test_py_inspect_searches_code_and_shows_enclosing_function(tmp_path):
+    """定義の無い語と /正規表現/ はコードを探し、どの関数の中かと中身を返す（探してから読み直す往復を消す・2026-12-11）。"""
+    (tmp_path / "mod_s.py").write_text(
+        "def greet(name):\n    msg = 'こんにちは ' + name\n    return msg\n\n\ndef other():\n    return 0\n",
+        encoding="utf-8")
+    (tmp_path / "part.gs").write_text("function show() {\n  Logger.log('こんにちは');\n}\n", encoding="utf-8")
+    long_body = "".join(f"    x{i} = {i}\n" for i in range(60))
+    (tmp_path / "mod_l.py").write_text(f"def long_one():\n{long_body}    return 'needle'\n", encoding="utf-8")
+
+    out = srv._py_inspect_core(targets=["こんにちは"], root=tmp_path)
+    assert "（定義なし。本文を探しました: 2 件）" in out, out
+    assert "mod_s.py — greet（L1-L3）" in out and "return msg" in out, out  # 短い関数は丸ごと
+    assert "part.gs" in out and "def other" not in out, out
+
+    # 文字列 1 つで渡した正規表現は、中のカンマで割らない
+    out = srv._py_inspect_core(targets="/こんにち{1,2}は/", root=tmp_path)
+    assert "## 検索: /こんにち{1,2}は/（2 件）" in out, out
+
+    out = srv._py_inspect_core(targets=["/needle/"], root=tmp_path)
+    assert "long_one（L1-L62）" in out and "L62> " in out and "x0 = 0" not in out, out  # 長い関数は当たりの前後だけ
+
+
+def test_py_inspect_accepts_file_colon_name_and_module_dot_name(tmp_path):
+    """「ファイル.py:関数名」「モジュール.関数名」でも定義が出る（前は「定義なし」で撃ち直しになった・2026-12-11）。"""
+    (tmp_path / "mod_a.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "mod_b.py").write_text("def run():\n    return 2\n", encoding="utf-8")
+    for spec in ("mod_b.py:run", "mod_b.run"):
+        out = srv._py_inspect_core(targets=[spec], include_tests=False, include_callers=False, root=tmp_path)
+        assert "### mod_b.py:L1-L2 (def run)" in out and "mod_a.py" not in out, out
+
+
+def test_py_inspect_returns_long_def_and_named_range_in_one_call(tmp_path):
+    """長い関数と、名指しした行の範囲は、途中で切らずに 1 回で返す（2026-12-11）。"""
+    body = "".join(f"    value_number_{i} = {i}  # 長めの説明の文を行の後ろに書いておく\n" for i in range(220))
+    (tmp_path / "big.py").write_text(f"def big_fn():\n{body}    return 0\n", encoding="utf-8")
+    out = srv._py_inspect_core(targets=["big_fn"], include_tests=False, include_callers=False, root=tmp_path)
+    assert "L222:     return 0" in out and "続きは" not in out, out[-300:]
+    rows = "".join(f"row_{i} = '{'あ' * 60}'\n" for i in range(300))
+    (tmp_path / "rows.py").write_text(rows, encoding="utf-8")
+    out = srv._py_inspect_core(targets=["rows.py:L1-L300"], root=tmp_path)
+    assert "L300: row_299" in out and "続きは" not in out, out[-300:]
+    short = "".join(f"    y{i} = {i}\n" for i in range(28))
+    (tmp_path / "almost.py").write_text(f"def almost():\n{short}    return 1\n", encoding="utf-8")
+    out = srv._py_inspect_core(targets=["almost"], include_tests=False, include_callers=False, max_chars=1775, root=tmp_path)
+    assert "L30:     return 1" in out and "続きは" not in out, out  # 残りが数行なら出し切る
+
+
+def test_py_fix_creates_new_file_from_content_and_edits_gitignore(tmp_path, monkeypatch):
+    """{"file", "content"} で新しいファイルを作る。あるファイルは上書きせず、公開の一覧に無ければ一言添える（2026-12-11）。"""
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))
+    calls, rf, rt = _setup(tmp_path)
+    (tmp_path / "publish_check.py").write_text('PUBLIC_FILES = ["mod_a.py"]\n', encoding="utf-8")
+    (tmp_path / ".gitignore").write_text("a.txt\n", encoding="utf-8")
+    out = srv._py_fix_batch_core([{"path": "new_tool.py", "content": "def hi():\n    return 'hi'\n"},
+                                  {"path": ".gitignore", "old": "a.txt\n", "new": "a.txt\nb.txt\n"}],
+                                 test="none", root=tmp_path, reload_fn=rf, run_tests=rt)
+    assert out.startswith("[OK]"), out
+    assert (tmp_path / "new_tool.py").read_text(encoding="utf-8") == "def hi():\n    return 'hi'\n"
+    assert (tmp_path / ".gitignore").read_text(encoding="utf-8") == "a.txt\nb.txt\n"
+    assert "[公開の一覧に無い] new_tool.py" in out, out
+    out = srv._py_fix_core([{"file": "mod_a.py", "content": "x = 1\n"}], root=tmp_path, reload_fn=rf, run_tests=rt)
+    assert out.startswith("[NG]") and "もうあるファイルです" in out, out
+    assert (tmp_path / "mod_a.py").read_bytes() == b"def f():\r\n    return 1\r\n"
+
+
 def test_ai_turn_tracker_and_budget_warning():
     """_track_ai_turn が経過秒数・呼出回数を出力し、inspect>=4 で警告を出すこと。"""
     srv._track_ai_turn(reset=True)

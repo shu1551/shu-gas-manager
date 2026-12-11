@@ -4066,7 +4066,7 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
     """直す・構文の確かめ・読み直し・当たる試験までを 1 回で回す（2026-12-04）。
 
     edits: [{"file": 道具のフォルダからの相対パス, "old": 直す前の文, "new": 直した後の文}, ...]（JSON 文字列でも可）。
-      old は 1 か所に決まる長さで（"count": N なら N か所とも直す。数が違えば書かない）。old を "" にして無いファイルを名指しすると新しく作る。
+      old は 1 か所に決まる長さで（"count": N なら N か所とも直す。数が違えば書かない）。old を "" にして無いファイルを名指しするか、{"file", "content": 全文} で新しく作る。
       .py は名前でも直せる（py_symbols.apply_symbol_edit）: {"file", "symbol": "Cls.meth", "body": def の全文}＝丸ごと差し替え /
       {"file", "symbol", "delete": true}＝消す / {"file", "after" か "before": 名前, "body": 足す本文}。
       どれか 1 本でも当たらない・構文が壊れる・呼び元と合わなくなるなら、1 文字も書かずに理由を返す
@@ -4166,7 +4166,7 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
         if root not in p.parents:
             errs.append(f"{idx_label}: 道具のフォルダの外は直しません: {f_raw}")
             return None
-        if p.suffix.lower() not in text_ext:
+        if p.suffix.lower() not in text_ext and p.name not in (".gitignore", ".gitattributes", "LICENSE"):
             errs.append(f"{idx_label}: {p.suffix} は直しません（.bas 等の CP932 のファイルは VBA の手で）: {f_raw}")
             return None
         if p not in plan:
@@ -4194,6 +4194,12 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
     sym_notes = []
     for i, e in enumerate(edits, 1):
         f = e.get("file") or e.get("path")
+        if "content" in e and "old" not in e and not _pysym.is_symbol_edit(e):
+            # {"file", "content"} は新しいファイルを丸ごと作る（あるファイルは上書きしない）
+            if f and (root / f).exists():
+                errs.append(f"{i} 本目 {f}: もうあるファイルです。content は新しく作るときだけ（直すなら old/new か symbol）")
+                continue
+            e = {**e, "old": "", "new": e["content"]}
         if _pysym.is_symbol_edit(e):
             # 名前で直す（Serena に学んだ・2026-12-10）: 直す前の文を写さず、関数・クラスを名前で指して差し替え・足し・消す
             if not f:
@@ -4477,6 +4483,13 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
     if le_notes:
         out.append("注: " + " / ".join(le_notes[:6]))
     out.extend(ruff_notes)
+    made = [p.relative_to(root).as_posix() for p, st in plan.items() if st["created"]]
+    if made and (root / "publish_check.py").is_file():
+        listed = (root / "publish_check.py").read_text(encoding="utf-8", errors="replace")
+        loose = [r for r in made if "/" not in r and f'"{r}"' not in listed]
+        if loose:
+            out.append("[公開の一覧に無い] " + "・".join(loose) + "（公開するなら publish_check.py の PUBLIC_FILES、"
+                       "手元だけなら allowed_local に足す。どちらにも無いと公開前の検査で止まります）")
     rel_paths = [str(p.relative_to(root)).replace("\\", "/") for p in plan]
     sync_msg = _sync_combo_if_needed(rel_paths)
     if sync_msg:
@@ -4781,7 +4794,7 @@ def _py_fix_batch_core(edits, test="auto", force_large=False, root=None, reload_
         les = entry.get("line_edits") or []
         # フラット形式（entry 直下に old/new や start_line/append）も自動正規化して1ターン空振りを防ぐ
         if not reps and not les:
-            if ("old" in entry and "new" in entry) or _pysym.is_symbol_edit(entry):
+            if ("old" in entry and "new" in entry) or "content" in entry or _pysym.is_symbol_edit(entry):
                 reps = [{k: v for k, v in entry.items() if k not in ("path", "file")}]
             elif "start_line" in entry or entry.get("append"):
                 les = [{k: v for k, v in entry.items() if k not in ("path", "file")}]
@@ -4828,8 +4841,95 @@ def _outermost_defs(node):
             yield from _outermost_defs(ch)
 
 
+_PY_INSPECT_CHARS = 16000        # py_inspect の返事の既定の字数（7500 では途中で切れて読み足しになった・2026-12-11）
+_PY_INSPECT_RANGE_CHARS = 30000  # 行の範囲を名指しされたら、ここまでは切らずに返す
+_PY_INSPECT_WHOLE_DEF = 30       # 探して当たった関数がこの行数までなら丸ごと返す
+
+
+def _py_inspect_regex(target: str):
+    """「/正規表現/」（後ろに i で大文字小文字を問わない）なら compile して返す。その形でなければ None。"""
+    m = re.fullmatch(r"/(.+)/(i?)", target)
+    if not m:
+        return None
+    flags = re.IGNORECASE if m.group(2) else 0
+    try:
+        return re.compile(m.group(1), flags)
+    except re.error:
+        return re.compile(re.escape(m.group(1)), flags)
+
+
+def _py_inspect_split(target: str, root: Path):
+    """「ファイル.py:名前」「モジュール.名前」を (名前, (相対パス, ファイル)) に分ける。その形でなければ (target, None)。"""
+    m = re.fullmatch(r"(.+?\.(?:py|js|gs)):([A-Za-z_$][\w$.]*)", target)
+    if m:
+        file_s, name = m.group(1), m.group(2)
+    else:
+        m = re.fullmatch(r"([A-Za-z_]\w*)\.([A-Za-z_][\w.]*)", target)
+        if not m:
+            return target, None
+        file_s, name = m.group(1) + ".py", m.group(2)
+    p = (root / file_s).resolve()
+    if root not in p.parents or not p.is_file():
+        return target, None
+    return name, (p.relative_to(root).as_posix(), p)
+
+
+def _py_inspect_search(rx, pool, read_lines, parse_py, budget: int):
+    """コードを探して、当たりを「どの関数の中か」ごとに前後の行つきで返す（探してから読み直す往復を消す・2026-12-11）。
+
+    pool は [(相対パス, ファイル)]。短い関数は丸ごと出し、budget の字数に入らない当たりは番地だけ並べる。
+    返すのは (当たった行の数, 文)。当たった行は「L12>」、前後の行は「L12:」。
+    """
+    import py_symbols as _pysym
+
+    total, used, blocks, rest = 0, 0, [], []
+    for rel, p in pool:
+        lines = read_lines(p)[1]
+        hits = [i for i, ln in enumerate(lines, 1) if rx.search(ln)]
+        if not hits:
+            continue
+        total += len(hits)
+        tree = parse_py(p) if p.suffix.lower() == ".py" else None
+        defs = _pysym.all_defs(tree) if tree is not None else []
+        groups = {}  # 関数の始まりの行（関数の外は 0）→ (関数, 当たった行)
+        for h in hits:
+            owner = None
+            for d in defs:  # 上から順なので、後で当たるほど内側
+                if d.start <= h <= d.end:
+                    owner = d
+            groups.setdefault(owner.start if owner else 0, (owner, []))[1].append(h)
+        for owner, found in groups.values():
+            lo, hi = (owner.start, owner.end) if owner else (1, len(lines))
+            if owner and hi - lo < _PY_INSPECT_WHOLE_DEF:
+                spans = [(lo, hi)]
+            else:
+                spans = []
+                for h in found:
+                    s, e = max(lo, h - 2), min(hi, h + 2)
+                    if spans and s <= spans[-1][1] + 1:
+                        spans[-1] = (spans[-1][0], e)
+                    else:
+                        spans.append((s, e))
+            mark = set(found)
+            where = f" — {owner.qual}（L{lo}-L{hi}）" if owner else ""
+            block = f"### {rel}{where}\n" + "\n---\n".join(
+                "\n".join(f"L{n}{'>' if n in mark else ':'} {lines[n - 1][:200]}" for n in range(s, e + 1))
+                for s, e in spans)
+            if used + len(block) > budget:
+                if blocks:
+                    rest.extend(f"{rel}:L{h}" + (f"（{owner.qual}）" if owner else "") for h in found)
+                    continue
+                block = block[:budget].rsplit("\n", 1)[0] + "\n…（字数の上限。続きは行の範囲で読めます）"
+            blocks.append(block)
+            used += len(block) + 1
+    if rest:
+        more = f" ほか {len(rest) - 30} 件" if len(rest) > 30 else ""
+        blocks.append("字数に入らなかった当たり: " + "、".join(rest[:30]) + more)
+    return total, "\n".join(blocks)
+
+
 def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=80, root=None,
-                     include_callers=True, max_chars=7500):
+                     include_callers=True, max_chars=_PY_INSPECT_CHARS):
     """指定シンボルの定義（行番号付き）・呼び出し元一覧・関連テストを省トークン形式で1回返却する。"""
     import ast as _ast
     import re as _re
@@ -4837,17 +4937,16 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
 
     root = _P(root).resolve() if root is not None else _P(__file__).resolve().parent
     if isinstance(targets, str):
-        targets = [t.strip() for t in targets.split(",") if t.strip()]
-    else:
-        targets = [str(t).strip() for t in (targets or []) if str(t).strip()]
+        targets = [targets] if _py_inspect_regex(targets.strip()) else targets.split(",")
+    targets = [str(t).strip() for t in (targets or []) if str(t).strip()]
     if not targets:
-        return "使い方: py_inspect(targets=[\"関数名\", \"a.py:L10-L40\", \"fn@kw\"], include_tests=True, include_callers=True, max_chars=7500)"
+        return "使い方: py_inspect(targets=[\"関数名\", \"a.py:関数名\", \"a.py:L10-L40\", \"/正規表現/\"])"
 
     if isinstance(files, str):
         files = [f.strip() for f in files.split(",") if f.strip()]
     max_lines = max(5, int(max_lines_per_hit or 80))
-    char_budget = max(0, int(max_chars)) if max_chars is not None else 7500
-    skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache", "build", "dist"}
+    char_budget = max(0, int(max_chars)) if max_chars is not None else _PY_INSPECT_CHARS
+    skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache", "build", "dist", ".backups"}
 
     def _is_test_rel(rel_s: str) -> bool:
         parts_r = rel_s.split("/")
@@ -5017,6 +5116,28 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
         return out_snips
 
     _range_re = _re.compile(r"^(.+\.[A-Za-z0-9]+):L?(\d+)(?:-L?(\d+))?$")
+
+    def _search_pool():
+        # コードを探す先: .py・.js に、組み上げ物でない .gs・.html も足す（files を指定されたらその中だけ）
+        more = []
+        if not files:
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+                for fn in sorted(filenames):
+                    if fn.endswith((".gs", ".html")) and fn not in ("combo_server_template.gs", "combo_sidebar_template.html"):
+                        more.append(((_P(dirpath) / fn).relative_to(root).as_posix(), _P(dirpath) / fn))
+        return src_files + more + test_files
+
+    # 行の範囲は名指しなので、既定の上限では切らずに返す（切ると読み足しになる）
+    if char_budget == _PY_INSPECT_CHARS:
+        asked = 0
+        for t in targets:
+            m_a = _range_re.match(t)
+            if m_a and m_a.group(3):
+                p_a = (root / m_a.group(1)).resolve()
+                if root in p_a.parents and p_a.is_file():
+                    asked += sum(len(x) + 8 for x in _read_lines(p_a)[1][max(0, int(m_a.group(2)) - 1):int(m_a.group(3))])
+        char_budget = max(char_budget, min(_PY_INSPECT_RANGE_CHARS, asked + 2000))
     # 薄い包み（20 行以下）なら、中で呼ぶ同じファイルの関数も 1 段だけ読む所に足す（続き読みの往復を消す・2026-12-09）
     _added = []
     for _t in list(targets):
@@ -5047,8 +5168,8 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
             sections.append(f"... (max_chars={char_budget} 上限のため残り {left_t} 件を省略: {', '.join(targets[t_idx:])})")
             break
         per_budget = (rem_chars // left_t) if char_budget > 0 else 10**9
-        # 既定値(80)かつ予算に余裕がある少数ターゲット時のみ最大 160 行まで自動拡張し続き読みターンを省く
-        eff_max_lines = max(max_lines, min(160, (per_budget - 400) // 50)) if (max_lines == 80 and char_budget > 0 and per_budget >= 4500) else max_lines
+        # 行の上限を指定されていなければ、字数の予算が許すだけ出す（長い関数を切ると読み足しになる）
+        eff_max_lines = max(max_lines, (per_budget - 400) // 50) if (max_lines == 80 and char_budget > 0 and per_budget >= 4500) else max_lines
         cur_max_lines = max_lines if char_budget == 0 else min(eff_max_lines, max(8 if max_lines >= 8 else max_lines, (per_budget - 400) // 55))
         # 1) 行範囲ターゲット (例: "gas_mcp_server.py:L3900-L3960")
         m_rng = _range_re.match(target)
@@ -5089,6 +5210,14 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
                 total_chars += len(sec_ol)
                 sections.append(sec_ol)
                 continue
+        # 1c) "/正規表現/" → コード全部を探す（Grep してから読み直す、を 1 回に・2026-12-11）
+        rx_t = _py_inspect_regex(target)
+        if rx_t is not None:
+            n_rx, found_rx = _py_inspect_search(rx_t, _search_pool(), _read_lines, _parse_py, max(600, per_budget))
+            sec_rx = f"## 検索: {target}（{n_rx} 件）\n{found_rx}".rstrip()
+            total_chars += len(sec_rx)
+            sections.append(sec_rx)
+            continue
         # 2) キーワード抽出ターゲット (例: "_py_fix_core@reload" / "gas_mcp_server.py@publish_check")
         if "@" in target:
             sym_part, kw_part = target.split("@", 1)
@@ -5121,16 +5250,22 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
                 total_chars += len(sec_kw)
                 sections.append(sec_kw)
                 continue
-        tok_pat = _re.compile(rf"\b{_re.escape(target.split('.')[-1])}\b")
+        sym, only_file = _py_inspect_split(target, root)
+        tok_pat = _re.compile(rf"\b{_re.escape(sym.split('.')[-1])}\b")
         def_blocks = []
         def_ranges = []
-        def_search_files = list(test_files) + list(src_files) if target.startswith("test_") else list(src_files)
+        if only_file:
+            def_search_files = [only_file]
+        else:
+            def_search_files = list(test_files) + list(src_files) if sym.startswith("test_") else list(src_files)
         for rel, p in def_search_files:
-            for d_rel, s_l, e_l, kind in _find_defs_in_file(rel, p, target):
+            for d_rel, s_l, e_l, kind in _find_defs_in_file(rel, p, sym):
                 _, lines = _read_lines(p)
                 def_ranges.append((d_rel, s_l, e_l))
                 total_l = e_l - s_l + 1
                 shown_end = min(e_l, s_l + cur_max_lines - 1)
+                if max_lines == 80 and e_l - shown_end <= 8:
+                    shown_end = e_l  # 残りが数行なら出し切る（その数行のために読み足させない）
                 body = [f"L{n}: {lines[n - 1]}" for n in range(s_l, shown_end + 1)]
                 if shown_end < e_l:
                     body.append(f"... (続きは L{shown_end + 1}〜L{e_l} / 全 {total_l} 行 / {d_rel}:L{shown_end + 1}-L{e_l})")
@@ -5148,23 +5283,38 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
                     if imps:
                         imp_hdr = "[imports: " + "; ".join(imps) + "]\n"
                 def_blocks.append(f"### {d_rel}:L{s_l}-L{e_l} ({kind})\n{imp_hdr}" + "\n".join(body))
-        if not def_blocks and not target.startswith("test_"):
+        if not def_blocks and not only_file and not sym.startswith("test_"):
             for rel, p in test_files:
-                for d_rel, s_l, e_l, kind in _find_defs_in_file(rel, p, target):
+                for d_rel, s_l, e_l, kind in _find_defs_in_file(rel, p, sym):
                     _, lines = _read_lines(p)
                     def_ranges.append((d_rel, s_l, e_l))
                     total_l = e_l - s_l + 1
                     shown_end = min(e_l, s_l + cur_max_lines - 1)
+                    if max_lines == 80 and e_l - shown_end <= 8:
+                        shown_end = e_l
                     body = [f"L{n}: {lines[n - 1]}" for n in range(s_l, shown_end + 1)]
                     if shown_end < e_l:
                         body.append(f"... (続きは L{shown_end + 1}〜L{e_l} / 全 {total_l} 行 / {d_rel}:L{shown_end + 1}-L{e_l})")
                     def_blocks.append(f"### {d_rel}:L{s_l}-L{e_l} ({kind})\n" + "\n".join(body))
 
+        if not def_blocks:
+            # 定義の無い語は、そのまま本文を探して返す（「定義なし」だけ返すと Grep で探し直しになる）
+            pool_f = [only_file] if only_file else _search_pool()
+            n_f, found_f = _py_inspect_search(_re.compile(_re.escape(sym), _re.IGNORECASE), pool_f,
+                                              _read_lines, _parse_py, max(600, per_budget))
+            if not n_f and _re.search(r"[|*+?\[\]()^$\\]", sym):
+                n_f, found_f = _py_inspect_search(_py_inspect_regex(f"/{sym}/"), pool_f,
+                                                  _read_lines, _parse_py, max(600, per_budget))
+            sec_f = f"## Target: {target}\n（定義なし。本文を探しました: {n_f} 件）\n{found_f}".rstrip()
+            total_chars += len(sec_f)
+            sections.append(sec_f)
+            continue
+
         callers_total = 0
         caller_lines = []
         if include_callers:
             by_file_callers: dict[str, list[tuple[int, str]]] = {}
-            t_short = target.split(".")[-1]
+            t_short = sym.split(".")[-1]
             for rel, p in src_files:
                 txt_c, lines = _read_lines(p)
                 if t_short not in txt_c:
@@ -5203,7 +5353,7 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
         if include_tests:
             for rel, tp in test_files:
                 txt_t, lines = _read_lines(tp)
-                if target.split(".")[-1] not in txt_t:
+                if sym.split(".")[-1] not in txt_t:
                     continue
                 hit_linenos = [idx for idx, ln in enumerate(lines, 1) if tok_pat.search(ln)]
                 if not hit_linenos:
@@ -5239,7 +5389,7 @@ def _py_inspect_core(targets, files=None, include_tests=True, max_lines_per_hit=
                         test_lines.append(f"- {rel} (モジュール参照: {ref_s})")
             if not test_lines:
                 # 直の試験が無いときは、呼び元の関数を試している試験を出す（2026-12-09）
-                t_short_v = target.split(".")[-1]
+                t_short_v = sym.split(".")[-1]
                 via = []
                 for _rel_v, p in src_files:
                     if p.suffix.lower() != ".py":
@@ -5364,6 +5514,7 @@ def py_fix_batch(edits: list | str = "", test: str = "auto", force_large: bool =
     edits=[{"path": "a.py", "replacements": [{"old": "...", "new": "..."}], "line_edits": [{"start_line": 10, "end_line": 12, "expect_first": "...", "new_text": "..."}]}]
     replacements は名前でも指せる（.py）: {"symbol": "Cls.meth", "body": "def meth(...): ..."}＝def を丸ごと差し替え（飾りと字下げは道具が合わせる）/
     {"after": "名前", "body": "..."}・{"before": ...}＝後ろ・前に足す / {"symbol": "名前", "delete": true}＝消す / {"old", "new", "count": 3}＝3 か所とも。
+    新しいファイルは edits に {"path": "x.py", "content": "全文"} で作る。
     数行の直しは old/new、関数の大半を書き直すなら symbol。引数を変えたら呼び元も同じ回で直すか既定値を付ける（合わない呼び元があれば書かずに場所を返す）。
     返事の [見直し] に直した関数の呼び元が出る。publish="コミットの題" で、当たる試験と全部の試験が通れば commit→push（落ちたら push しない）。
     呼び元や振る舞いに関わる直しは publish を付けずに撃ち、見直してから gas('publish "題" --full')。"""
@@ -5383,9 +5534,10 @@ def py_fix_batch(edits: list | str = "", test: str = "auto", force_large: bool =
 @safe_tool
 def py_inspect(targets: list[str] | str, files: list[str] | str | None = None,
                include_tests: bool = True, max_lines_per_hit: int = 80,
-               include_callers: bool = True, max_chars: int = 7500) -> str:
-    """シンボルの定義・呼出元・関連テスト、または行範囲(file.py:L10-L40)・@語抽出(fn@kw)・見取り図(file.py だけ＝クラス・関数と行の範囲)を省トークン(既定7500字上限)で1回取得。
-    読む所は targets に並べてまとめて取れる（足りなければ max_chars を上げるか、続けて読む）。
+               include_callers: bool = True, max_chars: int = _PY_INSPECT_CHARS) -> str:
+    """読むのも探すのも 1 回で。targets に並べてまとめて渡す:
+    "関数名" "ファイル.py:関数名" "ファイル.py:L10-L40" "ファイル.py"（見取り図） "関数名@語"
+    "/正規表現/"（コード全部を探し、どの関数の中かと前後の行を付ける。定義の無い語もそのまま探すので Grep に分けなくてよい）。
     直す前に、直す関数の呼び元と試験まで読んでから直し方を決める。"""
     return _py_inspect_core(
         targets=targets,
@@ -5405,6 +5557,7 @@ def py_fix(edits: list | str = "", test: str = "", undo: bool = False,
     """道具のファイルを修正し、構文検査・再読込・関連試験を一括実行（ユーザー依頼時のみ使用）。
     edits=[{"file": "...", "old": "...", "new": "..."}] / line_edits=[{"file": "...", "start_line": 10, "end_line": 12, "expect_first": "...", "new_text": "..."}]（±5行ズレ自動補正）。
     edits の 1 本は名前でも指せる（.py）: {"file", "symbol": "Cls.meth", "body": "def ..."}＝丸ごと差し替え / "after"・"before": 名前＝足す / "delete": true＝消す。old/new に "count": N で N か所とも。
+    新しいファイルは {"file": "x.py", "content": "全文"} で作る。
     40行超の巨大置換は自動停止(force_large=Trueで解除)。test: ""=関連のみ / "all"=全件 / "none"=省略 / "-k 語"=pytest引数。undo=Trueで直前を戻す。
     返事の [見直し] に直した関数の呼び元が出る。publish="コミットの題" で、全部の試験が通れば commit→push（落ちたら push しない）。"""
     res = _py_fix_core(edits, test=test, undo=undo,
