@@ -3373,7 +3373,7 @@ def _gas_dispatch(command: str) -> str:
             subprocess.Popen([sys.executable, "-c", bg_code, str(root_dir), branch, str(bg_f), sha, "1" if bg_full else "0"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw_bg)
             sec = time.perf_counter() - t_pub0
-            tail_bg = "・全部の試験も push の後に裏で回しています（落ちたら次の返事で知らせる）" if bg_full else "（失敗は次の publish で知らせる）"
+            tail_bg = "・全部の試験も push の後に裏で回しています（落ちたら次の返事で知らせる）" if bg_full else "（失敗は次の py の道具の返事で知らせる）"
             return "\n".join(x for x in (bg_note, chk, syn, test_res,
                                          f"[OK] commit 済み ({sec:.2f} 秒): {branch} @ {sha}（{len(changed_files)} ファイル）・push は裏で送っています{tail_bg}") if x)
         ps_p = _git_run(["push", "origin", branch])
@@ -4592,14 +4592,18 @@ def _bg_test_note(info):
 
 
 def _bg_publish_status_note(path=None):
-    """前回の裏の全部の試験の結果を読む（py の道具の返事の末尾に出す・試験中は本物を読まない）。"""
+    """前回の裏の push と全部の試験の結果を読む（py の道具の返事の末尾に出す・試験中は本物を読まない）。"""
     if path is None:
         if "PYTEST_CURRENT_TEST" in os.environ:
             return ""
         import tempfile as _tf
         path = Path(_tf.gettempdir()) / "gas_manager_push_bg.json"
     try:
-        return _bg_test_note(json.loads(Path(path).read_text(encoding="utf-8")))
+        info = json.loads(Path(path).read_text(encoding="utf-8"))
+        if info.get("rc") not in (0, None):
+            return (f"[注] {info.get('sha', '')} の裏の push が失敗しています: {str(info.get('err', ''))[:200]}。"
+                    "commit は手元にあるので git push で送り直してください。")
+        return _bg_test_note(info)
     except Exception:
         return ""
 
@@ -5501,6 +5505,13 @@ def _py_fix_review_note(res: str, root: Path | None = None) -> str:
     return _pysym.review_note(res, root or Path(__file__).resolve().parent)
 
 
+def _py_fix_test_for(test: str, publish: str) -> str:
+    """公開するときは全部の試験を回すので、おまかせの当たる試験は二度手間として飛ばす（2026-12-11）。"""
+    if (publish or "").strip() and str(test or "").strip().lower() in ("", "auto"):
+        return "none"
+    return test
+
+
 def _py_fix_then_publish(res: str, publish: str) -> str:
     """直しと当たる試験が通ったら、全部の試験を通してから commit→push する（落ちたら push しない。2026-12-10 速さより質）。
     直した関数の呼び元を [見直し] に付ける。"""
@@ -5514,14 +5525,17 @@ def _py_fix_then_publish(res: str, publish: str) -> str:
         return (res + review + "\n[結果] 直しました（push はしていません）。"
                 "見直してよければ gas('publish \"題\" --full') で、全部の試験を通してから push します。")
     # 題は引用符で 1 つの引数にして渡す（改行を空白に潰さない。2 行目からは本文になり、Co-Authored-By などが題に混ざらない・2026-12-10）
-    out = _gas_dispatch(f'publish --full "{msg}"')
-    if "push 完了" not in out:
+    # push は裏で送る（全部の試験と commit が済んだら返事を返す。失敗は次の py の道具の返事に [注] で出る・2026-12-11）
+    out = _gas_dispatch(f'publish --full --bg "{msg}"')
+    pushed = "push 完了" in out
+    if not pushed and "commit 済み" not in out:
         return res + review + "\n" + out + "\n[push せず] 全部の試験か公開の検査が通っていないので止めました（直しは書いたまま）。"
-    m = re.search(r"\b[0-9a-f]{7,40}\b", out)
-    sha = f"（{m.group(0)[:7]}）" if m else ""
+    m = re.search(r"@ ([0-9a-f]{7,40})\b", out)
+    sha = f"（{m.group(1)[:7]}）" if m else ""
     ci = ("CI は裏で見張っています（前で待たずに報告する。落ちたら次の py の道具の返事に [注] が出る）。"
-          if m and _start_ci_watch(m.group(0)) else "")
-    return (res + review + "\n" + out).lstrip("\n") + f"\n[結果] 「{msg.splitlines()[0].strip()}」を直して、全部の試験を通して push しました{sha}。{ci}"
+          if m and _start_ci_watch(m.group(1)) else "")
+    done = "push しました" if pushed else "commit し、push は裏で送っています"
+    return (res + review + "\n" + out).lstrip("\n") + f"\n[結果] 「{msg.splitlines()[0].strip()}」を直して、全部の試験を通して {done}{sha}。{ci}"
 
 
 @mcp.tool(**_ALWAYS_LOAD)
@@ -5533,12 +5547,12 @@ def py_fix_batch(edits: list | str = "", test: str = "auto", force_large: bool =
     {"after": "名前", "body": "..."}・{"before": ...}＝後ろ・前に足す / {"symbol": "名前", "delete": true}＝消す / {"old", "new", "count": 3}＝3 か所とも。
     新しいファイルは edits に {"path": "x.py", "content": "全文"} で作る。
     数行の直しは old/new、関数の大半を書き直すなら symbol。引数を変えたら呼び元も同じ回で直すか既定値を付ける（合わない呼び元があれば書かずに場所を返す）。
-    返事の [見直し] に直した関数の呼び元が出る。publish="コミットの題" で、当たる試験と全部の試験が通れば commit→push（落ちたら push しない）。
+    返事の [見直し] に直した関数の呼び元が出る。publish="コミットの題" で、全部の試験が通れば commit して push は裏で送る（落ちたら push しない）。
     呼び元や振る舞いに関わる直しは publish を付けずに撃ち、見直してから gas('publish "題" --full')。"""
     root = Path(__file__).resolve().parent
     res = _py_fix_batch_core(
         edits=edits,
-        test=test,
+        test=_py_fix_test_for(test, publish),
         force_large=force_large,
         root=root,
         reload_fn=reload_tools,
@@ -5576,8 +5590,8 @@ def py_fix(edits: list | str = "", test: str = "", undo: bool = False,
     edits の 1 本は名前でも指せる（.py）: {"file", "symbol": "Cls.meth", "body": "def ..."}＝丸ごと差し替え / "after"・"before": 名前＝足す / "delete": true＝消す。old/new に "count": N で N か所とも。
     新しいファイルは {"file": "x.py", "content": "全文"} で作る。
     40行超の巨大置換は自動停止(force_large=Trueで解除)。test: ""=関連のみ / "all"=全件 / "none"=省略 / "-k 語"=pytest引数。undo=Trueで直前を戻す。
-    返事の [見直し] に直した関数の呼び元が出る。publish="コミットの題" で、全部の試験が通れば commit→push（落ちたら push しない）。"""
-    res = _py_fix_core(edits, test=test, undo=undo,
+    返事の [見直し] に直した関数の呼び元が出る。publish="コミットの題" で、全部の試験が通れば commit して push は裏で送る（落ちたら push しない）。"""
+    res = _py_fix_core(edits, test=_py_fix_test_for(test, publish), undo=undo,
                        root=Path(__file__).resolve().parent,
                        reload_fn=reload_tools, run_tests=_py_fix_run_tests,
                        line_edits=line_edits, force_large=force_large)

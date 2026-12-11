@@ -131,7 +131,12 @@ def test_publish_runs_full_tests_before_push(monkeypatch, tmp_path):
     seen = []
     monkeypatch.setattr(srv, "_gas_dispatch", lambda c: seen.append(c) or "[OK] push 完了 (1.0 秒): main @ abc1234")
     out = srv._py_fix_then_publish("[OK] 直しました", "題")
-    assert seen == ['publish --full "題"'] and "全部の試験を通して push しました（abc1234）" in out, (seen, out)
+    assert seen == ['publish --full --bg "題"'] and "全部の試験を通して push しました（abc1234）" in out, (seen, out)
+    monkeypatch.setattr(srv, "_gas_dispatch", lambda c: "[OK] commit 済み (9.0 秒): main @ abc1234（1 ファイル）・push は裏で送っています")
+    assert "push は裏で送っています（abc1234）" in srv._py_fix_then_publish("[OK] 直しました", "題")
+    # 公開するときはおまかせの当たる試験を飛ばし、名指しの試験は回す
+    assert [srv._py_fix_test_for(t, "題") for t in ("", "auto", "all")] == ["none", "none", "all"]
+    assert srv._py_fix_test_for("", "") == ""
     monkeypatch.setattr(srv, "_gas_dispatch", lambda c: "[NG] 全部の試験\n1 failed")
     assert "[push せず]" in srv._py_fix_then_publish("[OK] 直しました", "題")
     monkeypatch.setattr(srv, "_gas_dispatch", lambda c: seen.append(c) or "[OK] push 完了 (1.0 秒): main @ abc1234")
@@ -139,8 +144,8 @@ def test_publish_runs_full_tests_before_push(monkeypatch, tmp_path):
     seen.clear()
     out = srv._py_fix_then_publish("[OK] 直しました", "題の行\nCo-Authored-By: A <a@b.c>")
     parts = srv._split_gas_command(seen[0])
-    assert parts[:2] == ["publish", "--full"], parts
-    assert srv._publish_commit_msg(parts[2:]) == "題の行\n\nCo-Authored-By: A <a@b.c>"
+    assert parts[:3] == ["publish", "--full", "--bg"], parts
+    assert srv._publish_commit_msg(parts[3:]) == "題の行\n\nCo-Authored-By: A <a@b.c>"
     assert "「題の行」を直して、全部の試験を通して push" in out, out
     assert srv._publish_commit_msg(["一行", "の題"]) == "一行 の題"
     assert srv._bg_test_note({"sha": "abc", "rc": 0, "test_rc": 0}) == ""
@@ -151,6 +156,8 @@ def test_publish_runs_full_tests_before_push(monkeypatch, tmp_path):
     p.write_text('{"sha": "abc", "rc": 0, "test_rc": 1, "test_tail": ["1 failed"]}', encoding="utf-8")
     assert "1 failed" in srv._bg_publish_status_note(p)
     assert srv._bg_publish_status_note(tmp_path / "none.json") == ""
+    p.write_text('{"sha": "abc", "rc": 1, "err": "rejected"}', encoding="utf-8")
+    assert "裏の push が失敗" in srv._bg_publish_status_note(p)
 
 
 def test_publish_watches_ci_in_background(monkeypatch, tmp_path):

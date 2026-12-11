@@ -2762,7 +2762,7 @@ def test_push_combo_dev_checks_table_asks_and_aborts_on_js_exception(tmp_path, m
     fc = _FailClient()
     # 1. 正常系 (dry_run=True): 表ありの代表頼みを通し、送信しない
     dry = combo_mod.push_combo_dev(client=fc, state_path=st_p, dry_run=True)
-    assert dry["ok"] is True and dry["mode"] == "dry_run"
+    assert dry["ok"] is True and dry["mode"] == "dry_run", dry.get("leak")
     assert len(dry["checks"]) >= len(combo_mod.DEFAULT_PUSH_CHECK_ASKS)
     assert any("日付から経過年数の列を足して" in c and "当たる:" in c for c in dry["checks"])
     assert any("売上金額の大きい順に並べ替えて" in c and "当たる:" in c for c in dry["checks"])
