@@ -88,6 +88,22 @@ def test_last_ask_ts_skips_other_sessions(tmp_path, monkeypatch):
     assert srv._last_ask_ts(tmp_path / "none.jsonl", "aaaa") is None
 
 
+def test_no_undefined_names_in_tools():
+    """道具の .py に定義されていない名前・構文の壊れが無い（呼ぶまで落ちないので全部まとめて見る・2026-12-11）。"""
+    import subprocess
+    from pathlib import Path
+    import pytest
+    cmd = srv._ruff_cmd()
+    if not cmd:
+        pytest.skip("ruff なし")
+    here = Path(__file__).resolve().parent
+    files = sorted(p.name for p in here.glob("*.py") if not p.name.startswith("_"))
+    r = subprocess.run(cmd + ["check", "--isolated", "--no-cache", "--select", "F821,E9",
+                              "--output-format", "concise", *files],
+                       cwd=here, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
 def test_ruff_rows_split_lines_like_ruff(tmp_path):
     """改ページの字（x0c）がある本文でも Ruff と同じ行で数え、直した指摘も直した後の行番号で返す（2026-12-09）。"""
     import pytest
