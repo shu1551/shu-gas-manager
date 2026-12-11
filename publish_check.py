@@ -238,6 +238,9 @@ def main():
                                                   ".ws_engine_all.gs", ".ws_trial.json", ".ws_api_uses.tsv", ".ws_misses.tsv", ".ws_turbo_fallbacks.tsv", ".ws_ledger.json",
                                                   ".combo_engine_state.json", ".combo_ui_cache.json", ".combo_watch.log", ".combo_watch.pid", ".ws_recent_targets.json", ".ws_window_ver.txt", ".ws_window_cmd.json", ".ws_window_cmd.json.tmp", ".ws_direct_fp.json", ".native_host.bat", ".native_host_manifest.json", ".combo_bridge_token", "ws_browser_ext", "gas_combo_ext", ".ws_browser_active.json", ".ws_ask_misses.tsv", ".ws_distill_cache.json", ".ws_train_history.jsonl", "gas_ws_train.py", "test_gas_ws_train.py"}
     for item in HERE.iterdir():
+        # キャッシュを書き換える途中の一時ファイルは一瞬で消える（並べて回す試験と重なると点検が落ちた・2026-12-11）
+        if re.match(r"\.(content_)?cache\.json\.tmp\.", item.name):
+            continue
         if item.name not in allowed_local:
             print(f"  [NG] 公開ホワイトリスト外の未知のファイル/フォルダが存在します: {item.name}")
             bad += 1
