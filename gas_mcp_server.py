@@ -2203,7 +2203,7 @@ def _gas_dispatch(command: str) -> str:
             "  dock <project> [filename]         - GASドック（総合診断・100点満点・処方箋）\n"
             "  recipe [p] [--id Rxx] [--ask 文]  - 高速化レシピ棚（全12レシピ検出・自動変換）\n"
             "  combo <window|install|quick|...> - GASコンボ配備・実行・マイマクロ\n"
-            "  print-page <シートURL|p> [--sheet 名] [--landscape] [--title 題] - 表に A4 の印刷画面を付ける\n"
+            "  print-page <シートURL|p> [--sheet 名] [--landscape] [--title 題] - 表に A4 の印刷クイック（印刷画面）を付ける\n"
             "  ws-check                          - Workspace棚（ws_shelves）の札・ガード整合性検査\n"
             "  ws-misses [limit]                 - Workspace棚の外れ(.ws_misses.tsv)とapi逃げ(.ws_api_uses.tsv)集計\n"
             "  ws-grow [limit] [--apply]         - 外れログのAI正解ペアを再評価し、未解決育成候補を抽出（--applyで定型フレーズ登録）\n"

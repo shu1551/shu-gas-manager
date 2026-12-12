@@ -1,4 +1,4 @@
-"""表を指すだけで、A4 の印刷画面を付ける（gas print-page）。
+"""表を指すだけで、A4 の印刷クイック（紙の形のまま開く印刷画面）を付ける（gas print-page）。
 
 シートの印刷機能に頼らず、HtmlService のダイアログに紙を描いて window.print() で刷る。
 スプレッドシートの URL なら専用のスクリプトを新しく結び付ける（今あるコードには触らない）。
@@ -10,7 +10,7 @@ from pathlib import Path
 
 USAGE = (
     "使い方: print-page <スプレッドシートのURL | プロジェクト> [--sheet シート名] [--landscape] [--title 題]\n"
-    "  シートの 1 行目を見出しにして、A4 に入る分ずつ改ページする印刷画面を付けます。"
+    "  シートの 1 行目を見出しにして、A4 に入る分ずつ改ページする印刷クイックを付けます。"
 )
 MARK = "// gas print-page が作ったファイル（撃ち直すと上書きされます）"
 HTML_MARK = "<!-- gas print-page が作ったファイル（撃ち直すと上書きされます） -->"
@@ -20,12 +20,12 @@ RECORD = Path(__file__).with_name(".print_pages.json")
 
 _GS = """__MARK__
 function 印刷画面_メニュー() {
-  SpreadsheetApp.getUi().createMenu('印刷').addItem('印刷画面を開く', '印刷画面_開く').addToUi();
+  SpreadsheetApp.getUi().createMenu('印刷').addItem('印刷クイックを開く', '印刷画面_開く').addToUi();
 }
 __ONOPEN__
 function 印刷画面_開く() {
   var html = HtmlService.createHtmlOutputFromFile('印刷画面').setWidth(1100).setHeight(700);
-  SpreadsheetApp.getUi().showModalDialog(html, '印刷');
+  SpreadsheetApp.getUi().showModalDialog(html, '印刷クイック');
 }
 
 function 印刷画面_データ() {
@@ -192,7 +192,7 @@ def attach(client, target, sheet="", landscape=False, title=""):
         ssid = m.group(1)
         sid = record.get(ssid)
         if not sid:
-            sid = client.create_project("印刷画面", parent_id=ssid)["scriptId"]
+            sid = client.create_project("印刷クイック", parent_id=ssid)["scriptId"]
             record[ssid] = sid
             RECORD.write_text(json.dumps(record, indent=2), encoding="utf-8")
     else:
@@ -213,7 +213,7 @@ def attach(client, target, sheet="", landscape=False, title=""):
     client._save_backup(sid, content)
     client._put_content(sid, others + build_files(sheet, landscape, title, with_onopen=not has_onopen))
 
-    lines = [f"[完了] 印刷画面を付けました（A4 {'横' if landscape else '縦'}・"
+    lines = [f"[完了] 印刷クイックを付けました（A4 {'横' if landscape else '縦'}・"
              f"{'シート「' + sheet + '」' if sheet else '開いているシート'}）。",
              f"スクリプト: https://script.google.com/home/projects/{sid}/edit"]
     if has_onopen:
