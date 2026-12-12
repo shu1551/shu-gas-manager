@@ -480,10 +480,10 @@ SHELF['print.setup'] = function (ctx, op) {
 // 分類: 守る
 // 語: PDF出力|PDFに書き出|PDFにして|PDF保存|PDFを作成|PDF化|印刷用PDF|シートをPDF
 // 違い: 印刷設定だけ保存するなら print.setup。GoogleドキュメントのPDF化は doc.export.pdf
-// 引数: name=文字, folder=文字, paper=選択(a4/a3/b4/b5/letter), landscape=真偽, fit_width=真偽, gridlines=真偽, all_sheets=真偽=false
+// 引数: name=文字, folder=文字, paper=選択(a4/a3/b4/b5/letter), landscape=真偽, fit_width=真偽, gridlines=真偽, all_sheets=真偽=false, range=範囲
 // 頼み: landscape=false<縦向き|A4縦 ; landscape=true<横向き|A4横 ; paper=a3<A3 ; paper=a4<A4 ; folder~[「『"“]([^」』"”]+)[」』"”]フォルダ ; all_sheets=true<全シート|すべてのシート|全てのシート|ブック全体|全ページ
 // 例: 「このシートをA4横のPDFにして保存して」 → {"shelf":"export.pdf","paper":"a4","landscape":true}
-// 例: 「売上シートを「請求書_5月.pdf」としてPDF出力して」 → {"shelf":"export.pdf","sheet":"売上","name":"請求書_5月.pdf"}
+// 例: 「A1:H60 だけ（ボタンの列を外して）A4縦のPDFにして」 → {"shelf":"export.pdf","range":"A1:H60","paper":"a4","landscape":false}
 // 触る: なし
 // 控え: なし
 SHELF['export.pdf'] = function (ctx, op) {
@@ -511,6 +511,9 @@ SHELF['export.pdf'] = function (ctx, op) {
     + '&gridlines=' + (gridlines ? 'true' : 'false')
     + '&sheetnames=false&printtitle=false&pagenumbers=false&fzr=true'
     + '&top_margin=' + mg + '&bottom_margin=' + mg + '&left_margin=' + mg + '&right_margin=' + mg;
+  if (op.range && !allSheets) {   // 範囲だけ刷る（印刷に写したくない列・ボタンを外す）
+    url += '&range=' + encodeURIComponent(sh.getRange(String(op.range)).getA1Notation());
+  }
 
   var resp = UrlFetchApp.fetch(url, {
     headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
