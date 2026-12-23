@@ -341,6 +341,43 @@ def test_quoted_pytest_k_expression_is_unquoted(tmp_path, monkeypatch):
     assert calls["tests"] == [["test_mod_a.py", "-k", "foo or bar"]]
 
 
+def test_without_edits_runs_only_the_tests(tmp_path, monkeypatch):
+    """直す物なしで test を渡すと試験だけ回す。書かない・読み直さない・前の直しの控えも残す（2026-12-24）。"""
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))
+    calls, rf, rt = _setup(tmp_path)
+    kw = {"root": tmp_path, "reload_fn": rf, "run_tests": rt}
+    srv._py_fix_core([{"file": "other.py", "old": "x = 1", "new": "x = 5"}], test="none", **kw)
+    calls["reload"] = 0
+    for edits in ("", [], "[]"):
+        out = srv._py_fix_core(edits, test="all", **kw)
+        assert out.startswith("[OK] 試験") and "何も直していません" in out and "undo" not in out, out
+    srv._py_fix_core(test='test_mod_a.py -k "f or g"', **kw)
+    srv._py_fix_batch_core([], test="all", **kw)
+    assert calls == {"reload": 0, "tests": [[], [], [], ["test_mod_a.py", "-k", "f or g"], []]}
+    assert srv._py_fix_core(test="all", root=tmp_path, run_tests=lambda a: "[NG] 試験").startswith("[NG]")
+    for out in (srv._py_fix_core([], test="", **kw), srv._py_fix_core([], test="none", **kw)):
+        assert out.startswith("使い方") and 'test="all"' in out, out
+    assert srv._py_fix_batch_core([], test="auto", **kw).startswith("使い方: py_fix_batch") and len(calls["tests"]) == 5
+    assert srv._py_fix_core(undo=True, root=tmp_path, reload_fn=rf).startswith("[OK]")
+    assert (tmp_path / "other.py").read_text(encoding="utf-8") == "x = 1\n"
+
+
+def test_tools_do_not_say_fixed_when_only_testing(monkeypatch):
+    """窓口も、試験だけ・使い方だけのときは「直しました」と言わない。公開だけなら試験を二度回さない（2026-12-24）。"""
+    ran, sent = [], []
+    monkeypatch.setattr(srv, "_gas_dispatch", lambda c: sent.append(c) or "[OK] push 完了 (1.0 秒): main @ abc1234")
+    for tool in (srv.py_fix, srv.py_fix_batch):
+        for head in ("[OK] 試験\n3 passed", "[NG] 試験\n1 failed"):
+            monkeypatch.setattr(srv, "_py_fix_run_tests", lambda a, h=head: ran.append(a) or h)
+            out = tool(test="all")
+            assert out.startswith(head) and "直しました" not in out and "push" not in out, out
+        assert "直しました" not in tool()
+    assert ran == [[]] * 4 and sent == []
+    for tool in (srv.py_fix, srv.py_fix_batch):
+        assert "push しました" in tool(publish="題", test="all")
+    assert len(ran) == 4 and sent == ['publish --full --bg "題"'] * 2
+
+
 def test_func_scoped_short_patch_and_publish_guard(tmp_path, monkeypatch):
     """func 指定で他関数の同一行と衝突せず1行置換でき、公開禁止語は書込前に即ブロックされること"""
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))

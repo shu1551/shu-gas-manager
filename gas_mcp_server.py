@@ -4068,6 +4068,23 @@ def _ruff_fix_changed_lines(path, orig, cur):
     return new, notes
 
 
+def _py_fix_test_args(test):
+    """py_fix の test の読み方: ""=おまかせ（当たる試験） / None=回さない / []=全部 / [...]=pytest に渡す引数（外側の引用符は外す）。"""
+    t = (test or "").strip()
+    if not t:
+        return ""
+    if t.lower() in ("none", "no", "-", "回さない"):
+        return None
+    if t.lower() in ("all", "全部"):
+        return []
+    return [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a for a in shlex.split(t, posix=False)]
+
+
+def _py_fix_no_edits(*items):
+    """直す物が 1 つも渡されていないか（空の文字列・"[]" も無しと見る）。"""
+    return all(x.strip() in ("", "[]") if isinstance(x, str) else not x for x in items)
+
+
 def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_tests=None,
                  line_edits=None, force_large=False):
     """直す・構文の確かめ・読み直し・当たる試験までを 1 回で回す（2026-12-04）。
@@ -4079,10 +4096,10 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
       どれか 1 本でも当たらない・構文が壊れる・呼び元と合わなくなるなら、1 文字も書かずに理由を返す
       （呼び元の止めは、どれか 1 本に "force": true で外せる）。
     test: ""=直したモジュールを読み込む試験だけ回す / "all"=全部 / "none"=回さない / それ以外=pytest に渡す引数。
+      直す物が無くて test があれば、何も書かずに試験だけ回す（読み直しも控えもしない・2026-12-24）。
     undo: True で直前の py_fix を元に戻す（読み直しまでする）。
     """
     import difflib
-    import shlex as _shlex
     import shutil
     import tempfile
     import time as _time
@@ -4165,7 +4182,11 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
         line_edits = [line_edits]
     line_edits = list(line_edits or [])
     if not edits and not line_edits:
-        return "使い方: py_fix(edits=[{\"file\": \"相対パス\", \"old\": \"直す前\", \"new\": \"直した後\"}], line_edits=[...], test=\"\")"
+        only = _py_fix_test_args(test)
+        if run_tests is None or only is None or only == "":
+            return ("使い方: py_fix(edits=[{\"file\": \"相対パス\", \"old\": \"直す前\", \"new\": \"直した後\"}], line_edits=[...], test=\"\")"
+                    " / 試験だけ回すなら py_fix(test=\"all\") か py_fix(test=\"test_x.py -k 語\")")
+        return f"{run_tests(only)}\n（試験だけ・何も直していません・全体 {_time.perf_counter() - t0:.1f} 秒）"
 
     def _load_file_into_plan(f_raw, idx_label, allow_create=False):
         p = _P(f_raw) if _os.path.isabs(f_raw) else (root / f_raw)
@@ -4525,16 +4546,10 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
         finally:
             globals().pop("_SKIP_SELF_RELOAD_ONCE", None)
 
-    t = (test or "").strip()
-    if t.lower() in ("none", "no", "-", "回さない"):
-        args = None
-    elif t.lower() in ("all", "全部"):
-        args = []
-    elif t:
-        raw_args = [
-            a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a
-            for a in _shlex.split(t, posix=False)
-        ]
+    raw_args = _py_fix_test_args(test)
+    if raw_args is None or raw_args == []:
+        args = raw_args
+    elif raw_args:
         # 存在しない .py テスト名指定による空振り失敗を防ぎ、存在するファイルのみ実行（空なら自動選定へ）
         args = []
         skipped_t = []
@@ -4788,6 +4803,8 @@ def _py_fix_batch_core(edits, test="auto", force_large=False, root=None, reload_
     if isinstance(edits, dict):
         edits = [edits]
     if not edits:
+        if str(test or "").strip().lower() not in ("", "auto"):
+            return _py_fix_core(test=test, root=root, reload_fn=reload_fn, run_tests=run_tests)  # 試験だけ
         return "使い方: py_fix_batch(edits=[{\"path\": \"...\", \"replacements\": [...], \"line_edits\": [...]}], test=\"auto\")"
 
     flat_edits = []
@@ -5510,9 +5527,10 @@ def _py_fix_review_note(res: str, root: Path | None = None) -> str:
     return _pysym.review_note(res, root or Path(__file__).resolve().parent)
 
 
-def _py_fix_test_for(test: str, publish: str) -> str:
-    """公開するときは全部の試験を回すので、おまかせの当たる試験は二度手間として飛ばす（2026-12-11）。"""
-    if (publish or "").strip() and str(test or "").strip().lower() in ("", "auto"):
+def _py_fix_test_for(test: str, publish: str, no_edits: bool = False) -> str:
+    """公開するときは全部の試験を回すので、おまかせの当たる試験は二度手間として飛ばす（2026-12-11）。
+    直す物なしの公開だけの呼び出しなら、名指しの試験も同じ理由で飛ばす（2026-12-24）。"""
+    if (publish or "").strip() and (no_edits or str(test or "").strip().lower() in ("", "auto")):
         return "none"
     return test
 
@@ -5523,6 +5541,8 @@ def _py_fix_then_publish(res: str, publish: str) -> str:
     msg = (publish or "").replace('"', "").replace("'", "").strip()
     if msg and res.startswith("使い方:"):
         res = ""  # edits なしの公開だけの呼び出し（見直してから公開）では使い方を出さない（2026-12-10）
+    if not msg and (res.startswith("使い方:") or res.rsplit("\n", 1)[-1].startswith("（試験だけ")):
+        return res  # 何も直していないので [見直し]・「直しました」は付けない（2026-12-24）
     if "[NG]" in res:
         return res + ("\n[push せず] 直しか試験が通っていないので止めました。" if msg else "")
     review = _py_fix_review_note(res)
@@ -5557,7 +5577,7 @@ def py_fix_batch(edits: list | str = "", test: str = "auto", force_large: bool =
     root = Path(__file__).resolve().parent
     res = _py_fix_batch_core(
         edits=edits,
-        test=_py_fix_test_for(test, publish),
+        test=_py_fix_test_for(test, publish, _py_fix_no_edits(edits)),
         force_large=force_large,
         root=root,
         reload_fn=reload_tools,
@@ -5595,8 +5615,9 @@ def py_fix(edits: list | str = "", test: str = "", undo: bool = False,
     edits の 1 本は名前でも指せる（.py）: {"file", "symbol": "Cls.meth", "body": "def ..."}＝丸ごと差し替え / "after"・"before": 名前＝足す / "delete": true＝消す。old/new に "count": N で N か所とも。
     新しいファイルは {"file": "x.py", "content": "全文"} で作る。
     40行超の巨大置換は自動停止(force_large=Trueで解除)。test: ""=関連のみ（publish 付きは全件を回すので省略） / "all"=全件 / "none"=省略 / "-k 語"=pytest引数。undo=Trueで直前を戻す。
+    試験だけ回すなら edits を省いて test="all" 等だけで撃つ（何も書かない）。
     返事の [見直し] に直した関数の呼び元が出る。publish="コミットの題" で、全部の試験が通れば commit して push は裏で送る（落ちたら push しない）。"""
-    res = _py_fix_core(edits, test=_py_fix_test_for(test, publish), undo=undo,
+    res = _py_fix_core(edits, test=_py_fix_test_for(test, publish, _py_fix_no_edits(edits, line_edits)), undo=undo,
                        root=Path(__file__).resolve().parent,
                        reload_fn=reload_tools, run_tests=_py_fix_run_tests,
                        line_edits=line_edits, force_large=force_large)
