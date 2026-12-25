@@ -341,6 +341,30 @@ def test_quoted_pytest_k_expression_is_unquoted(tmp_path, monkeypatch):
     assert calls["tests"] == [["test_mod_a.py", "-k", "foo or bar"]]
 
 
+def test_run_shoots_a_script_after_the_fix(tmp_path):
+    good, bad = tmp_path / "hi.py", tmp_path / "ng.py"
+    good.write_text("import sys\nprint('ran', sys.argv[1:])\n", encoding="utf-8")
+    bad.write_text("raise SystemExit(1)\n", encoding="utf-8")
+    out = srv._py_fix_then_publish("使い方: x", "", f'"{good.as_posix()}" 1')
+    assert "[OK] 試し撃ち hi.py" in out and "ran ['1']" in out and "使い方" not in out, out
+    out = srv._py_fix_then_publish("[OK] 直しました", "", f'"{bad.as_posix()}"')
+    assert "試し撃ちが通っていません" in out, out
+
+
+def test_missing_import_is_added_and_missed_edit_resends_alone(tmp_path, monkeypatch):
+    """足りない import は道具が足す。外れた 1 本だけ redo で送り直せる（2026-12-25）。"""
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))
+    calls, rf, rt = _setup(tmp_path)
+    kw = {"test": "none", "root": tmp_path, "reload_fn": rf, "run_tests": rt}
+    ng = srv._py_fix_core([{"file": "mod_a.py", "old": "return 1", "new": "return time.time()"},
+                           {"file": "other.py", "old": "x = 7", "new": "x = 2"}], **kw)
+    assert ng.startswith("[NG]") and "redo" in ng, ng
+    ok = srv._py_fix_core([{"redo": 2, "old": "x = 1", "new": "x = 2"}], **kw)
+    assert ok.startswith("[OK]") and "import time" in ok, ok
+    assert (tmp_path / "mod_a.py").read_text(encoding="utf-8").startswith("import time\n")
+    assert (tmp_path / "other.py").read_text(encoding="utf-8") == "x = 2\n"
+
+
 def test_without_edits_runs_only_the_tests(tmp_path, monkeypatch):
     """直す物なしで test を渡すと試験だけ回す。書かない・読み直さない・前の直しの控えも残す（2026-12-24）。"""
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path / "tmp"))

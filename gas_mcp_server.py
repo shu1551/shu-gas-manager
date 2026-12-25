@@ -9,6 +9,7 @@ import sys
 import os
 import re
 import shlex
+import time
 import json
 from pathlib import Path
 
@@ -193,6 +194,7 @@ def reload_tools() -> str:
             n for n in _tree.body
             if (isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name.startswith("_") and n.name != "reload_tools")
             or (isinstance(n, ast.Assign) and all(isinstance(t, ast.Name) and t.id.startswith("_") and t.id not in _keep_globals for t in n.targets))
+            or isinstance(n, ast.Import)  # 足した import も読み直しで効かせる（無いと動いているサーバーだけ NameError・2026-12-25）
         ]
         exec(compile(ast.Module(body=_helpers, type_ignores=[]), __file__, "exec"), globals())
         globals()["_SRV_RELOAD_SIG"] = _cur_srv_sig
@@ -4087,6 +4089,62 @@ def _py_fix_no_edits(*items):
 
 def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_tests=None,
                  line_edits=None, force_large=False):
+    """書かずに返した頼みは覚えておき、外れた物だけ {"redo": 番号, …} で送り直せるようにする（2026-12-25）。"""
+    import tempfile
+    import time as _tm
+    sid = (os.environ.get("CLAUDE_CODE_SESSION_ID") or str(os.getpid()))[:8]
+    pend = Path(tempfile.gettempdir()) / "gas_py_fix_pending" / f"{Path(root).resolve().name}_{sid}.json"
+    if not undo:
+        if isinstance(edits, str):
+            edits = json.loads(edits) if edits.strip() else []
+        if isinstance(edits, dict):
+            edits = [edits]
+        if any(isinstance(e, dict) and e.get("redo") for e in edits or []):
+            edits, line_edits, why = _py_fix_take_pending(pend, edits, line_edits)
+            if why:
+                return f"[NG] 1 文字も書いていません\n- {why}"
+    res = _py_fix_once(edits, test=test, undo=undo, root=root, reload_fn=reload_fn, run_tests=run_tests,
+                       line_edits=line_edits, force_large=force_large)
+    if not undo and res.startswith("[NG] 1 文字も書いていません") and edits:
+        try:
+            pend.parent.mkdir(parents=True, exist_ok=True)
+            pend.write_text(json.dumps({"ts": _tm.time(), "edits": edits, "line_edits": line_edits}, ensure_ascii=False),
+                            encoding="utf-8")
+            if len(edits) > 1:
+                res += ("\n送り直すのは外れた物だけでよい: py_fix(edits=[{\"redo\": 番号, \"old\": \"…\", \"new\": \"…\"}])"
+                        f"（頼み {len(edits)} 本は道具が覚えている。そのままなら {{\"redo\": 1}}）")
+        except (OSError, TypeError, ValueError):
+            pass
+    return res
+
+
+def _py_fix_take_pending(pend, edits, line_edits):
+    """覚えた頼みの番号の所だけ差し替えた並びを返す → (edits, line_edits, 使えない理由)。{"redo": 番号, "drop": true} はやめる。"""
+    import time as _tm
+    try:
+        d = json.loads(pend.read_text(encoding="utf-8"))
+        base = list(d["edits"])
+        if _tm.time() - float(d["ts"]) > 1800:
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError):
+        return edits, line_edits, "redo で直せる前の頼みがありません（書いた後か、時間が経った）。全部を送ってください"
+    extra = []
+    for e in edits:
+        k = e.get("redo") if isinstance(e, dict) else None
+        if not k:
+            extra.append(e)
+            continue
+        old = base[int(k) - 1] if 0 < int(k) <= len(base) else None
+        if not isinstance(old, dict):
+            return edits, line_edits, f"redo の {k} 本目は、前の頼み（{len(base)} 本）にありません"
+        put = {x: v for x, v in e.items() if x not in ("redo", "drop")}
+        whole = any(x in put for x in ("old", "symbol", "after", "before", "content"))
+        base[int(k) - 1] = None if e.get("drop") else ({"file": old.get("file"), **put} if whole else {**old, **put})
+    return [e for e in base if e is not None] + extra, line_edits or d.get("line_edits"), ""
+
+
+def _py_fix_once(edits="", test="", undo=False, root=None, reload_fn=None, run_tests=None,
+                 line_edits=None, force_large=False):
     """直す・構文の確かめ・読み直し・当たる試験までを 1 回で回す（2026-12-04）。
 
     edits: [{"file": 道具のフォルダからの相対パス, "old": 直す前の文, "new": 直した後の文}, ...]（JSON 文字列でも可）。
@@ -4373,6 +4431,10 @@ def _py_fix_core(edits="", test="", undo=False, root=None, reload_fn=None, run_t
     ruff_notes = []
     for p, st in plan.items():
         if p.suffix == ".py":
+            if not st["created"]:
+                st["cur"], added_imp = _pysym.add_missing_imports(st["orig"], st["cur"], p.parent)
+                if added_imp:
+                    le_notes.append(f"{p.name} に足りない {'・'.join(added_imp)} を足した")
             st["cur"], r_notes = _ruff_fix_changed_lines(p, st["orig"], st["cur"])
             ruff_notes.extend(r_notes)
 
@@ -5535,18 +5597,66 @@ def _py_fix_test_for(test: str, publish: str, no_edits: bool = False) -> str:
     return test
 
 
-def _py_fix_then_publish(res: str, publish: str) -> str:
+def _py_fix_run_script(run, timeout: int = 110) -> tuple[bool, str]:
+    """直した後の試し撃ち（py_fix の run）。1 行に 1 つ「[名前=値 …] 台本.py 引数…」を順に走らせ、(全部通ったか, 出力) を返す。
+    台本の道はフルパスか、道具のフォルダ・その親から。走らせる場所は台本のフォルダ。落ちたら続きは撃たない（2026-12-25）。"""
+    import subprocess
+    import time as _tm
+    root = Path(__file__).resolve().parent
+    out = []
+    for line in [x.strip() for x in str(run).splitlines() if x.strip()]:
+        try:
+            words = [w[1:-1] if len(w) > 1 and w[0] == w[-1] and w[0] in "\"'" else w for w in shlex.split(line, posix=False)]
+        except ValueError as e:
+            return False, "\n".join(out + [f"[NG] 試し撃ちの書き方が違います（{e}）: {line}"])
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+        while words and re.fullmatch(r"[A-Za-z_]\w*=.*", words[0]):
+            k, v = words.pop(0).split("=", 1)
+            env[k] = v
+        if words and words[0] in ("py", "python"):
+            words.pop(0)
+        script = next((p for p in (root / words[0], root.parent / words[0]) if p.is_file()), None) if words else None
+        if script is None or script.suffix.lower() != ".py":
+            return False, "\n".join(out + [f"[NG] 試し撃ちの台本が見つかりません（.py だけ）: {line}"])
+        t0 = _tm.time()
+        p = subprocess.Popen([sys.executable, str(script), *words[1:]], cwd=str(script.parent), env=env,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            raw, late = p.communicate(timeout=timeout)[0], ""
+        except subprocess.TimeoutExpired:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)] if os.name == "nt" else ["kill", "-9", str(p.pid)],
+                           capture_output=True)
+            raw, late = p.communicate()[0], f"・{timeout} 秒で終わらないので止めた"
+        text = (raw or b"").decode("utf-8", "replace").replace("\r\n", "\n").strip()
+        ok = p.returncode == 0 and not late
+        out.append(f"[{'OK' if ok else 'NG'}] 試し撃ち {script.name} {' '.join(words[1:])}（{_tm.time() - t0:.1f} 秒{late}）\n"
+                   + ("…（前略）\n" + text[-4000:] if len(text) > 4000 else text))
+        if not ok:
+            return False, "\n".join(out)
+    return True, "\n".join(out)
+
+
+def _py_fix_then_publish(res: str, publish: str, run: str = "") -> str:
     """直しが通ったら、全部の試験を通してから commit し、push は裏で送る（落ちたら push しない。2026-12-10 速さより質）。
     直した関数の呼び元を [見直し] に付ける。"""
     msg = (publish or "").replace('"', "").replace("'", "").strip()
-    if msg and res.startswith("使い方:"):
-        res = ""  # edits なしの公開だけの呼び出し（見直してから公開）では使い方を出さない（2026-12-10）
-    if not msg and (res.startswith("使い方:") or res.rsplit("\n", 1)[-1].startswith("（試験だけ")):
+    if (msg or run) and res.startswith("使い方:"):
+        res = ""  # edits なしの公開・試し撃ちだけの呼び出しでは使い方を出さない（2026-12-10）
+    quiet = not res or res.startswith("使い方:") or res.rsplit("\n", 1)[-1].startswith("（試験だけ")
+    if not msg and not run and quiet:
         return res  # 何も直していないので [見直し]・「直しました」は付けない（2026-12-24）
     if "[NG]" in res:
         return res + ("\n[push せず] 直しか試験が通っていないので止めました。" if msg else "")
-    review = _py_fix_review_note(res)
+    review = "" if quiet and not msg else _py_fix_review_note(res)
+    if run:
+        ok, shot = _py_fix_run_script(run)
+        review += "\n" + shot
+        if not ok:
+            return (res + review).lstrip("\n") + "\n[結果] 試し撃ちが通っていません（push はしていません）。"
     if not msg:
+        if quiet:
+            return (res + review).lstrip("\n")
         return (res + review + "\n[結果] 直しました（push はしていません）。"
                 "見直してよければ gas('publish \"題\" --full') で、全部の試験を通してから push します。")
     # 題は引用符で 1 つの引数にして渡す（改行を空白に潰さない。2 行目からは本文になり、Co-Authored-By などが題に混ざらない・2026-12-10）
@@ -5565,7 +5675,8 @@ def _py_fix_then_publish(res: str, publish: str) -> str:
 
 @mcp.tool(**_ALWAYS_LOAD)
 @safe_tool
-def py_fix_batch(edits: list | str = "", test: str = "auto", force_large: bool = False, publish: str = "") -> str:
+def py_fix_batch(edits: list | str = "", test: str = "auto", force_large: bool = False, publish: str = "",
+                 run: str = "") -> str:
     """複数ファイル修正を1トランザクション・1リロード・1テストで一括適用。
     edits=[{"path": "a.py", "replacements": [{"old": "...", "new": "..."}], "line_edits": [{"start_line": 10, "end_line": 12, "expect_first": "...", "new_text": "..."}]}]
     replacements は名前でも指せる（.py）: {"symbol": "Cls.meth", "body": "def meth(...): ..."}＝def を丸ごと差し替え（飾りと字下げは道具が合わせる）/
@@ -5583,7 +5694,7 @@ def py_fix_batch(edits: list | str = "", test: str = "auto", force_large: bool =
         reload_fn=reload_tools,
         run_tests=_py_fix_run_tests,
     )
-    return _py_fix_then_publish(res, publish)
+    return _py_fix_then_publish(res, publish, run)
 
 
 @mcp.tool(**_ALWAYS_LOAD)
@@ -5609,13 +5720,15 @@ def py_inspect(targets: list[str] | str, files: list[str] | str | None = None,
 @mcp.tool(**_ALWAYS_LOAD)
 @safe_tool
 def py_fix(edits: list | str = "", test: str = "", undo: bool = False,
-           line_edits: list | str | None = None, force_large: bool = False, publish: str = "") -> str:
+           line_edits: list | str | None = None, force_large: bool = False, publish: str = "", run: str = "") -> str:
     """道具のファイルを修正し、構文検査・再読込・関連試験を一括実行（ユーザー依頼時のみ使用）。
     edits=[{"file": "...", "old": "...", "new": "..."}] / line_edits=[{"file": "...", "start_line": 10, "end_line": 12, "expect_first": "...", "new_text": "..."}]（±5行ズレ自動補正）。
     edits の 1 本は名前でも指せる（.py）: {"file", "symbol": "Cls.meth", "body": "def ..."}＝丸ごと差し替え / "after"・"before": 名前＝足す / "delete": true＝消す。old/new に "count": N で N か所とも。
     新しいファイルは {"file": "x.py", "content": "全文"} で作る。
     40行超の巨大置換は自動停止(force_large=Trueで解除)。test: ""=関連のみ（publish 付きは全件を回すので省略） / "all"=全件 / "none"=省略 / "-k 語"=pytest引数。undo=Trueで直前を戻す。
     試験だけ回すなら edits を省いて test="all" 等だけで撃つ（何も書かない）。
+    run="[名前=値] 台本.py 引数"（1 行に 1 つ）は直し・試験の後に続けて走らせて出力まで返す（落ちたら push しない）。
+    書かずに返ったら、外れた物だけ {"redo": 番号, …} で送り直す。足りない import は道具が足す。
     返事の [見直し] に直した関数の呼び元が出る。publish="コミットの題" で、全部の試験が通れば commit して push は裏で送る（落ちたら push しない）。"""
     res = _py_fix_core(edits, test=_py_fix_test_for(test, publish, _py_fix_no_edits(edits, line_edits)), undo=undo,
                        root=Path(__file__).resolve().parent,
@@ -5625,7 +5738,7 @@ def py_fix(edits: list | str = "", test: str = "", undo: bool = False,
         if "[NG]" in res:
             return res
         return res + "\n[結果] 直前の直しを戻しました（push はしていません）。"
-    return _py_fix_then_publish(res, publish)
+    return _py_fix_then_publish(res, publish, run)
 
 
 _PYTEST_STANDBY_SCRIPT = (

@@ -322,10 +322,17 @@ def replace_def(text: str, spec: str, body, nl: str = "\n", force: bool = False)
     if not blines:
         raise SymbolEditError('body が空です（消すなら "delete": true）')
     mod, keep, inner = _parse_body(blines)
-    if len(mod.body) != 1 or not isinstance(mod.body[0], DEF_TYPES):
-        raise SymbolEditError('body は def か class 1 つだけにしてください'
-                              '（ほかの関数を足すなら {"after": 名前, "body": ...} を別の 1 本に）')
     new_def = mod.body[0]
+    if len(mod.body) != 1 or not isinstance(new_def, DEF_TYPES):
+        # 差し替える関数と一緒に新しい手伝いの関数も書いてある形は通す（2026-12-25）。名前が重なる物があれば止める
+        mine = [n for n in mod.body if isinstance(n, DEF_TYPES) and n.name == d.node.name]
+        have = {n.name for n in ast.walk(_parse(text)) if isinstance(n, DEF_TYPES)} - {d.node.name}
+        decorated = d.node.lineno > d.start
+        if (len(mine) != 1 or (decorated and mine[0] is not mod.body[0])
+                or any(isinstance(n, DEF_TYPES) and n.name in have for n in mod.body)):
+            raise SymbolEditError('body は def か class 1 つだけにしてください'
+                                  '（ほかの関数を足すなら {"after": 名前, "body": ...} を別の 1 本に）')
+        new_def = mine[0]
     if not force:
         marks = _elision_marks(blines, inner)
         if not marks and _has_ellipsis_stmt(new_def) and not _has_ellipsis_stmt(d.node):
@@ -1302,6 +1309,43 @@ def outline(text: str, rel: str, max_chars: int = 6000) -> str:
 
 
 # ---------------------------------------------------------------- 未定義の名前
+
+_FROM_IMPORTS = {"Path": "pathlib", "SimpleNamespace": "types", "defaultdict": "collections", "Counter": "collections",
+                 "deque": "collections", "OrderedDict": "collections", "partial": "functools", "lru_cache": "functools",
+                 "dedent": "textwrap", "datetime": "datetime", "timedelta": "datetime", "contextmanager": "contextlib"}
+
+
+def add_missing_imports(orig_txt: str, new_txt: str, folder=None) -> tuple[str, list[str]]:
+    """今回の直しで足りなくなった import を自分で足す → (本文, 足した行)。
+
+    書き忘れ 1 つで頼み全部の送り直しになるのを防ぐ（2026-12-25）。標準の部品と同じフォルダの部品は「名前.○○」の形で使うときだけ。
+    """
+    import sys
+    from pathlib import Path
+    names = [m.group(1) for u in undefined_names(orig_txt, new_txt) for m in [re.search(r"'(\w+)'$", u)] if m]
+    add = []
+    for nm in dict.fromkeys(names):
+        as_module = re.search(r"(?<![\w.])" + re.escape(nm) + r"\.\w", new_txt)
+        if re.search(r"(?m)^\s*(?:import|from)\s+" + re.escape(nm) + r"\b[^\n]*\bas\b", new_txt):
+            continue  # 別名で取り込み済み＝書いた名前の方を直すべきなので、足さずに知らせる
+        if nm in _FROM_IMPORTS and not (nm == "datetime" and re.search(r"\bdatetime\.(datetime|date|timedelta|timezone)\b", new_txt)):
+            add.append(f"from {_FROM_IMPORTS[nm]} import {nm}")
+        elif as_module and (nm in sys.stdlib_module_names or (folder and (Path(folder) / f"{nm}.py").is_file())):
+            add.append(f"import {nm}")
+    if not add:
+        return new_txt, []
+    at = 0
+    for n in tree_of(new_txt).body:
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            at = n.end_lineno
+        elif isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) and not at:
+            at = n.end_lineno
+        else:
+            break
+    nl = "\r\n" if "\r\n" in new_txt else "\n"
+    lines = _lines(new_txt)
+    return "".join(lines[:at]) + "".join(a + nl for a in add) + "".join(lines[at:]), add
+
 
 def undefined_names(orig_txt: str, new_txt: str) -> list[str]:
     """変更前後を ast で比べ、今回の直しで新たに未定義（NameError）になった名前を書く前に見つける。"""

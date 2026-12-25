@@ -54,6 +54,31 @@ def test_mark_writes_sid(tmp_path, monkeypatch):
     assert rec["kind"] == "ask" and rec["sid"] == "abcdef12"
 
 
+def test_guard_stops_hand_edits_and_installs_only_when_asked(tmp_path):
+    """道具の .py を手で書き換える手だけを止める。読むだけ・写し・よそは通す（2026-12-25）。"""
+    ps = str(gas_hooks.ROOT)
+    unix, name = ps.replace("\\", "/"), gas_hooks.ROOT.name
+    bash = lambda c: gas_hooks.hand_edit("Bash", {"command": c}, "C:/x")
+    for c in (f"cd \"{unix}\"; py - <<'E'\np='gas_client.py'; open(p,'w').write('')\nE",
+              f"cd \"$P/{name}\" && sed -i 's/a/b/' gas_client.py", f"cp /tmp/a.py \"{unix}/gas_client.py\"",
+              f"py - <<'E'\nimport pathlib\npathlib.Path(r'{ps}/gas_client.py').write_text('x')\nE"):
+        assert bash(c) == "gas_client.py", c
+    for c in (f"cd \"{unix}\"; grep -n x gas_client.py > /tmp/o.txt", "cd /tmp && sed -i 's/a/b/' gas_client.py",
+              f"cp \"{unix}/gas_client.py\" /tmp/keep/", f"echo x > C:/tmp/{name}/gas_client.py"):
+        assert bash(c) == "", c
+    why = gas_hooks.guard_reason({"tool_name": "Edit", "tool_input": {"file_path": ps + "/gas_client.py"}})
+    assert "py_fix(edits=" in why
+    p = tmp_path / "settings.json"
+    pre = lambda: json.loads(p.read_text(encoding="utf-8"))["hooks"].get("PreToolUse")
+    gas_hooks.install(p)
+    assert pre() is None
+    gas_hooks.install(p, guard=True)
+    gas_hooks.install(p)
+    assert len(pre()) == 1 and pre()[0]["hooks"][0]["command"].endswith(" guard")
+    gas_hooks.install(p, remove=True)
+    assert pre() is None
+
+
 def test_install_is_idempotent_and_keeps_others(tmp_path):
     p = tmp_path / "settings.json"
     other = {"hooks": [{"type": "command", "command": "other.py"}]}

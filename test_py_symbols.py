@@ -125,7 +125,7 @@ def test_lines_follow_ast_even_with_form_feed():
 
 def test_replace_def_needs_exactly_one_def_and_valid_syntax():
     with pytest.raises(ps.SymbolEditError, match="1 つだけ"):
-        ps.replace_def(SRC, "run", "def run():\n    return 1\n\n\ndef extra():\n    return 2\n")
+        ps.replace_def(SRC, "run", "def run():\n    return 1\n\n\ndef run():\n    return 2\n")
     with pytest.raises(ps.SymbolEditError, match="構文が壊れて"):
         ps.replace_def(SRC, "run", "def run(:\n    return 1\n")
 
@@ -364,6 +364,17 @@ def test_outline_lists_defs_and_shrinks_to_fit():
         assert len(out) <= cap and "— 足す。" not in out, (cap, out)
     assert "class Box（中に 3）" in ps.outline(SRC, "s.py", max_chars=100)
     assert "…ほか" in ps.outline(SRC, "s.py", max_chars=85)
+
+
+def test_missing_imports_are_added_and_helpers_ride_along():
+    old = '"""doc"""\nimport os\n\n\ndef f():\n    return os.sep\n'
+    new = old.replace("os.sep\n", "os.sep + str(time.time()) + str(Path('.')) + nope\n")
+    got, added = ps.add_missing_imports(old, new)
+    assert sorted(added) == ["from pathlib import Path", "import time"] and got.startswith('"""doc"""\nimport os\n')
+    assert got.index("import time") < got.index("def f")
+    assert [u.split("'")[1] for u in ps.undefined_names(old, got)] == ["nope"]
+    out, _note = ps.replace_def(old, "f", "def f():\n    return g()\n\n\ndef g():\n    return 2\n")
+    assert "def g():" in out and "return g()" in out
 
 
 def test_undefined_names_reports_only_new_ones():
