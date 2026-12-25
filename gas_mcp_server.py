@@ -4275,6 +4275,9 @@ def _py_fix_once(edits="", test="", undo=False, root=None, reload_fn=None, run_t
                 return None
         return p
 
+    edits, x_errs, x_notes = _pysym.expand_edits(edits, root)  # start/end・after_line・from の短い書き方を開く
+    if x_errs:
+        return "[NG] 1 文字も書いていません\n" + "\n".join(f"- {x}" for x in x_errs)
     plan = {}     # path -> {"orig", "cur", "nl", "bom", "created"}
     errs = []
     sym_notes = []
@@ -4399,7 +4402,7 @@ def _py_fix_once(edits="", test="", undo=False, root=None, reload_fn=None, run_t
                 hint = "\n" + "\n".join(previews)
         errs.append(f"{i} 本目 {f}: 直す前の文が {c} か所{hint}。1 か所に決まるよう前後を足してください")
 
-    le_notes = []
+    le_notes = list(x_notes)
     # line_edits をファイル単位にまとめて降順適用
     if line_edits:
         default_file = None
@@ -4851,6 +4854,9 @@ def _track_ai_turn(kind: str = "", reset: bool = False) -> str:
     except Exception:
         pass
     bg_n = "\n".join(x for x in (_bg_publish_status_note(), _bg_ci_status_note()) if x)
+    if kind == "inspect" and "PYTEST_CURRENT_TEST" not in os.environ:  # 直前に必ず目に入る所に、写さずに直す書き方を置く
+        import py_symbols as _ps_hint
+        bg_n = "\n".join(x for x in (bg_n, _ps_hint.SHORT_FORMS) if x)
     return f"[⏱ 経過 {elapsed}s | inspect:{ic} / fix:{fc}]" + (f"\n{bg_n}" if bg_n else "")
 
 

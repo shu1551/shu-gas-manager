@@ -1347,6 +1347,84 @@ def add_missing_imports(orig_txt: str, new_txt: str, folder=None) -> tuple[str, 
     return "".join(lines[:at]) + "".join(a + nl for a in add) + "".join(lines[at:]), add
 
 
+SHORT_FORMS = ('[書かずに直す] 元の文を写さない: {"file","start":"先頭行の書き出し","end":"末尾行の書き出し","new"}・'
+               '足すだけなら {"after_line"|"before_line":"行の書き出し","new"}・よそから写すなら {"after":名前,"from":"道.py:名前"}')
+
+
+def expand_edits(edits: list, root) -> tuple[list, list[str], list[str]]:
+    """短い書き方を old/new・body に開く（AI が書き出す字を減らす・2026-12-25） → (edits, 外れた理由, 知らせ)。
+
+    {"file", "start": 先頭の行の書き出し, "end": 末尾の行の書き出し, "new"}＝その範囲を差し替え（end 無しは 1 行・new "" は消す）
+    {"file", "after_line" か "before_line": 行の書き出し, "new"}＝その行の後ろ・前に足す
+    {"file", "symbol" か "after" か "before": 名前, "from": "道.py:名前", "replace": {旧: 新}}＝よその定義を写す
+    同じ書き出しが何行もあれば "line": 行番号 で近い物を選ぶ。
+    """
+    import pathlib as _pl
+    root = _pl.Path(root)
+    out, errs, notes = [], [], []
+
+    def read(p):
+        return p.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
+
+    for i, e in enumerate(edits, 1):
+        key = next((k for k in ("start", "after_line", "before_line", "from") if isinstance(e, dict) and k in e), None)
+        if key is None:
+            if isinstance(e, dict) and str(e.get("old") or "").count("\n") >= 7:
+                notes.append(f'{i} 本目の old は長い。次は {{"start": 先頭行の書き出し, "end": 末尾行の書き出し, "new"}} で写さずに指せる')
+            out.append(e)
+            continue
+        try:
+            f = e.get("file") or e.get("path")
+            if key == "from":
+                path, _, name = str(e["from"]).rpartition(":")
+                src = _pl.Path(path)
+                text = read(src if src.is_absolute() else root / src)
+                d = find_def(_parse(text), name)
+                lines = _lines(text)
+                ind = _indent_of(lines[d.node.lineno - 1])
+                block = lines[_comment_top(lines, d.start, ind) - 1:d.end]
+                body = "".join(ln[len(ind):] if ln.startswith(ind) else ln for ln in block)
+                for a, b in (e.get("replace") or {}).items():
+                    body = body.replace(a, b)
+                out.append({**{k: v for k, v in e.items() if k not in ("from", "replace")}, "body": body})
+                continue
+            lines = read(root / str(f)).split("\n")
+
+            def find(anchor, lo=0):
+                a = re.sub(r"^\s*L\d+:\s?", "", str(anchor)).strip()
+                return [n for n in range(lo, len(lines)) if a and lines[n].strip().startswith(a)]
+
+            def bad(anchor, hits):
+                where = "・".join(f"L{n + 1}" for n in hits[:8])
+                return (f'{i} 本目 {f}: 「{str(anchor).strip()[:60]}」で始まる行が {len(hits)} か所'
+                        + (f'（{where}）。"line": 行番号 を足すか、書き出しを長くする' if hits else ""))
+
+            hits = find(e[key])
+            if len(hits) > 1 and e.get("line"):
+                hits = [min(hits, key=lambda n: abs(n + 1 - int(e["line"])))]
+            if len(hits) != 1:
+                errs.append(bad(e[key], hits))
+                continue
+            s = t = hits[0]
+            if key == "start" and e.get("end"):
+                ends = find(e["end"], s)
+                if not ends:
+                    errs.append(bad(e["end"], ends))
+                    continue
+                t = ends[0]
+            old, new = "\n".join(lines[s:t + 1]), str(e.get("new") or "")
+            if key == "after_line":
+                new = old + "\n" + new.removesuffix("\n")
+            elif key == "before_line":
+                new = new.removesuffix("\n") + "\n" + old
+            elif not new and t + 1 < len(lines):
+                old += "\n"
+            out.append({"file": f, "old": old, "new": new, "line": s + 1, **({"force": True} if e.get("force") else {})})
+        except (OSError, ValueError, KeyError) as ex:
+            errs.append(f"{i} 本目: {ex}")
+    return out, errs, notes
+
+
 def undefined_names(orig_txt: str, new_txt: str) -> list[str]:
     """変更前後を ast で比べ、今回の直しで新たに未定義（NameError）になった名前を書く前に見つける。"""
     t_old, t_new = tree_of(orig_txt), tree_of(new_txt)

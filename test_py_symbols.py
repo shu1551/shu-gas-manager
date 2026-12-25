@@ -377,6 +377,18 @@ def test_missing_imports_are_added_and_helpers_ride_along():
     assert "def g():" in out and "return g()" in out
 
 
+def test_expand_edits_opens_the_short_forms(tmp_path):
+    (tmp_path / "a.py").write_text("x = 1\n\n\ndef f():\n    a = 1\n    b = 2\n    return a + b\n", encoding="utf-8")
+    out, errs, _ = ps.expand_edits([
+        {"file": "a.py", "start": "a = 1", "end": "b = 2", "new": "    a = b = 3"},
+        {"file": "a.py", "after_line": "x = 1", "new": "y = 2"},
+        {"file": "b.py", "after": "g", "from": "a.py:f", "replace": {"def f": "def h"}},
+        {"file": "a.py", "start": "nothing", "new": ""}], tmp_path)
+    assert out[0]["old"] == "    a = 1\n    b = 2" and out[0]["line"] == 5
+    assert out[1]["new"] == "x = 1\ny = 2" and out[2]["body"].startswith("def h():\n    a = 1")
+    assert len(errs) == 1 and errs[0].startswith("4 本目")
+
+
 def test_undefined_names_reports_only_new_ones():
     old = "import os\n\n\ndef f():\n    return os.sep\n"
     new = "import os\n\n\ndef f():\n    return os.sep + missing_name\n"
